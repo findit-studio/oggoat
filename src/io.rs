@@ -109,8 +109,8 @@ impl<W: io::Write> Writer<W> {
     let mut pages = call(&mut self.muxer)?;
     while let Some(page) = pages.next() {
       if let Err(error) = put(&mut self.sink, &mut self.written, &page) {
-        // The pages left unread leave the muxer failed as they are
-        // dropped; the flag covers the call's last page.
+        // The muxer fails too, for the pages left unread as they are
+        // dropped: the writer's own flag does not lean on that.
         self.failed = true;
         return Err(WriteError::Io(error));
       }

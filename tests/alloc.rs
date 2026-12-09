@@ -245,6 +245,10 @@ fn a_muxers_memory_is_asked_for_once_at_open() {
 /// any size — one that shares a page, one that fills several — not the
 /// end; and what the muxer holds does not grow with the stream.
 #[test]
+#[cfg_attr(
+  miri,
+  ignore = "sums megabytes of pages, which Miri interprets a byte at a time"
+)]
 fn writing_allocates_nothing() {
   let material = Material::new();
   let tracks = material.tracks();
@@ -257,7 +261,7 @@ fn writing_allocates_nothing() {
   assert_eq!((headers.allocations, headers.reallocations), (0, 0));
   assert!(headers.held < -6000, "{headers:?}");
 
-  let rounds = if cfg!(miri) { 3 } else { 2000 };
+  let rounds = 2000;
   let ((), written) = watch(|| {
     for round in 0..rounds {
       feed.write(&mut muxer, round, &mut taken);
@@ -278,9 +282,7 @@ fn writing_allocates_nothing() {
     .map(|track| muxer.counts(track).expect("a track").bytes)
     .sum();
   assert_eq!(taken, counted);
-  if !cfg!(miri) {
-    assert!(taken > 100 * (tracks.len() * BODY_BYTES_MAX) as u64);
-  }
+  assert!(taken > 100 * (tracks.len() * BODY_BYTES_MAX) as u64);
 }
 
 /// **An allocation that fails is an error the caller sees**: whichever of
@@ -344,9 +346,12 @@ fn an_allocation_that_fails_is_an_error_the_caller_sees() {
 /// **The framing allocates nothing at all**: a stream over a caller's
 /// array, its packets and its end.
 #[test]
+#[cfg_attr(
+  miri,
+  ignore = "sums megabytes of pages, which Miri interprets a byte at a time"
+)]
 fn the_framing_allocates_nothing() {
-  /// Miri sums every byte of every page in its interpreter.
-  const ROUNDS: u64 = if cfg!(miri) { 1 } else { 50 };
+  const ROUNDS: u64 = 50;
   let packets = [
     synth::opus_packet(1, 200),
     synth::opus_packet(2, 70_000),
@@ -376,6 +381,10 @@ fn the_framing_allocates_nothing() {
 /// none, a packet written allocates nothing.
 #[cfg(feature = "std")]
 #[test]
+#[cfg_attr(
+  miri,
+  ignore = "sums megabytes of pages, which Miri interprets a byte at a time"
+)]
 fn the_adapter_adds_no_allocation() {
   use oggoat::io::Writer;
 
@@ -400,7 +409,7 @@ fn the_adapter_adds_no_allocation() {
     (opened.allocations, opened.reallocations),
     (tracks.len() + 2, 0)
   );
-  let rounds = if cfg!(miri) { 2 } else { 200 };
+  let rounds = 200;
   let (sink, asked) = watch(|| {
     for round in 0..rounds {
       writer
