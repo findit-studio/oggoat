@@ -117,7 +117,7 @@
 //! ([`crate::comment`]): there is no fourth thing to drop.
 
 use core::{fmt, time::Duration};
-use std::vec::Vec;
+use std::{collections::TryReserveError, vec::Vec};
 
 use crate::{
   comment::{Comment, CommentRefusal},
@@ -511,12 +511,27 @@ pub enum Uncarried {
 ///
 /// Empty where every page holds what the table and the packets stated,
 /// as far as [the module](self) lists what an Ogg stream leaves out.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// It is not `Clone`: a copy asks for memory, and `Clone` has no way to
+/// say that none was had but to abort the process. [`Self::try_clone`]
+/// asks once, and says so.
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct MuxReport {
   uncarried: Vec<Uncarried>,
 }
 
 impl MuxReport {
+  /// A copy of the report, its entries in memory asked for once, fallibly:
+  /// an allocation that fails is an error the caller sees, as at
+  /// [`Muxer::open`], and nothing is held.
+  pub fn try_clone(&self) -> Result<Self, TryReserveError> {
+    let mut uncarried = Vec::new();
+    uncarried.try_reserve_exact(self.uncarried.len())?;
+    // Within the capacity just reserved: no allocation.
+    uncarried.extend_from_slice(&self.uncarried);
+    Ok(Self { uncarried })
+  }
+
   /// Each thing not carried. What is known at open comes first, in the
   /// table's order; what is learned while writing follows, in the order
   /// it was learned.

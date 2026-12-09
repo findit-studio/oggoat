@@ -15,7 +15,7 @@ use std::{
 use oggoat::{
   comment::Comment,
   mapping::{Packet, flac, opus, theora, vorbis, vp8},
-  mux::{Codec, MuxOpenError, Muxer, Options, Pages, Track, Uncarried},
+  mux::{Codec, MuxOpenError, MuxReport, Muxer, Options, Pages, Track, Uncarried},
   page::{BODY_BYTES_MAX, GranulePosition, LogicalStream, Placement, Serial},
 };
 use support::synth;
@@ -374,6 +374,38 @@ fn an_allocation_that_fails_is_an_error_the_caller_sees() {
     matches!(answer, Err(MuxOpenError::OutOfMemory { bytes }) if bytes > long_bytes),
     "{answer:?}"
   );
+}
+
+/// **A copy of the report is asked for, and may be refused**: the report
+/// is not `Clone`, whose copy aborts the process where its allocation
+/// fails; its copy asks once, for its entries, and an allocation that
+/// fails is an error the caller sees, with nothing held.
+#[test]
+fn a_copy_of_the_report_is_asked_for_and_may_be_refused() {
+  let material = Material::new();
+  let tracks = material.tracks();
+  let mut muxer = Muxer::open(&tracks, Options::default()).expect("a table");
+  let mut taken = 0;
+  drain(muxer.headers().expect("header pages"), &mut taken);
+  drain(muxer.finish().expect("an end"), &mut taken);
+  let report = muxer.report();
+  assert_eq!(report.uncarried().len(), tracks.len());
+
+  let (copy, asked) = watch(|| report.try_clone());
+  assert_eq!(copy.as_ref(), Ok(report));
+  assert_eq!((asked.allocations, asked.reallocations), (1, 0));
+  assert_eq!(asked.bytes, tracks.len() * size_of::<Uncarried>());
+  drop(copy);
+
+  let (refused, asked) = watch(|| failing(0, || report.try_clone()));
+  assert!(refused.is_err());
+  assert_eq!((asked.allocations, asked.held), (0, 0));
+
+  // An empty report is copied with no allocation at all.
+  let empty = MuxReport::default();
+  let (copy, asked) = watch(|| failing(0, || empty.try_clone()));
+  assert_eq!(copy, Ok(MuxReport::default()));
+  assert_eq!(asked, NOTHING);
 }
 
 /// **The framing allocates nothing at all**: a stream over a caller's
