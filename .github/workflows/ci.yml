@@ -164,7 +164,7 @@ jobs:
     - name: Run test
       run: cargo test --target i686-unknown-linux-gnu
     - name: Hold the page checksum to its definition at every length of a page
-      run: cargo test --release --target i686-unknown-linux-gnu --lib crc::
+      run: cargo test --release --target i686-unknown-linux-gnu --lib 'crc::'
 
   build:
     name: build
@@ -297,7 +297,7 @@ jobs:
     - name: Measure the page checksum
       run: cargo bench --bench crc -- --warm-up-time 1 --measurement-time 3
     - name: Hold the page checksum to its definition at every length of a page
-      run: cargo test --release --lib crc::
+      run: cargo test --release --lib 'crc::'
 
   sanitizer:
     name: sanitizer
