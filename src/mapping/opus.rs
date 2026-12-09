@@ -111,12 +111,17 @@ impl<'a> Head<'a> {
     if channels == 0 {
       return Err(HeaderRefusal::OpusChannelMapping);
     }
+    let fields = if family == 0 {
+      HEAD_BYTES
+    } else {
+      HEAD_BYTES + 2 + channels
+    };
     if family == 0 {
       if channels > 2 {
         return Err(HeaderRefusal::OpusChannelMapping);
       }
     } else {
-      let needed = HEAD_BYTES + 2 + channels;
+      let needed = fields;
       if extradata.len() < needed {
         return Err(HeaderRefusal::OpusHeadTooShort {
           bytes: extradata.len(),
@@ -135,6 +140,15 @@ impl<'a> Head<'a> {
       {
         return Err(HeaderRefusal::OpusChannelMapping);
       }
+    }
+    // Room after the fields is a later minor version's, and only its
+    // (section 5.1): a header of version 0 or 1 is its fields exactly.
+    if version <= 1 && extradata.len() > fields {
+      return Err(HeaderRefusal::OpusHeadTooLong {
+        version,
+        bytes: extradata.len(),
+        fields,
+      });
     }
     Ok(Self { bytes: extradata })
   }
@@ -360,9 +374,36 @@ mod tests {
 
   /// **An `OpusHead` a reader would not open is refused by name**: a
   /// short one, another signature, a version past 15, no channel, three
-  /// channels with no table, and a table that maps a channel nowhere.
+  /// channels with no table, a table that maps a channel nowhere, and one
+  /// of version 0 or 1 longer than its fields.
   #[test]
   fn a_head_a_reader_would_not_open_is_refused() {
+    // A byte past the fields, at version 1 — family 0's 19, family 1's
+    // 21 and its table — is refused; at a later minor version it is
+    // room the specification leaves, and is taken.
+    for (channels, family, fields) in [(2u8, 0u8, 19usize), (6, 1, 27)] {
+      for version in [0u8, 1] {
+        let mut padded = head(channels, family, 312);
+        padded[8] = version;
+        assert!(Head::parse(&padded).is_ok());
+        padded.push(0);
+        assert_eq!(
+          Head::parse(&padded),
+          Err(HeaderRefusal::OpusHeadTooLong {
+            version,
+            bytes: fields + 1,
+            fields
+          })
+        );
+      }
+      let mut later = head(channels, family, 312);
+      later[8] = 2;
+      later.extend_from_slice(&[0; 40]);
+      assert_eq!(
+        Head::parse(&later).map(|head| head.packet().len()),
+        Ok(fields + 40)
+      );
+    }
     assert_eq!(
       Head::parse(&head(2, 0, 312)[..18]),
       Err(HeaderRefusal::OpusHeadTooShort {

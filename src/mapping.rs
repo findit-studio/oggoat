@@ -239,6 +239,21 @@ pub enum HeaderRefusal {
     /// The bytes its own fields need.
     needed: usize,
   },
+  /// Opus: the header is longer than its fields, at a version of 0 or 1.
+  /// RFC 7845 leaves room after the fields to a later minor version
+  /// alone (section 5.1): the mapping table is omitted under family 0,
+  /// and a reader of version 1 may treat more as invalid — opusfile
+  /// does.
+  #[error("an OpusHead of version {version} is {bytes} bytes, and its fields {fields}")]
+  OpusHeadTooLong {
+    /// The version byte.
+    version: u8,
+    /// The extradata's bytes.
+    bytes: usize,
+    /// The bytes its fields take: 19, and the mapping table's where the
+    /// family has one.
+    fields: usize,
+  },
   /// Opus: the extradata does not open with `OpusHead`.
   #[error("the Opus extradata does not open with `OpusHead`")]
   OpusHeadSignature,
