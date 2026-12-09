@@ -345,24 +345,41 @@ mod aarch64 {
     }
   }
 
-  /// 16 bytes of the run as a lane, the first byte the highest terms: the
-  /// high half and the low half.
+  /// A fold's two constants in one register: the high half's above the
+  /// low half's.
   #[inline]
   #[target_feature(enable = "neon")]
-  fn load(block: &[u8; 16]) -> (u64, u64) {
-    // SAFETY: `block` is 16 readable bytes.
-    let bytes = unsafe { vld1q_u8(block.as_ptr()) };
-    // Each half's bytes reversed: its first byte becomes its highest.
-    let halves = vreinterpretq_u64_u8(vrev64q_u8(bytes));
-    (vgetq_lane_u64::<0>(halves), vgetq_lane_u64::<1>(halves))
+  fn constants((high, low): (u64, u64)) -> poly64x2_t {
+    vreinterpretq_p64_u64(vcombine_u64(vcreate_u64(low), vcreate_u64(high)))
   }
 
-  /// `lane` moved forward over a fold's distance, and `next` added.
+  /// 16 bytes end for end: each half's bytes reversed, and the halves
+  /// exchanged.
+  #[inline]
+  #[target_feature(enable = "neon")]
+  fn reversed(bytes: uint8x16_t) -> uint8x16_t {
+    let halves = vrev64q_u8(bytes);
+    vextq_u8::<8>(halves, halves)
+  }
+
+  /// 16 bytes of the run as a lane: the first byte the highest terms.
+  #[inline]
+  #[target_feature(enable = "neon")]
+  fn load(block: &[u8; 16]) -> uint8x16_t {
+    // SAFETY: `block` is 16 readable bytes, and the load is unaligned.
+    reversed(unsafe { vld1q_u8(block.as_ptr()) })
+  }
+
+  /// `lane` moved forward over a fold's distance. The lane stays in its
+  /// vector register: both multiplies read their halves from it where
+  /// they lie.
   #[inline]
   #[target_feature(enable = "neon,aes")]
-  fn forward((high, low): (u64, u64), by: (u64, u64), next: (u64, u64)) -> (u64, u64) {
-    let product = vmull_p64(high, by.0) ^ vmull_p64(low, by.1);
-    ((product >> 64) as u64 ^ next.0, product as u64 ^ next.1)
+  fn forward(lane: uint8x16_t, by: poly64x2_t) -> uint8x16_t {
+    let lane = vreinterpretq_p64_u8(lane);
+    let high = vmull_high_p64(lane, by);
+    let low = vmull_p64(vgetq_lane_p64::<0>(lane), vgetq_lane_p64::<0>(by));
+    veorq_u8(vreinterpretq_u8_p128(high), vreinterpretq_u8_p128(low))
   }
 
   /// The 16 bytes congruent to every whole 16-byte block of `bytes`, the
@@ -371,30 +388,37 @@ mod aarch64 {
   pub(super) fn fold(crc: u32, bytes: &[u8]) -> [u8; 16] {
     let (blocks, _) = bytes.as_chunks::<16>();
     let (first, mut rest) = blocks.split_at(4);
-    // The register enters above the run's first four bytes.
-    let entry = load(&first[0]);
+    // The register enters above the run's first four bytes: the lane's
+    // highest 32 terms.
+    let register = vreinterpretq_u8_u32(vsetq_lane_u32::<3>(crc, vdupq_n_u32(0)));
     let mut lanes = [
-      (entry.0 ^ (u64::from(crc) << 32), entry.1),
+      veorq_u8(load(&first[0]), register),
       load(&first[1]),
       load(&first[2]),
       load(&first[3]),
     ];
+    let by = constants(FOLD_512);
     while let Some((step, after)) = rest.split_first_chunk::<4>() {
-      lanes[0] = forward(lanes[0], FOLD_512, load(&step[0]));
-      lanes[1] = forward(lanes[1], FOLD_512, load(&step[1]));
-      lanes[2] = forward(lanes[2], FOLD_512, load(&step[2]));
-      lanes[3] = forward(lanes[3], FOLD_512, load(&step[3]));
+      lanes[0] = veorq_u8(forward(lanes[0], by), load(&step[0]));
+      lanes[1] = veorq_u8(forward(lanes[1], by), load(&step[1]));
+      lanes[2] = veorq_u8(forward(lanes[2], by), load(&step[2]));
+      lanes[3] = veorq_u8(forward(lanes[3], by), load(&step[3]));
       rest = after;
     }
-    let mut lane = forward(lanes[0], FOLD_384, lanes[3]);
-    lane = forward(lanes[1], FOLD_256, lane);
-    lane = forward(lanes[2], FOLD_128, lane);
+    let mut lane = veorq_u8(
+      veorq_u8(
+        forward(lanes[0], constants(FOLD_384)),
+        forward(lanes[1], constants(FOLD_256)),
+      ),
+      veorq_u8(forward(lanes[2], constants(FOLD_128)), lanes[3]),
+    );
+    let by = constants(FOLD_128);
     for block in rest {
-      lane = forward(lane, FOLD_128, load(block));
+      lane = veorq_u8(forward(lane, by), load(block));
     }
     let mut out = [0u8; 16];
-    out[..8].copy_from_slice(&lane.0.to_be_bytes());
-    out[8..].copy_from_slice(&lane.1.to_be_bytes());
+    // SAFETY: `out` is 16 writable bytes, and the store is unaligned.
+    unsafe { vst1q_u8(out.as_mut_ptr(), reversed(lane)) };
     out
   }
 }
@@ -451,7 +475,9 @@ mod tests {
   /// value.
   #[test]
   fn the_tables_answer_the_definition() {
-    let bytes = noise(300, 1);
+    // Miri interprets the definition a bit at a time: there, four steps
+    // of eight and their remainders.
+    let bytes = noise(if cfg!(miri) { 40 } else { 300 }, 1);
     for len in 0..bytes.len() {
       for crc in [0, 0xFFFF_FFFF, 0x89A1_897F] {
         assert_eq!(
@@ -467,12 +493,14 @@ mod tests {
   /// nothing up past several folds of 64 bytes and a page's largest, at
   /// every alignment of the run in memory, from zero and from a register
   /// of no particular value. On a processor with no carry-less multiply,
-  /// and under Miri, the roads are one, and the law holds of it.
+  /// and under Miri, the roads are one, and the law holds of it — which
+  /// is why Miri is given two alignments and the lengths about the first
+  /// fold alone: there is no second road there for the rest to tell apart.
   #[test]
   fn every_road_answers_the_scalar_checksum() {
-    let lens = if cfg!(miri) { 200 } else { 1100 };
+    let (lens, aligns) = if cfg!(miri) { (80, 2) } else { (1100, 16) };
     let bytes = noise(lens + 16, 2);
-    for align in 0..16 {
+    for align in 0..aligns {
       for len in 0..=lens {
         let run = &bytes[align..align + len];
         for crc in [0, 0xDEAD_BEEF] {
@@ -500,7 +528,7 @@ mod tests {
   /// page's header and body are summed.
   #[test]
   fn runs_join_wherever_they_are_cut() {
-    let len = if cfg!(miri) { 150 } else { 700 };
+    let len = if cfg!(miri) { 80 } else { 700 };
     let bytes = noise(len, 4);
     let whole = scalar(0, &bytes);
     for cut in 0..=len {
@@ -531,18 +559,50 @@ mod tests {
     }
   }
 
-  /// **The road taken is one this build can take.**
+  /// **The road taken is the fold, wherever the processor has the
+  /// multiply**: asked of the processor here, apart from the module's own
+  /// asking, so that a fold compiled out, or never found, fails this law —
+  /// and does not leave the law of the roads to hold of the tables alone.
   #[test]
-  fn the_road_taken_is_this_targets() {
-    let roads: &[Road] = if cfg!(miri) {
-      &[Road::Scalar]
-    } else if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
-      &[Road::Scalar, Road::Pclmulqdq]
-    } else if cfg!(all(target_arch = "aarch64", target_endian = "little")) {
-      &[Road::Scalar, Road::Pmull]
+  fn the_road_taken_is_the_fold_where_the_processor_has_it() {
+    assert_eq!(Road::taken(), the_processors_road());
+  }
+
+  /// The road this processor has: asked at run time with `std`, and of
+  /// the build's target features without, as the module itself must.
+  #[allow(unreachable_code)]
+  fn the_processors_road() -> Road {
+    // Miri interprets no vendor intrinsic.
+    if cfg!(miri) {
+      return Road::Scalar;
+    }
+    #[cfg(all(feature = "std", any(target_arch = "x86", target_arch = "x86_64")))]
+    return if std::is_x86_feature_detected!("pclmulqdq") && std::is_x86_feature_detected!("ssse3") {
+      Road::Pclmulqdq
     } else {
-      &[Road::Scalar]
+      Road::Scalar
     };
-    assert!(roads.contains(&Road::taken()), "{:?}", Road::taken());
+    #[cfg(all(feature = "std", target_arch = "aarch64", target_endian = "little"))]
+    return if std::arch::is_aarch64_feature_detected!("aes") {
+      Road::Pmull
+    } else {
+      Road::Scalar
+    };
+    if cfg!(all(
+      any(target_arch = "x86", target_arch = "x86_64"),
+      target_feature = "pclmulqdq",
+      target_feature = "ssse3"
+    )) {
+      Road::Pclmulqdq
+    } else if cfg!(all(
+      target_arch = "aarch64",
+      target_endian = "little",
+      target_feature = "aes",
+      target_feature = "neon"
+    )) {
+      Road::Pmull
+    } else {
+      Road::Scalar
+    }
   }
 }

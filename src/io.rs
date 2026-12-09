@@ -57,7 +57,7 @@ impl<W: io::Write> Writer<W> {
       written: 0,
       failed: false,
     };
-    writer.drain(Muxer::headers)?;
+    writer.drain(|muxer| muxer.headers())?;
     Ok(writer)
   }
 
@@ -77,7 +77,7 @@ impl<W: io::Write> Writer<W> {
   /// Ends every track still open, writes their last pages, flushes the
   /// sink and hands it back.
   pub fn finish(mut self) -> Result<W, WriteError> {
-    self.drain(Muxer::finish)?;
+    self.drain(|muxer| muxer.finish())?;
     let flushed = self.sink.flush();
     self.wrote(flushed)?;
     Ok(self.sink)
@@ -101,9 +101,9 @@ impl<W: io::Write> Writer<W> {
   }
 
   /// Writes the pages `call` answers.
-  fn drain<'a, 'p>(
-    &'a mut self,
-    call: impl FnOnce(&'a mut Muxer) -> Result<Pages<'a, 'p>, MuxRefusal>,
+  fn drain<'p>(
+    &mut self,
+    call: impl for<'m> FnOnce(&'m mut Muxer) -> Result<Pages<'m, 'p>, MuxRefusal>,
   ) -> Result<(), WriteError> {
     self.live()?;
     let mut pages = call(&mut self.muxer)?;
@@ -114,6 +114,14 @@ impl<W: io::Write> Writer<W> {
         self.failed = true;
         return Err(WriteError::Io(error));
       }
+    }
+    drop(pages);
+    // Every page was read, so the muxer has not failed for one unread:
+    // this holds an end the muxer could not make to an error, and not to
+    // a stream that stops short and says nothing.
+    if self.muxer.is_failed() {
+      self.failed = true;
+      return Err(WriteError::Refused(MuxRefusal::Failed));
     }
     Ok(())
   }

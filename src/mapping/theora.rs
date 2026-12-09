@@ -52,16 +52,22 @@ const IDENTIFICATION_BYTES: usize = 42;
 pub struct Headers<'a> {
   identification: &'a [u8],
   setup: &'a [u8],
+  /// The encoder's own comment header, where the extradata held one.
+  encoder_comment: Option<&'a [u8]>,
 }
 
 impl<'a> Headers<'a> {
   /// The headers in an encoder's extradata, as FFmpeg's hand them: three
   /// packets in Xiph's lacing, or behind 16-bit lengths. The comment
-  /// header among them is not kept.
+  /// header among them is the encoder's own, and is not written — the
+  /// track's comment is, in its place: it is kept where it can be read
+  /// ([`Self::encoder_comment`]).
   pub fn from_extradata(extradata: &'a [u8]) -> Result<Self, HeaderRefusal> {
-    let [identification, _, setup] =
+    let [identification, comment, setup] =
       split_xiph(extradata, IDENTIFICATION_BYTES).ok_or(HeaderRefusal::XiphHeaders)?;
-    Self::new(identification, setup)
+    let mut headers = Self::new(identification, setup)?;
+    headers.encoder_comment = Some(comment);
+    Ok(headers)
   }
 
   /// The identification header and the setup header, each a packet.
@@ -81,6 +87,7 @@ impl<'a> Headers<'a> {
     Ok(Self {
       identification,
       setup,
+      encoder_comment: None,
     })
   }
 
@@ -92,6 +99,13 @@ impl<'a> Headers<'a> {
   /// The setup header packet.
   pub const fn setup(&self) -> &'a [u8] {
     self.setup
+  }
+
+  /// The comment header packet the extradata held: the encoder's own,
+  /// which no page of the stream holds. `None` of headers given apart
+  /// ([`Self::new`]).
+  pub const fn encoder_comment(&self) -> Option<&'a [u8]> {
+    self.encoder_comment
   }
 
   /// The stream's clock: its frame rate, `FRN` frames every `FRD`
@@ -258,6 +272,27 @@ pub(crate) mod tests {
       !Headers::new(&old, b"\x82theora")
         .expect("headers")
         .counts_frame_ends()
+    );
+  }
+
+  /// **The encoder's comment header is not written, and is not lost**:
+  /// extradata's three packets give the two that are written and the one
+  /// that is not, where a caller can read it.
+  #[test]
+  fn the_extradata_keeps_the_encoders_comment_header() {
+    let first = identification(1, (25, 1), 6);
+    let setup = b"\x82theora and the tables";
+    let mut extradata = vec![2, 42, 9];
+    extradata.extend_from_slice(&first);
+    extradata.extend_from_slice(b"\x81theora--");
+    extradata.extend_from_slice(setup);
+    let headers = Headers::from_extradata(&extradata).expect("three headers");
+    assert_eq!(headers.identification(), first);
+    assert_eq!(headers.setup(), setup);
+    assert_eq!(headers.encoder_comment(), Some(&b"\x81theora--"[..]));
+    assert_eq!(
+      Headers::new(&first, setup).map(|apart| apart.encoder_comment()),
+      Ok(None)
     );
   }
 

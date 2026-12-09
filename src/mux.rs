@@ -75,7 +75,9 @@
 //! - **An encoder's own comment header.** Vorbis's and Theora's extradata
 //!   hold one; the comment written is the track's [`Comment`], behind the
 //!   mapping's prefix, as in FFmpeg's writer (`ogg_init`, `oggenc.c`
-//!   581–596).
+//!   581–596). The encoder's is kept where a caller can read it, to carry
+//!   over what it wants of it ([`vorbis::Headers::encoder_comment`],
+//!   [`theora::Headers::encoder_comment`]).
 //! - **FLAC metadata blocks past STREAMINFO.** A seek table, a picture or
 //!   an application block in the extradata is not written: the stream's
 //!   headers are the STREAMINFO block and the comment.
@@ -600,14 +602,20 @@ impl Muxer {
     self.phase == Phase::Headers
   }
 
-  /// Whether every track has ended.
+  /// Whether the stream has ended: [`Self::finish`]'s pages were read.
   pub fn is_finished(&self) -> bool {
     self.phase == Phase::Finished
   }
 
+  /// Whether the muxer failed — a call's pages were left unread — and
+  /// refuses every call ([`MuxRefusal::Failed`]).
+  pub fn is_failed(&self) -> bool {
+    self.phase == Phase::Failed
+  }
+
   /// Every track's header pages, in the order a physical stream opens
   /// with (see [the module](self)). Read once, before any packet.
-  pub fn headers(&mut self) -> Result<Pages<'_, '_>, MuxRefusal> {
+  pub fn headers(&mut self) -> Result<Pages<'_, 'static>, MuxRefusal> {
     match self.phase {
       Phase::Headers => {}
       Phase::Packets => return Err(MuxRefusal::HeadersWritten),
@@ -692,7 +700,7 @@ impl Muxer {
   /// Ends every track still open, and answers their last pages, in the
   /// order of the tracks' last packets' times. After them the muxer takes
   /// nothing.
-  pub fn finish(&mut self) -> Result<Pages<'_, '_>, MuxRefusal> {
+  pub fn finish(&mut self) -> Result<Pages<'_, 'static>, MuxRefusal> {
     self.takes_packets()?;
     Ok(Pages {
       muxer: self,

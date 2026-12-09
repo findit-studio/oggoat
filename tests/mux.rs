@@ -592,6 +592,7 @@ fn pages_left_unread_fail_the_muxer() {
     assert_eq!(muxer.end_track(0).map(|_| ()), Err(MuxRefusal::Failed));
     assert_eq!(muxer.finish().map(|_| ()), Err(MuxRefusal::Failed));
     assert_eq!(muxer.headers().map(|_| ()), Err(MuxRefusal::Failed));
+    assert!(muxer.is_failed());
     assert!(!muxer.is_finished());
   };
   let track = Track::new(Serial::new(1), material.codec(Kind::Opus));
