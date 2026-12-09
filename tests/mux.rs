@@ -16,7 +16,7 @@ use oggoat::{
   page::{BODY_BYTES_MAX, Serial},
 };
 use proptest::prelude::*;
-use support::{RawStream, noise, read_with_ogg_crate, synth};
+use support::{RawStream, read_with_ogg_crate, synth};
 
 /// The pre-skip of the Opus streams here: libopus's, at 48 kHz.
 const PRE_SKIP: u16 = 312;
@@ -192,13 +192,13 @@ fn read_back(bytes: &[u8]) -> Vec<RawStream> {
   streams
 }
 
-/// **A stream opens with every track's first page, the videos' first**,
-/// each holding its mapping's first header packet alone; then each
-/// track's other headers, in the table's order, on pages of their own —
+/// **A stream opens with every track's first page, in the table's
+/// order**, each holding its mapping's first header packet alone; then
+/// each track's other headers, in that order, on pages of their own —
 /// and every header packet is the one its mapping's specification
 /// writes, the comment the track's own.
 #[test]
-fn a_stream_opens_with_every_first_page_the_videos_first() {
+fn a_stream_opens_with_every_tracks_first_page() {
   let material = Material::new();
   let kinds = [
     Kind::Opus,
@@ -229,8 +229,9 @@ fn a_stream_opens_with_every_first_page_the_videos_first() {
 
   let pages = support::pages(&out);
   let serials: Vec<u32> = pages.iter().map(|page| page.serial).collect();
-  // Theora and VP8, then Opus, Vorbis and FLAC; then the table's order.
-  assert_eq!(serials, [101, 103, 100, 102, 104, 100, 101, 102, 103, 104]);
+  // Every first page, then every track's other headers: the table's
+  // order both times, so that track `n` reads back as stream `n`.
+  assert_eq!(serials, [100, 101, 102, 103, 104, 100, 101, 102, 103, 104]);
   assert!(pages[..5].iter().all(|page| page.is_first()));
   assert!(pages.iter().all(|page| page.granule == 0));
   let header_bytes = out.len();
@@ -253,7 +254,14 @@ fn a_stream_opens_with_every_first_page_the_videos_first() {
     1,
     &mut out,
   );
-  write(&mut muxer, 2, &noise(40, 3), 0, 1024, &mut out);
+  write(
+    &mut muxer,
+    2,
+    &synth::vorbis_packet(3, 40),
+    0,
+    1024,
+    &mut out,
+  );
   write(
     &mut muxer,
     3,
@@ -262,7 +270,7 @@ fn a_stream_opens_with_every_first_page_the_videos_first() {
     1,
     &mut out,
   );
-  write(&mut muxer, 4, &noise(40, 5), 0, 4096, &mut out);
+  write(&mut muxer, 4, &synth::flac_frame(5, 40), 0, 4096, &mut out);
   assert_eq!(
     out.len(),
     header_bytes,
@@ -636,7 +644,14 @@ fn the_end_comes_in_the_order_of_the_last_packets() {
       960,
       &mut out,
     );
-    write(&mut muxer, 2, &noise(20, 8), index * 1024, 1024, &mut out);
+    write(
+      &mut muxer,
+      2,
+      &synth::vorbis_packet(8, 20),
+      index * 1024,
+      1024,
+      &mut out,
+    );
   }
   let before = support::pages(&out).len();
   assert_eq!(drain(muxer.finish().expect("an end"), &mut out), 4);
@@ -756,7 +771,9 @@ fn the_adapter_writes_the_muxers_pages_and_nothing_else() {
   let frames: Vec<Vec<u8>> = (0..40u64)
     .map(|index| synth::vp8_frame(index % 12 == 0, true, index, 700))
     .collect();
-  let audio: Vec<Vec<u8>> = (0..70u64).map(|index| noise(90, 100 + index)).collect();
+  let audio: Vec<Vec<u8>> = (0..70u64)
+    .map(|index| synth::vorbis_packet(100 + index, 90))
+    .collect();
 
   let mut by_hand = Vec::new();
   let mut muxer = opened(&material, &kinds, Options::default(), &mut by_hand);
@@ -861,7 +878,7 @@ fn a_sink_that_fails_ends_the_output_there() {
 
   let failed = |writer: &mut Writer<Failing>| {
     assert!(matches!(
-      writer.write(0, Packet::new(b"x", 1 << 40, 64)),
+      writer.write(0, Packet::new(b"\0", 1 << 40, 64)),
       Err(WriteError::Refused(MuxRefusal::Failed))
     ));
     assert!(matches!(
@@ -876,11 +893,11 @@ fn a_sink_that_fails_ends_the_output_there() {
   };
 
   // In a packet's pages.
-  let big = noise(3 * BODY_BYTES_MAX, 1);
+  let big = synth::vorbis_packet(1, 3 * BODY_BYTES_MAX);
   let mut writer =
     Writer::open(sink(headers + 70_000), &tracks, Options::default()).expect("a table");
   writer
-    .write(0, Packet::new(b"small", 0, 64))
+    .write(0, Packet::new(b"\0small", 0, 64))
     .expect("a packet");
   let error = writer
     .write(0, Packet::new(&big, 64, 64))
@@ -896,7 +913,7 @@ fn a_sink_that_fails_ends_the_output_there() {
   // At a track's last page.
   let mut writer = Writer::open(sink(headers), &tracks, Options::default()).expect("a table");
   writer
-    .write(0, Packet::new(b"held", 0, 64))
+    .write(0, Packet::new(b"\0held", 0, 64))
     .expect("a packet");
   assert!(matches!(writer.end_track(0), Err(WriteError::Io(_))));
   failed(&mut writer);
@@ -904,7 +921,7 @@ fn a_sink_that_fails_ends_the_output_there() {
   // At the end.
   let mut writer = Writer::open(sink(headers), &tracks, Options::default()).expect("a table");
   writer
-    .write(0, Packet::new(b"held", 0, 64))
+    .write(0, Packet::new(b"\0held", 0, 64))
     .expect("a packet");
   assert_eq!(writer.written(), headers as u64);
   assert!(matches!(writer.finish(), Err(WriteError::Io(_))));
@@ -949,7 +966,12 @@ impl Model {
       }
       Kind::Vorbis | Kind::Flac => {
         let duration = if long { 4096 } else { 576 };
-        (noise(len, seed), duration, pts as u64 + duration)
+        let data = if self.kind == Kind::Vorbis {
+          synth::vorbis_packet(seed, len)
+        } else {
+          synth::flac_frame(seed, len)
+        };
+        (data, duration, pts as u64 + duration)
       }
       Kind::Theora => {
         // The Theora specification, A.2.3: the count of the frame's key

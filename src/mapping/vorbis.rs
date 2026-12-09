@@ -15,9 +15,12 @@
 //!
 //! The samples through a packet's end, at the stream's sample rate: its
 //! presentation time and its duration, as the encoder states them
-//! ([`Timeline`]). A packet's own block sizes are not read — they lie
-//! behind the setup header's mode table — so the times are the caller's
-//! word, held only to going forward.
+//! ([`Timeline`]). A packet that is not an audio packet — empty, or its
+//! first bit a header's — is refused by name
+//! ([`PacketRefusal::VorbisNotAudio`]): a decoder passes over it, so its
+//! samples are none. An audio packet's own block sizes are not read — they
+//! lie behind the setup header's mode table — so the times are the
+//! caller's word, held only to going forward.
 
 use super::{HeaderRefusal, Packet, PacketRefusal, Placed, TickRate, position, split_xiph};
 use crate::page::Placement;
@@ -102,6 +105,12 @@ impl<'a> Headers<'a> {
   }
 }
 
+/// Whether a packet is an audio packet: one of a byte at least, its
+/// first bit clear (the Vorbis I specification, 4.3.1).
+pub const fn is_audio(packet: &[u8]) -> bool {
+  matches!(packet, [first, ..] if *first & 1 == 0)
+}
+
 /// The position rule: the samples through a packet's end, going forward.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timeline {
@@ -112,6 +121,9 @@ pub struct Timeline {
 impl Timeline {
   /// Where `packet` lies, and the timeline after it.
   pub fn place(&self, packet: &Packet<'_>) -> Result<(Self, Placed), PacketRefusal> {
+    if !is_audio(packet.data()) {
+      return Err(PacketRefusal::VorbisNotAudio);
+    }
     let (position, end) = position(packet, 0)?;
     if let Some(last) = self.last
       && end < last
@@ -237,5 +249,21 @@ pub(crate) mod tests {
     );
     // An equal end is a packet of no sample, which the first one is.
     assert!(timeline.place(&Packet::new(&[0], 576, 0)).is_ok());
+  }
+
+  /// **A packet a decoder passes over is refused by name**: one of no
+  /// bytes, and a header among the audio.
+  #[test]
+  fn a_packet_that_is_not_audio_is_refused() {
+    let timeline = Headers::new(&identification(2, 44_100), b"\x05vorbis")
+      .expect("headers")
+      .timeline();
+    for packet in [&[][..], &[1], b"\x05vorbis"] {
+      assert_eq!(
+        timeline.place(&Packet::new(packet, 0, 64)),
+        Err(PacketRefusal::VorbisNotAudio)
+      );
+    }
+    assert!(is_audio(&[0xFE]) && !is_audio(&[0xFF]));
   }
 }

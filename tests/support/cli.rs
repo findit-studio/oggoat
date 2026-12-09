@@ -72,6 +72,12 @@ impl Tools {
   /// bytes and extradata (kept by NUT), their times as the encoder stated
   /// them (`framecrc`), and FFmpeg's own Ogg of them.
   pub fn encode(&self, inputs: &[&str], arguments: &[&str]) -> Encoded {
+    self.encode_with(inputs, arguments, "")
+  }
+
+  /// [`Self::encode`], FFmpeg's own Ogg written with `ogg_options`: its
+  /// muxer's, each behind a colon, as `:page_duration=0`.
+  pub fn encode_with(&self, inputs: &[&str], arguments: &[&str], ogg_options: &str) -> Encoded {
     let dir = tempfile::tempdir().expect("a directory for the corpus");
     let mut command = Command::new(&self.ffmpeg);
     command.current_dir(dir.path()).args(["-v", "error", "-y"]);
@@ -85,7 +91,7 @@ impl Tools {
     command.args([
       "-f",
       "tee",
-      "[f=nut]packets.nut|[f=framecrc]packets.crc|[f=ogg]ffmpeg.ogg",
+      &format!("[f=nut]packets.nut|[f=framecrc]packets.crc|[f=ogg{ogg_options}]ffmpeg.ogg"),
     ]);
     let output = command.output().expect("ffmpeg runs");
     assert!(
@@ -107,6 +113,13 @@ impl Tools {
         channels: number(stream.get("channels")).map(|channels| channels as u8),
         width: number(stream.get("width")).map(|width| width as u16),
         height: number(stream.get("height")).map(|height| height as u16),
+        aspect: stream
+          .get("sample_aspect_ratio")
+          .and_then(Value::as_str)
+          .and_then(|ratio| ratio.split_once(':'))
+          .and_then(|(numerator, denominator)| {
+            Some((numerator.parse().ok()?, denominator.parse().ok()?))
+          }),
       })
       .collect();
     let mut stated = Vec::new();
@@ -235,6 +248,8 @@ pub struct EncodedStream {
   pub channels: Option<u8>,
   pub width: Option<u16>,
   pub height: Option<u16>,
+  /// The pixel aspect ratio the encoder stated.
+  pub aspect: Option<(u32, u32)>,
 }
 
 /// A packet of an encoder run.

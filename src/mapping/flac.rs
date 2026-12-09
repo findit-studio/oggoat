@@ -14,7 +14,11 @@
 //! # The position
 //!
 //! The samples through a packet's end, at the stream's sample rate, each
-//! packet one frame ([`Timeline`]). A frame's own header is not read: the
+//! packet one frame ([`Timeline`]). A packet that does not open with a
+//! frame's sync code is refused by name
+//! ([`PacketRefusal::FlacNotAFrame`]) — the packet of no bytes FFmpeg's
+//! encoder ends with among them, which carries a STREAMINFO to rewrite
+//! and no frame. Past the sync code a frame's header is not read: the
 //! times are the caller's word, held only to going forward.
 
 use super::{HeaderRefusal, Packet, PacketRefusal, Placed, TickRate, position};
@@ -107,6 +111,13 @@ impl StreamInfo {
   }
 }
 
+/// Whether a packet opens as a frame does: 15 bits of sync code, and the
+/// bit that says whether its blocks are of one size (RFC 9639, section
+/// 9.1).
+pub const fn is_frame(packet: &[u8]) -> bool {
+  matches!(packet, [0xFF, 0xF8 | 0xF9, ..])
+}
+
 /// The position rule: the samples through a packet's end, going forward.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timeline {
@@ -117,6 +128,9 @@ pub struct Timeline {
 impl Timeline {
   /// Where `packet` lies, and the timeline after it.
   pub fn place(&self, packet: &Packet<'_>) -> Result<(Self, Placed), PacketRefusal> {
+    if !is_frame(packet.data()) {
+      return Err(PacketRefusal::FlacNotAFrame);
+    }
     let (position, end) = position(packet, 0)?;
     if let Some(last) = self.last
       && end < last
@@ -247,5 +261,23 @@ pub(crate) mod tests {
         offered: 4607
       })
     );
+  }
+
+  /// **A packet that is not a frame is refused by name**: one of no
+  /// bytes, as FFmpeg's encoder ends with, a metadata block, a sync code
+  /// with its reserved bit set.
+  #[test]
+  fn a_packet_that_is_not_a_frame_is_refused() {
+    let timeline = StreamInfo::from_extradata(&streaminfo(2, 44_100))
+      .expect("a block")
+      .timeline();
+    for packet in [&[][..], &[0xFF], b"fLaC", &[0xFF, 0xFA, 0], &[0xFE, 0xF8]] {
+      assert_eq!(
+        timeline.place(&Packet::new(packet, 0, 4096)),
+        Err(PacketRefusal::FlacNotAFrame),
+        "{packet:?}"
+      );
+    }
+    assert!(is_frame(&[0xFF, 0xF9]) && is_frame(&[0xFF, 0xF8, 0xC9]));
   }
 }

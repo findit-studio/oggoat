@@ -61,6 +61,22 @@ pub fn xiph_laced(packets: [&[u8]; 3]) -> Vec<u8> {
   out
 }
 
+/// A Vorbis audio packet: its first bit clear (the Vorbis I
+/// specification, 4.3.1).
+pub fn vorbis_packet(seed: u64, len: usize) -> Vec<u8> {
+  let mut packet = super::noise(len.max(1), seed);
+  packet[0] &= !1;
+  packet
+}
+
+/// A FLAC frame's opening, and noise: the sync code and a stream of
+/// blocks of one size (RFC 9639, section 9.1).
+pub fn flac_frame(seed: u64, len: usize) -> Vec<u8> {
+  let mut packet = super::noise(len.max(2), seed);
+  packet[..2].copy_from_slice(&[0xFF, 0xF8]);
+  packet
+}
+
 /// A FLAC STREAMINFO block's 34 bytes (RFC 9639, section 8.2).
 pub fn flac_streaminfo(channels: u8, sample_rate: u32, bits: u8) -> Vec<u8> {
   let mut block = Vec::new();

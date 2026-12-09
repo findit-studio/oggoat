@@ -30,12 +30,18 @@
 //!
 //! [`Muxer::headers`] hands out every track's header pages, as RFC 3533
 //! rules a stream of several (section 4): each track's first page, which
-//! holds its first header packet alone, before any other page — the video
-//! tracks' first, then the rest, in the table's order: the order the RFC
-//! leaves a mapping to rule, and Xiph's own writers keep, so that what
-//! reads one page finds the video; then the pages of each track's other
-//! headers, track by track, the last of them ended there, so that a
-//! track's first packet of data begins a page.
+//! holds its first header packet alone, before any other page, in the
+//! table's order; then the pages of each track's other headers, track by
+//! track, the last of them ended there, so that a track's first packet of
+//! data begins a page.
+//!
+//! The table's order is the caller's word, and is kept: a reader numbers
+//! the streams by their first pages, so that track `n` of the table reads
+//! back as stream `n`, as from FFmpeg's writer (`ogg_write_header`,
+//! `oggenc.c`). The RFC lets a mapping rule that a video stream's first
+//! page comes first, and Xiph's own tools put it so, for what names a
+//! file by one page: a caller that wants that order puts the video track
+//! first in the table.
 //!
 //! After them, a page leaves when its stream finishes it, in the call
 //! that finished it. The muxer holds no page back to sort it among the
@@ -124,12 +130,6 @@ impl Codec<'_> {
       Self::Theora(headers) => headers.tick_rate(),
       Self::Vp8(header) => header.tick_rate(),
     }
-  }
-
-  /// Whether the track is video: its first page goes before an audio
-  /// track's.
-  pub const fn is_video(&self) -> bool {
-    matches!(self, Self::Theora(_) | Self::Vp8(_))
   }
 
   /// The bytes before and after the comment in its header packet, a
@@ -422,7 +422,6 @@ struct Stream {
   pages: LogicalStream<Vec<u8>>,
   timeline: Timeline,
   rate: TickRate,
-  video: bool,
   /// Where each header packet lies in the muxer's header buffer.
   headers: [(usize, usize); HEADERS_MAX],
   /// The header packets the mapping has.
@@ -541,7 +540,6 @@ impl Muxer {
         pages,
         timeline: entry.codec.timeline(),
         rate: entry.codec.tick_rate(),
-        video: entry.codec.is_video(),
         headers,
         header_count,
         page_start: 0,
@@ -724,24 +722,6 @@ impl Muxer {
     Ok(stream)
   }
 
-  /// The track whose first page is the `nth` of the stream: the video
-  /// tracks', then the others', each in the table's order.
-  fn first_page_track(&self, nth: usize) -> usize {
-    let video = self.streams.iter().filter(|stream| stream.video).count();
-    let (of_video, nth) = if nth < video {
-      (true, nth)
-    } else {
-      (false, nth - video)
-    };
-    self
-      .streams
-      .iter()
-      .enumerate()
-      .filter(|(_, stream)| stream.video == of_video)
-      .nth(nth)
-      .map_or(0, |(track, _)| track)
-  }
-
   /// Lays header packets until a page is finished, which is answered with
   /// its track, or every header page has left.
   fn next_header(&mut self, cursor: &mut HeaderCursor) -> Option<(usize, Handed)> {
@@ -762,11 +742,7 @@ impl Muxer {
         };
         continue;
       }
-      let track = if cursor.rest {
-        cursor.nth
-      } else {
-        self.first_page_track(cursor.nth)
-      };
+      let track = cursor.nth;
       let stream = &mut self.streams[track];
       match &mut cursor.stage {
         Stage::Begin => {
@@ -932,7 +908,7 @@ impl Out<'_> {
 struct HeaderCursor {
   /// Whether the first pages have left, and the other headers are laid.
   rest: bool,
-  /// The track's place in this pass's order.
+  /// The track.
   nth: usize,
   /// The header packet of the track.
   packet: usize,

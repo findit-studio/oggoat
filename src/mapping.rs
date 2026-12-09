@@ -280,6 +280,18 @@ pub enum PacketRefusal {
   /// stream's last packet is cut short (RFC 7845, section 4.4).
   #[error("an Opus packet follows one cut short, which only the last may be")]
   OpusAfterCut,
+  /// Vorbis: the packet is empty, or its first bit says it is a header:
+  /// a decoder passes over it, and its samples are none (the Vorbis I
+  /// specification, 4.3.1).
+  #[error("the Vorbis packet is not an audio packet")]
+  VorbisNotAudio,
+  /// FLAC: the packet does not open with a frame's sync code, `0xFFF8` or
+  /// `0xFFF9` (RFC 9639, section 9.1): each packet after the headers is
+  /// one frame (section 10.1). The packet of no bytes FFmpeg's encoder
+  /// ends with, which carries its last STREAMINFO beside it, is refused
+  /// so: a stream that is not seekable has no place to put it.
+  #[error("the FLAC packet does not open with a frame's sync code")]
+  FlacNotAFrame,
   /// Theora: the packet's first bit says it is a header.
   #[error("the Theora packet is a header, not a frame")]
   TheoraNotAFrame,
