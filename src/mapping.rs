@@ -251,12 +251,14 @@ pub enum PacketRefusal {
     /// The duration.
     duration: u64,
   },
-  /// The packet ends before the one before it.
-  #[error("a packet ends at {offered} ticks, before the last one's {last}")]
+  /// The packet is counted before the one before it: each where it ends
+  /// — or, in a Theora stream before version 3.2.1, where it is
+  /// presented, which is what such a stream's positions count.
+  #[error("a packet is counted at {offered} ticks, before the last one's {last}")]
   TimeWentBack {
-    /// Where the last packet ended.
+    /// Where the last packet was counted.
     last: i64,
-    /// Where this one ends.
+    /// Where this one is.
     offered: i64,
   },
   /// Opus: the packet is empty, states a count of no frame or of more

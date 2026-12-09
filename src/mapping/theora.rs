@@ -183,9 +183,11 @@ impl Timeline {
         return Err(PacketRefusal::FrameRepeated { end });
       }
       if count < last {
+        // Each count is a position's or a presentation time's, and so
+        // within 63 bits: neither is made of a sum that could pass them.
         return Err(PacketRefusal::TimeWentBack {
-          last: end + (last - count) as i64,
-          offered: end,
+          last: last as i64,
+          offered: count as i64,
         });
       }
     }
@@ -425,5 +427,49 @@ pub(crate) mod tests {
       })
     );
     assert!(timeline.place(&Packet::new(KEY, 4, 1)).is_ok());
+  }
+
+  /// **A refusal at the far end of the clock is a refusal, not an
+  /// overflow**: a frame counted before the last one is named with the
+  /// two counts, whatever its own time and duration sum to — in a stream
+  /// that counts a frame at its start, where a frame's end may lie 2⁶³
+  /// ticks past its count, and in one that counts it at its end.
+  #[test]
+  fn a_refusal_at_the_far_end_of_the_clock_does_not_overflow() {
+    let far = (1i64 << 57) - 1;
+    let (old, _) = timeline(0, 6)
+      .place(&Packet::new(KEY, far, 1))
+      .expect("the first");
+    assert_eq!(
+      old.place(&Packet::new(INTER, 0, i64::MAX as u64)),
+      Err(PacketRefusal::TimeWentBack {
+        last: far,
+        offered: 0
+      })
+    );
+    assert_eq!(
+      old.place(&Packet::new(INTER, i64::MAX, 1)),
+      Err(PacketRefusal::Unrepresentable {
+        pts: i64::MAX,
+        duration: 1
+      })
+    );
+    let (new, _) = timeline(1, 6)
+      .place(&Packet::new(KEY, far - 1, 1))
+      .expect("the first");
+    assert_eq!(
+      new.place(&Packet::new(INTER, i64::MIN, i64::MAX as u64)),
+      Err(PacketRefusal::Unrepresentable {
+        pts: i64::MIN,
+        duration: i64::MAX as u64
+      })
+    );
+    assert_eq!(
+      new.place(&Packet::new(INTER, 0, 1)),
+      Err(PacketRefusal::TimeWentBack {
+        last: far,
+        offered: 1
+      })
+    );
   }
 }
