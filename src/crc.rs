@@ -129,8 +129,8 @@ const FOLD_128: (u64, u64) = fold_constants(128);
 /// A page's checksum is the register after its header and body, from
 /// zero.
 pub fn scalar(mut crc: u32, bytes: &[u8]) -> u32 {
-  let mut steps = bytes.chunks_exact(8);
-  for step in &mut steps {
+  let (steps, rest) = bytes.as_chunks::<8>();
+  for step in steps {
     let high = crc ^ u32::from_be_bytes([step[0], step[1], step[2], step[3]]);
     let low = u32::from_be_bytes([step[4], step[5], step[6], step[7]]);
     crc = TABLES[7][(high >> 24) as usize]
@@ -142,7 +142,7 @@ pub fn scalar(mut crc: u32, bytes: &[u8]) -> u32 {
       ^ TABLES[1][(low >> 8) as usize & 0xFF]
       ^ TABLES[0][low as usize & 0xFF];
   }
-  for &byte in steps.remainder() {
+  for &byte in rest {
     crc = (crc << 8) ^ TABLES[0][((crc >> 24) as u8 ^ byte) as usize];
   }
   crc
