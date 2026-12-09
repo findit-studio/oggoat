@@ -67,7 +67,7 @@
 use super::{
   EndRefusal, HeaderRefusal, Packet, PacketRefusal, Placed, TickRate, end_of, follows, position_of,
 };
-use crate::page::{GranulePosition, Placement};
+use crate::page::{GranulePosition, Placement, SINGLE_PAGE_PACKET_BYTES_MAX};
 
 /// The comment header's prefix.
 pub const TAGS_PREFIX: &[u8; 8] = b"OpusTags";
@@ -148,6 +148,14 @@ impl<'a> Head<'a> {
         version,
         bytes: extradata.len(),
         fields,
+      });
+    }
+    // And a later version's room ends where the first page does: the
+    // header completes on it, alone (sections 3 and 5.1).
+    if extradata.len() > SINGLE_PAGE_PACKET_BYTES_MAX {
+      return Err(HeaderRefusal::OpusHeadPastFirstPage {
+        bytes: extradata.len(),
+        most: SINGLE_PAGE_PACKET_BYTES_MAX,
       });
     }
     Ok(Self { bytes: extradata })
@@ -402,6 +410,17 @@ mod tests {
       assert_eq!(
         Head::parse(&later).map(|head| head.packet().len()),
         Ok(fields + 40)
+      );
+      // Room as far as the first page ends a packet, and not a byte past.
+      later.resize(SINGLE_PAGE_PACKET_BYTES_MAX, 0);
+      assert!(Head::parse(&later).is_ok());
+      later.push(0);
+      assert_eq!(
+        Head::parse(&later),
+        Err(HeaderRefusal::OpusHeadPastFirstPage {
+          bytes: 65_025,
+          most: 65_024
+        })
       );
     }
     assert_eq!(

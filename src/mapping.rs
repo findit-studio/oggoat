@@ -254,6 +254,19 @@ pub enum HeaderRefusal {
     /// family has one.
     fields: usize,
   },
+  /// Opus: the header does not complete on the stream's first page,
+  /// where it stands alone (RFC 7845, section 3): a page's 255 lacing
+  /// values end a packet of 65 024 bytes at most (RFC 3533, section 6).
+  #[error(
+    "an OpusHead of {bytes} bytes does not complete on the first page, which ends one of {most} at most"
+  )]
+  OpusHeadPastFirstPage {
+    /// The extradata's bytes.
+    bytes: usize,
+    /// The most a page ends a packet of:
+    /// [`SINGLE_PAGE_PACKET_BYTES_MAX`](crate::page::SINGLE_PAGE_PACKET_BYTES_MAX).
+    most: usize,
+  },
   /// Opus: the extradata does not open with `OpusHead`.
   #[error("the Opus extradata does not open with `OpusHead`")]
   OpusHeadSignature,
@@ -303,6 +316,20 @@ pub enum HeaderRefusal {
   /// opening `\x80theora`, version 3.2, a frame rate.
   #[error("the Theora identification header is not one a reader opens")]
   TheoraIdentification,
+  /// Theora: a header packet — the setup header, or the comment header
+  /// the track's comment makes — past 65 535 bytes. The format holds it,
+  /// and FFmpeg's reader does not: it hands its decoder the headers each
+  /// behind a 16-bit length (`theora_header`,
+  /// `libavformat/oggparsetheora.c` 131–142 in FFmpeg 9.0.1), and decodes
+  /// every picture of such a stream wrong, saying only "Invalid
+  /// extradata!".
+  #[error(
+    "a Theora header packet of {bytes} bytes: FFmpeg's reader keeps a header's length in 16 bits"
+  )]
+  TheoraHeaderTooLong {
+    /// The packet's bytes.
+    bytes: usize,
+  },
   /// Theora: the third packet does not open `\x82theora`.
   #[error("the Theora setup header does not open `\\x82theora`")]
   TheoraSetup,

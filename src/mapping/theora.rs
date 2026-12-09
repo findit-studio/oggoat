@@ -51,6 +51,10 @@ use crate::page::{GranulePosition, Placement};
 /// The comment header's prefix: its packet type, and the codec's name.
 pub const COMMENT_PREFIX: &[u8; 7] = b"\x81theora";
 
+/// The most bytes a header packet has: the 16 bits FFmpeg's reader keeps
+/// a header's length in ([`HeaderRefusal::TheoraHeaderTooLong`]).
+pub const HEADER_PACKET_BYTES_MAX: usize = 65_535;
+
 /// The bytes of an identification header.
 const IDENTIFICATION_BYTES: usize = 42;
 
@@ -90,6 +94,9 @@ impl<'a> Headers<'a> {
     }
     if !setup.starts_with(b"\x82theora") {
       return Err(HeaderRefusal::TheoraSetup);
+    }
+    if setup.len() > HEADER_PACKET_BYTES_MAX {
+      return Err(HeaderRefusal::TheoraHeaderTooLong { bytes: setup.len() });
     }
     Ok(Self {
       identification,

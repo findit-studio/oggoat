@@ -184,6 +184,12 @@ impl Codec<'_> {
   /// `comment` bytes, or `None` past what a `usize` counts.
   fn header_bytes(&self, comment: usize) -> Result<Option<usize>, HeaderRefusal> {
     let (prefix, suffix) = self.comment_frame(comment)?;
+    if let Self::Theora(_) = self {
+      let bytes = comment.saturating_add(prefix.bytes().len() + suffix);
+      if bytes > theora::HEADER_PACKET_BYTES_MAX {
+        return Err(HeaderRefusal::TheoraHeaderTooLong { bytes });
+      }
+    }
     let others = match self {
       Self::Opus(head) => head.packet().len(),
       Self::Vorbis(headers) => headers.identification().len() + headers.setup().len(),

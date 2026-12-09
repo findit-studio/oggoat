@@ -20,8 +20,8 @@ use std::{collections::BTreeMap, io::Cursor, path::Path, time::Duration};
 use oggoat::{
   comment::{Chapter, Comment, VENDOR},
   io::{WriteError, Writer},
-  mapping::{Packet, PacketRefusal, flac, opus, theora, vorbis, vp8},
-  mux::{Codec, MuxRefusal, MuxReport, Options, Track, Uncarried},
+  mapping::{HeaderRefusal, Packet, PacketRefusal, flac, opus, theora, vorbis, vp8},
+  mux::{Codec, MuxOpenError, MuxRefusal, MuxReport, Options, Track, Uncarried},
   page::Serial,
 };
 use support::{
@@ -797,6 +797,68 @@ fn theora_reads_back_by_every_reader() {
   let encoded = tools.encode(&[PICTURES], &["-c:v", "libtheora", "-q:v", "5", "-g", "12"]);
   assert!(encoded.packets.iter().any(|packet| !packet.key));
   hold(&tools, &encoded);
+}
+
+/// **A Theora header as long as FFmpeg's reader keeps decodes as a short
+/// one does, and one longer is refused**: FFmpeg hands its decoder the
+/// headers each behind a 16-bit length (`theora_header`,
+/// `oggparsetheora.c` 131–142). A comment header of 65 535 bytes gives
+/// every picture a short one gives, with nothing said of it; of 65 536,
+/// the table is refused by name, and the sink has no byte.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn a_theora_header_is_as_long_as_ffmpegs_reader_keeps() {
+  let law = "a_theora_header_is_as_long_as_ffmpegs_reader_keeps";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["libtheora"]) {
+    return;
+  }
+  let encoded = tools.encode(&[PICTURES], &["-c:v", "libtheora", "-q:v", "5", "-g", "12"]);
+  // A comment whose header packet — `\x81theora` and the comment — is
+  // `bytes` long.
+  let empty = Comment::new()
+    .with_fields(&[("C", "")])
+    .encoded_len()
+    .expect("a comment");
+  let value = |bytes: usize| "c".repeat(bytes - theora::COMMENT_PREFIX.len() - empty);
+  let decoded = |comment: Comment<'_>, name: &str| {
+    let ours = mux(&encoded, comment, Options::default());
+    let path = encoded.dir.path().join(name);
+    std::fs::write(&path, &ours).expect("the file");
+    tools.decode(&path)
+  };
+  let short = decoded(Comment::new().with_fields(&[("C", "c")]), "short.ogv");
+  let longest = value(theora::HEADER_PACKET_BYTES_MAX);
+  let fields = [("C", longest.as_str())];
+  let long = Comment::new().with_fields(&fields);
+  assert_eq!(
+    long
+      .encoded_len()
+      .map(|len| len + theora::COMMENT_PREFIX.len()),
+    Ok(65_535)
+  );
+  let (frames, complaints) = decoded(long, "long.ogv");
+  assert_eq!(frames.lines().count(), encoded.packets.len());
+  assert_eq!((frames, complaints.as_str()), (short.0, ""));
+
+  let past = value(65_536);
+  let fields = [("C", past.as_str())];
+  let track = [
+    Track::new(Serial::new(serial(0)), codec(&encoded.streams[0]))
+      .with_comment(Comment::new().with_fields(&fields)),
+  ];
+  let refused = Writer::open(Vec::new(), &track, Options::default()).expect_err("refused");
+  assert!(refused.sink().is_empty());
+  assert!(
+    matches!(
+      refused.error(),
+      WriteError::Open(MuxOpenError::Header {
+        track: 0,
+        refusal: HeaderRefusal::TheoraHeaderTooLong { bytes: 65_536 }
+      })
+    ),
+    "{refused}"
+  );
 }
 
 /// **VP8, as libvpx encodes it in one pass, reads back by every reader**,

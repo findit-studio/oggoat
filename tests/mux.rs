@@ -322,10 +322,22 @@ fn a_stream_opens_with_every_tracks_first_page() {
 )]
 fn a_comment_past_a_page_is_continued_across_pages() {
   let material = Material::new();
-  let picture = "x".repeat(3 * BODY_BYTES_MAX + 7);
-  let fields = [("METADATA_BLOCK_PICTURE", picture.as_str())];
-  let comment = Comment::new().with_fields(&fields);
+  let long = "x".repeat(3 * BODY_BYTES_MAX + 7);
+  // FFmpeg's reader keeps a Theora header's length in 16 bits: its
+  // comment header is as long as that keeps.
+  let empty = Comment::new()
+    .with_fields(&[("METADATA_BLOCK_PICTURE", "")])
+    .encoded_len()
+    .expect("a comment");
+  let longest = "x".repeat(theora::HEADER_PACKET_BYTES_MAX - theora::COMMENT_PREFIX.len() - empty);
   for kind in KINDS {
+    let picture = if kind == Kind::Theora {
+      &longest
+    } else {
+      &long
+    };
+    let fields = [("METADATA_BLOCK_PICTURE", picture.as_str())];
+    let comment = Comment::new().with_fields(&fields);
     let track = Track::new(Serial::new(7), material.codec(kind)).with_comment(comment);
     let mut muxer = Muxer::open(&[track], Options::default()).expect("a table");
     let mut out = Vec::new();
@@ -335,7 +347,7 @@ fn a_comment_past_a_page_is_continued_across_pages() {
     let expected = comment_bytes(VENDOR, &[format!("METADATA_BLOCK_PICTURE={picture}")]);
     let headers = material.headers(kind, &expected);
     assert_eq!(streams[0].data(), headers, "{kind:?}");
-    assert!(streams[0].pages.len() >= 5, "{kind:?}");
+    assert!(streams[0].pages.len() >= 4, "{kind:?}");
     // A header's page states zero where a packet ends on it, and no
     // position where none does (RFC 3533, section 6): FFmpeg's writer and
     // libogg's lay the same pages, RFC 9639's "MUST be 0" of every header
@@ -1320,6 +1332,62 @@ fn a_table_a_muxer_cannot_open_is_refused_by_name() {
     );
     // The same comment is one Opus's header states.
     assert_eq!(open(&[opus.with_comment(comment)]), Ok(()));
+  }
+  // An OpusHead of a later version may be longer than its fields, but it
+  // completes on the first page: one of 65 024 bytes opens behind another
+  // track and is its BOS page's one packet; of one more, the head itself
+  // is refused, so no table holds it.
+  let mut long = vec![0; 65_024];
+  long[..19].copy_from_slice(b"OpusHead\x02\x02\x38\x01\x80\xbb\0\0\0\0\0");
+  let head = opus::Head::parse(&long).expect("a head of a later version");
+  let mut out = Vec::new();
+  let mut muxer = Muxer::open(
+    &[vorbis, Track::new(Serial::new(9), Codec::Opus(head))],
+    Options::default(),
+  )
+  .expect("the head completes on the first page");
+  let mut pages = muxer.headers().expect("the headers");
+  while let Some(page) = pages.next() {
+    out.extend_from_slice(page.header());
+    out.extend_from_slice(page.body());
+  }
+  drop(pages);
+  let pages = support::pages(&out);
+  assert_eq!(pages[1].serial, 9);
+  assert_eq!(pages[1].body, long);
+  long.push(0);
+  assert_eq!(
+    opus::Head::parse(&long).map(|_| ()),
+    Err(HeaderRefusal::OpusHeadPastFirstPage {
+      bytes: 65_025,
+      most: 65_024
+    })
+  );
+  // FFmpeg's reader keeps a Theora header's length in 16 bits: a comment
+  // header of 65 535 bytes opens, and one more is refused by name.
+  let theora = Track::new(Serial::new(8), material.codec(Kind::Theora));
+  let empty = Comment::new()
+    .with_fields(&[("C", "")])
+    .encoded_len()
+    .expect("a comment");
+  for (bytes, opens) in [(65_535, true), (65_536, false)] {
+    let value = "c".repeat(bytes - oggoat::mapping::theora::COMMENT_PREFIX.len() - empty);
+    let fields = [("C", value.as_str())];
+    let opened = open(&[
+      opus,
+      theora.with_comment(Comment::new().with_fields(&fields)),
+    ]);
+    if opens {
+      assert_eq!(opened, Ok(()));
+    } else {
+      assert_eq!(
+        opened,
+        Err(MuxOpenError::Header {
+          track: 1,
+          refusal: HeaderRefusal::TheoraHeaderTooLong { bytes }
+        })
+      );
+    }
   }
   assert_eq!(
     format!(
