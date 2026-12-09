@@ -3,7 +3,7 @@
 </div>
 <div align="center">
 
-A pure-Rust Ogg container writer: streaming, constant memory, with the Opus, Vorbis, FLAC and VP8 mappings.
+A pure-Rust Ogg container writer: sans-I/O, constant memory, fallible allocation, with the Opus, Vorbis, FLAC, Theora and VP8 mappings.
 
 [<img alt="github" src="https://img.shields.io/badge/github-findit--studio/oggoat-8da0cb?style=for-the-badge&logo=Github" height="22">][Github-url]
 <img alt="LoC" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fgist.githubusercontent.com%2Fal8n%2F327b2a8aef9003246e45c6e47fe63937%2Fraw%2Foggoat" height="22">
@@ -19,11 +19,87 @@ A pure-Rust Ogg container writer: streaming, constant memory, with the Opus, Vor
 
 ## Overview
 
-Ogg is the container behind Opus, Vorbis, FLAC and VP8 streams, and a pure-Rust crate that writes it, together with those codec mappings, is the gap `oggoat` is meant to fill. The goal is a streaming writer that works in constant memory, with the codec mappings alongside the container. Reading is planned ([#1]).
+`oggoat` writes Ogg. It takes packets and hands back the bytes of finished pages: it reads no file and writes none, it holds one page a stream whatever the stream's length, and where memory cannot be had it says so by name. It was made for [findit-studio/mediaio#97], whose audit of FFmpeg's Ogg writer found a list node allocated for every page and its failure handed to `memset` as a length of `SIZE_MAX`. Here a page has no node.
+
+| module | what it is | it needs |
+|---|---|---|
+| `crc` | the page checksum, by carry-less multiplication where the processor has it | `core` |
+| `page` | the framing: one logical stream's packets laid into pages, in a buffer the caller gives | `core` |
+| `comment` | the comment header, metadata and chapters, encoded into a buffer the caller gives | `core` |
+| `mapping` | each codec's header packets and granule position rule: Opus, Vorbis, FLAC, Theora, VP8 | `core` |
+| `mux` | the multiplexer: several streams, each packet placed by its mapping; allocates once, at open | `alloc` |
+| `io` | the adapter that writes a multiplexer's pages to a `std::io::Write` | `std` |
+
+Nothing below `io` performs I/O, and nothing below `mux` allocates.
 
 ## Status
 
-In design. No API yet.
+The writer is written and held to three readers; nothing is published. Reading is planned ([#1]). Speex is not mapped.
+
+## Example
+
+```rust
+use oggoat::{
+  comment::{Chapter, Comment},
+  mapping::{Packet, opus},
+  mux::{Codec, Muxer, Options, Track},
+  page::Serial,
+};
+
+// An encoder's extradata: an `OpusHead` of two channels, a pre-skip
+// of 312 samples, 48 kHz.
+let extradata = b"OpusHead\x01\x02\x38\x01\x80\xBB\x00\x00\x00\x00\x00";
+let fields = [("TITLE", "An example")];
+let chapters = [Chapter::new(0, 0).with_title("The first")];
+let track = Track::new(Serial::new(1), Codec::Opus(opus::Head::parse(extradata)?))
+  .with_comment(Comment::new().with_fields(&fields).with_chapters(&chapters));
+
+let mut muxer = Muxer::open(&[track], Options::default())?;
+let mut out = Vec::new();
+let mut pages = muxer.headers()?;
+while let Some(page) = pages.next() {
+  out.extend_from_slice(page.header());
+  out.extend_from_slice(page.body());
+}
+drop(pages);
+
+// A packet of 20 ms, as its encoder times it: the first begins the
+// pre-skip before the stream's zero.
+let mut pages = muxer.write(0, Packet::new(&[0xF8, 0xFF, 0xFE], -312, 960))?;
+while let Some(page) = pages.next() {
+  out.extend_from_slice(page.header());
+  out.extend_from_slice(page.body());
+}
+drop(pages);
+
+let mut pages = muxer.finish()?;
+while let Some(page) = pages.next() {
+  out.extend_from_slice(page.header());
+  out.extend_from_slice(page.body());
+}
+```
+
+`io::Writer` is the same over a sink, each call writing its pages. `page::LogicalStream` is the framing alone, for what brings its own packets and positions.
+
+## What it holds itself to
+
+- **No I/O in the core.** Every call answers pages as bytes; the caller writes them, to whatever it writes to.
+- **Constant memory.** A muxer allocates a page buffer a track and one buffer for the header packets, at open, sized once. A packet allocates nothing, whatever its size: a page's worth of a large packet is handed out as the packet's own bytes, uncopied.
+- **Fallible allocation.** Each allocation is asked for with `try_reserve_exact`, and its failure is `MuxOpenError::OutOfMemory`, not a panic and not an abort.
+- **Refusals by name.** What a stream cannot state (a position that goes back, a gap in an Opus stream's times, a video stream that opens on a frame that is not a key frame) is refused before anything is changed, by a variant that names it, and the same packet, corrected, is taken.
+
+## Features
+
+- `std` (default): `io`, and the detection at run time of the processor's carry-less multiply.
+- `alloc`: `mux`. Without it the crate is `no_std` and allocates nothing: `crc`, `page`, `comment` and `mapping` over buffers the caller gives.
+
+## The checksum
+
+A page's CRC-32 (polynomial `0x04C11DB7`, not reflected) is folded by carry-less multiplication on x86_64 (`PCLMULQDQ`) and aarch64 (`PMULL`) from 64 bytes up, and by table below that and wherever the processor has neither. `crc::Road::taken` says which. `cargo bench --bench crc` measures the two beside each other.
+
+## Tests
+
+The laws in `tests/` read what was written back through FFmpeg's Ogg demuxer, [symphonia] and the [`ogg`] crate, none of them a dependency of the library. Those that need FFmpeg look for `ffmpeg` and `ffprobe` on the `PATH`, or where `OGGOAT_FFMPEG` and `OGGOAT_FFPROBE` point, and one that finds no program, or a build without the encoder it needs, is skipped and says why.
 
 #### License
 
@@ -40,3 +116,6 @@ Copyright (c) 2026 FinDIT Studio authors.
 [crates-url]: https://crates.io/crates/oggoat
 [codecov-url]: https://app.codecov.io/gh/findit-studio/oggoat/
 [#1]: https://github.com/findit-studio/oggoat/issues/1
+[findit-studio/mediaio#97]: https://github.com/findit-studio/mediaio/issues/97
+[symphonia]: https://crates.io/crates/symphonia
+[`ogg`]: https://crates.io/crates/ogg

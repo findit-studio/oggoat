@@ -6,7 +6,10 @@
 //! Neither is a dependency of the crate. They are found at run time: at
 //! `OGGOAT_FFMPEG` and `OGGOAT_FFPROBE` where those are set, else on the
 //! path. A law that needs one skips, with the reason printed, where it is
-//! absent or lacks the encoder the law is about.
+//! absent, is of another major version than the laws are held to, or
+//! lacks the encoder the law is about; and where
+//! `OGGOAT_READERS` is `required` — the lane of CI that has the pinned
+//! FFmpeg and exists to run these laws — a skip is a failure.
 
 use std::{
   path::{Path, PathBuf},
@@ -21,32 +24,69 @@ pub struct Tools {
   pub ffprobe: PathBuf,
 }
 
-/// Says why a law did not run.
+/// Says why a law did not run; where `OGGOAT_READERS` is `required`, a
+/// law that does not run has failed.
 pub fn skip(law: &str, reason: &str) {
+  assert!(
+    std::env::var_os("OGGOAT_READERS").is_none_or(|value| value != "required"),
+    "{law} did not run, and OGGOAT_READERS requires it: {reason}"
+  );
   println!("skipped: {law}: {reason}");
 }
 
-fn program(variable: &str, name: &str) -> Option<PathBuf> {
+/// The major version of FFmpeg the laws are held to: the one whose Ogg
+/// writer and demuxer they were written beside, and the one CI pins
+/// (`ci/ffmpeg.sh`). Another's demuxer may read the same pages another
+/// way, and a law that failed for that would say nothing of the writer.
+const FFMPEG_MAJOR: &str = "9";
+
+/// Where a program is, and the version it states: `None` where it does
+/// not run.
+fn program(variable: &str, name: &str) -> Option<(PathBuf, String)> {
   let path = std::env::var_os(variable).map_or_else(|| PathBuf::from(name), PathBuf::from);
-  let runs = Command::new(&path)
-    .arg("-version")
-    .output()
-    .is_ok_and(|output| output.status.success());
-  runs.then_some(path)
+  let output = Command::new(&path).arg("-version").output().ok()?;
+  if !output.status.success() {
+    return None;
+  }
+  // `ffmpeg version 9.0.1 Copyright (c) 2000-2026 the FFmpeg developers`
+  let text = String::from_utf8_lossy(&output.stdout);
+  let version = text
+    .split_whitespace()
+    .nth(2)
+    .unwrap_or_default()
+    .to_owned();
+  Some((path, version))
 }
 
-/// The programs, or `None` where either is absent, the law named skipped.
+/// Whether a version a program states is of the major the laws are held
+/// to: `9.0.1` is, `8.1` and `N-123456-gabcdef` are not.
+fn is_held_to(version: &str) -> bool {
+  version.split('.').next() == Some(FFMPEG_MAJOR)
+}
+
+/// The programs, or `None` where either is absent or of another major
+/// version than [`FFMPEG_MAJOR`], the law named skipped.
 pub fn tools(law: &str) -> Option<Tools> {
-  let found = program("OGGOAT_FFMPEG", "ffmpeg")
-    .zip(program("OGGOAT_FFPROBE", "ffprobe"))
-    .map(|(ffmpeg, ffprobe)| Tools { ffmpeg, ffprobe });
-  if found.is_none() {
+  let Some(((ffmpeg, version), (ffprobe, probe_version))) =
+    program("OGGOAT_FFMPEG", "ffmpeg").zip(program("OGGOAT_FFPROBE", "ffprobe"))
+  else {
     skip(
       law,
       "the `ffmpeg` and `ffprobe` programs are not both found",
     );
+    return None;
+  };
+  if !is_held_to(&version) || !is_held_to(&probe_version) {
+    skip(
+      law,
+      &format!(
+        "`ffmpeg` is {version} and `ffprobe` {probe_version}: the laws are held to FFmpeg \
+         {FFMPEG_MAJOR}"
+      ),
+    );
+    return None;
   }
-  found
+  Some(Tools { ffmpeg, ffprobe })
 }
 
 impl Tools {

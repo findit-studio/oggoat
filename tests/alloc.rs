@@ -1,0 +1,410 @@
+//! The laws of the crate's memory: what it allocates is sized once, at
+//! open; a packet allocates nothing, whatever its size; and an allocation
+//! that fails is an error the caller sees.
+//!
+//! The laws watch the allocator itself: this file's global allocator
+//! counts every call a thread makes, and fails the one a law names.
+
+mod support;
+
+use std::{
+  alloc::{GlobalAlloc, Layout, System},
+  cell::Cell,
+};
+
+use oggoat::{
+  comment::Comment,
+  io::Writer,
+  mapping::{Packet, flac, opus, theora, vorbis, vp8},
+  mux::{Codec, MuxOpenError, Muxer, Options, Pages, Track},
+  page::{BODY_BYTES_MAX, GranulePosition, LogicalStream, Placement, Serial},
+};
+use support::synth;
+
+thread_local! {
+  /// The allocations this thread has made.
+  static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+  /// The reallocations.
+  static REALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+  /// The bytes asked for.
+  static BYTES: Cell<usize> = const { Cell::new(0) };
+  /// The bytes held now: asked for and not given back.
+  static HELD: Cell<isize> = const { Cell::new(0) };
+  /// The allocation to fail, counted from this thread's next.
+  static FAIL_IN: Cell<usize> = const { Cell::new(usize::MAX) };
+}
+
+/// The system's allocator, counted, and failed on a law's word.
+struct Watched;
+
+// SAFETY: every call is the system allocator's, or a null answer, which
+// the contract allows for an allocation that fails.
+unsafe impl GlobalAlloc for Watched {
+  unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+    let fail = FAIL_IN
+      .try_with(|fail_in| {
+        let left = fail_in.get();
+        if left != usize::MAX {
+          fail_in.set(if left == 0 { usize::MAX } else { left - 1 });
+        }
+        left == 0
+      })
+      .unwrap_or(false);
+    if fail {
+      return std::ptr::null_mut();
+    }
+    let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+    let _ = BYTES.try_with(|bytes| bytes.set(bytes.get() + layout.size()));
+    let _ = HELD.try_with(|held| held.set(held.get() + layout.size() as isize));
+    // SAFETY: the caller's contract, handed on.
+    unsafe { System.alloc(layout) }
+  }
+
+  unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+    let _ = HELD.try_with(|held| held.set(held.get() - layout.size() as isize));
+    // SAFETY: the caller's contract, handed on.
+    unsafe { System.dealloc(pointer, layout) }
+  }
+
+  unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+    let _ = REALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+    let _ = HELD.try_with(|held| held.set(held.get() + size as isize - layout.size() as isize));
+    // SAFETY: the caller's contract, handed on.
+    unsafe { System.realloc(pointer, layout, size) }
+  }
+}
+
+#[global_allocator]
+static WATCHED: Watched = Watched;
+
+/// What a thread's allocator has been asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Asked {
+  allocations: usize,
+  reallocations: usize,
+  bytes: usize,
+  held: isize,
+}
+
+fn asked() -> Asked {
+  Asked {
+    allocations: ALLOCATIONS.get(),
+    reallocations: REALLOCATIONS.get(),
+    bytes: BYTES.get(),
+    held: HELD.get(),
+  }
+}
+
+/// What `work` asked the allocator for.
+fn watch<T>(work: impl FnOnce() -> T) -> (T, Asked) {
+  let before = asked();
+  let answer = work();
+  let after = asked();
+  (
+    answer,
+    Asked {
+      allocations: after.allocations - before.allocations,
+      reallocations: after.reallocations - before.reallocations,
+      bytes: after.bytes - before.bytes,
+      held: after.held - before.held,
+    },
+  )
+}
+
+/// Runs `work` with its allocation number `nth`, from zero, failed.
+fn failing<T>(nth: usize, work: impl FnOnce() -> T) -> T {
+  FAIL_IN.set(nth);
+  let answer = work();
+  FAIL_IN.set(usize::MAX);
+  answer
+}
+
+const NOTHING: Asked = Asked {
+  allocations: 0,
+  reallocations: 0,
+  bytes: 0,
+  held: 0,
+};
+
+/// The header bytes a table borrows.
+struct Material {
+  opus: Vec<u8>,
+  vorbis: [Vec<u8>; 2],
+  flac: Vec<u8>,
+  theora: [Vec<u8>; 2],
+}
+
+impl Material {
+  fn new() -> Self {
+    Self {
+      opus: synth::opus_head(2, 312),
+      vorbis: [
+        synth::vorbis_identification(2, 44_100),
+        synth::vorbis_setup(3000),
+      ],
+      flac: synth::flac_streaminfo(2, 96_000, 24),
+      theora: [
+        synth::theora_identification(320, 240, (25, 1), 6),
+        synth::theora_setup(3000),
+      ],
+    }
+  }
+
+  /// A track of each mapping.
+  fn tracks(&self) -> [Track<'_>; 5] {
+    let codecs = [
+      Codec::Opus(opus::Head::parse(&self.opus).expect("an OpusHead")),
+      Codec::Vorbis(vorbis::Headers::new(&self.vorbis[0], &self.vorbis[1]).expect("headers")),
+      Codec::Flac(flac::StreamInfo::from_extradata(&self.flac).expect("STREAMINFO")),
+      Codec::Theora(theora::Headers::new(&self.theora[0], &self.theora[1]).expect("headers")),
+      Codec::Vp8(vp8::Header::new(320, 240, (25, 1)).expect("a header")),
+    ];
+    let mut serial = 0;
+    codecs.map(|codec| {
+      serial += 1;
+      Track::new(Serial::new(serial), codec)
+    })
+  }
+}
+
+/// A sink that keeps no byte: what it is handed, counted.
+fn drain(mut pages: Pages<'_, '_>, taken: &mut u64) {
+  while let Some(page) = pages.next() {
+    *taken += page.len() as u64;
+  }
+}
+
+/// The packets a track of each mapping takes, `rounds` of them, one of
+/// each round past a page: their bytes are made before the law watches.
+struct Feed {
+  opus: Vec<u8>,
+  vorbis: Vec<u8>,
+  flac: Vec<u8>,
+  theora: [Vec<u8>; 2],
+  vp8: [Vec<u8>; 2],
+}
+
+impl Feed {
+  fn new() -> Self {
+    Self {
+      opus: synth::opus_packet(1, 160),
+      vorbis: synth::vorbis_packet(2, 90),
+      // A frame past two pages: its whole pages are not copied.
+      flac: synth::flac_frame(3, 2 * BODY_BYTES_MAX + 4000),
+      theora: [
+        synth::theora_frame(true, 4, 9000),
+        synth::theora_frame(false, 5, 700),
+      ],
+      vp8: [
+        synth::vp8_frame(true, true, 6, 70_000),
+        synth::vp8_frame(false, true, 7, 500),
+      ],
+    }
+  }
+
+  /// Writes round `round` of every track's packets.
+  fn write(&self, muxer: &mut Muxer, round: i64, taken: &mut u64) {
+    let key = usize::from(round % 30 != 0);
+    let packets = [
+      Packet::new(&self.opus, round * 960 - 312, 960),
+      Packet::new(&self.vorbis, round * 1024, 1024),
+      Packet::new(&self.flac, round * 4096, 4096),
+      Packet::new(&self.theora[key], round, 1),
+      Packet::new(&self.vp8[key], round, 1),
+    ];
+    for (track, packet) in packets.into_iter().enumerate() {
+      drain(muxer.write(track, packet).expect("a packet"), taken);
+    }
+  }
+}
+
+/// **A muxer's memory is asked for once, at open, and sized there**: a
+/// page buffer a track, one buffer for every header packet, and the
+/// table — each one allocation, none grown.
+#[test]
+fn a_muxers_memory_is_asked_for_once_at_open() {
+  let material = Material::new();
+  let tracks = material.tracks();
+  let (muxer, asked) = watch(|| Muxer::open(&tracks, Options::default()).expect("a table"));
+  assert_eq!(asked.allocations, tracks.len() + 2);
+  assert_eq!(asked.reallocations, 0);
+  // The page buffers, the header packets — the setup headers' 3000 bytes
+  // twice, and what else the mappings open with — and the table.
+  let buffers = tracks.len() * BODY_BYTES_MAX;
+  assert!(
+    (buffers + 6000..buffers + 6000 + 4096).contains(&asked.bytes),
+    "{} bytes",
+    asked.bytes
+  );
+  assert_eq!(asked.held, asked.bytes as isize);
+  // Dropped, it gives all of it back.
+  let ((), dropped) = watch(|| drop(muxer));
+  assert_eq!(dropped.held, -(asked.bytes as isize));
+}
+
+/// **Writing allocates nothing**: not the header pages, not a packet of
+/// any size — one that shares a page, one that fills several — not the
+/// end; and what the muxer holds does not grow with the stream.
+#[test]
+fn writing_allocates_nothing() {
+  let material = Material::new();
+  let tracks = material.tracks();
+  let feed = Feed::new();
+  let mut muxer = Muxer::open(&tracks, Options::default()).expect("a table");
+  let mut taken = 0u64;
+
+  let ((), headers) = watch(|| drain(muxer.headers().expect("header pages"), &mut taken));
+  // The header packets' buffer is given back once they have left.
+  assert_eq!((headers.allocations, headers.reallocations), (0, 0));
+  assert!(headers.held < -6000, "{headers:?}");
+
+  let rounds = if cfg!(miri) { 3 } else { 2000 };
+  let ((), written) = watch(|| {
+    for round in 0..rounds {
+      feed.write(&mut muxer, round, &mut taken);
+    }
+  });
+  assert_eq!(written, NOTHING);
+
+  let ((), ended) = watch(|| {
+    let last = muxer.end_track(0).expect("a last page");
+    taken += last.len() as u64;
+    drain(muxer.finish().expect("an end"), &mut taken);
+  });
+  assert_eq!(ended, NOTHING);
+
+  // Every byte handed out was counted, and they are many times what the
+  // muxer holds.
+  let counted: u64 = (0..tracks.len())
+    .map(|track| muxer.counts(track).expect("a track").bytes)
+    .sum();
+  assert_eq!(taken, counted);
+  if !cfg!(miri) {
+    assert!(taken > 100 * (tracks.len() * BODY_BYTES_MAX) as u64);
+  }
+}
+
+/// **An allocation that fails is an error the caller sees**: whichever of
+/// a muxer's allocations fails, open answers by name, holds nothing, and
+/// the process goes on — no panic, no abort.
+#[test]
+fn an_allocation_that_fails_is_an_error_the_caller_sees() {
+  let material = Material::new();
+  let tracks = material.tracks();
+  let (_, asked) = watch(|| Muxer::open(&tracks, Options::default()).map(|_| ()));
+  let mut refused = Vec::with_capacity(asked.allocations);
+  for nth in 0..asked.allocations {
+    let (answer, failed) =
+      watch(|| failing(nth, || Muxer::open(&tracks, Options::default()).map(|_| ())));
+    assert_eq!(failed.held, 0, "allocation {nth}: nothing is held");
+    refused.push(answer);
+  }
+  // The header packets' buffer, the table, then each track's page buffer.
+  assert!(
+    matches!(refused[0], Err(MuxOpenError::OutOfMemory { bytes }) if (6000..10_000).contains(&bytes)),
+    "{:?}",
+    refused[0]
+  );
+  assert!(
+    matches!(refused[1], Err(MuxOpenError::OutOfMemory { .. })),
+    "{:?}",
+    refused[1]
+  );
+  for answer in &refused[2..] {
+    assert_eq!(
+      *answer,
+      Err(MuxOpenError::OutOfMemory {
+        bytes: BODY_BYTES_MAX
+      })
+    );
+  }
+  // One past the last, nothing fails.
+  let answer = failing(asked.allocations, || {
+    Muxer::open(&tracks, Options::default()).map(|_| ())
+  });
+  FAIL_IN.set(usize::MAX);
+  assert_eq!(answer, Ok(()));
+
+  // A comment of any size is one more allocation of its size, or the
+  // refusal of it.
+  let long = "x".repeat(1 << 20);
+  let fields = [("LYRICS", long.as_str())];
+  let track = [tracks[0].with_comment(Comment::new().with_fields(&fields))];
+  let answer = failing(0, || Muxer::open(&track, Options::default()).map(|_| ()));
+  assert!(
+    matches!(answer, Err(MuxOpenError::OutOfMemory { bytes }) if bytes > 1 << 20),
+    "{answer:?}"
+  );
+}
+
+/// **The framing allocates nothing at all**: a stream over a caller's
+/// array, its packets and its end.
+#[test]
+fn the_framing_allocates_nothing() {
+  let packets = [
+    synth::opus_packet(1, 200),
+    synth::opus_packet(2, 70_000),
+    synth::opus_packet(3, 0),
+  ];
+  let (taken, asked) = watch(|| {
+    let mut taken = 0usize;
+    let mut stream = LogicalStream::new(Serial::new(9), [0u8; 4096]).expect("a buffer");
+    for round in 0..50u64 {
+      for packet in &packets {
+        let position = GranulePosition::new(round).expect("a position");
+        let mut pages = stream
+          .push(packet, position, Placement::Shared)
+          .expect("a packet");
+        while let Some(page) = pages.next() {
+          taken += page.len();
+        }
+      }
+    }
+    taken + stream.finish().expect("an end").len()
+  });
+  assert_eq!(asked, NOTHING);
+  assert!(taken > 50 * 70_000);
+}
+
+/// **The adapter adds no allocation of its own**: over a sink that makes
+/// none, a packet written allocates nothing.
+#[test]
+fn the_adapter_adds_no_allocation() {
+  /// A sink that counts.
+  struct Count(u64);
+  impl std::io::Write for Count {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+      self.0 += bytes.len() as u64;
+      Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+      Ok(())
+    }
+  }
+  let material = Material::new();
+  let tracks = material.tracks();
+  let feed = Feed::new();
+  let (writer, opened) = watch(|| Writer::open(Count(0), &tracks, Options::default()));
+  let mut writer = writer.expect("a table");
+  assert_eq!(
+    (opened.allocations, opened.reallocations),
+    (tracks.len() + 2, 0)
+  );
+  let (sink, asked) = watch(|| {
+    for round in 0..200i64 {
+      writer
+        .write(0, Packet::new(&feed.opus, round * 960 - 312, 960))
+        .expect("a packet");
+      writer
+        .write(2, Packet::new(&feed.flac, round * 4096, 4096))
+        .expect("a frame");
+    }
+    let written = writer.written();
+    let sink = writer.finish().expect("an end");
+    assert!(sink.0 > written);
+    sink
+  });
+  assert_eq!((asked.allocations, asked.reallocations), (0, 0));
+  assert!(sink.0 > 200 * 2 * BODY_BYTES_MAX as u64);
+}

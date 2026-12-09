@@ -837,3 +837,120 @@ impl<B> fmt::Debug for Pages<'_, '_, B> {
       .finish_non_exhaustive()
   }
 }
+
+#[cfg(all(test, feature = "alloc"))]
+mod tests {
+  use std::{vec, vec::Vec};
+
+  use super::*;
+
+  fn position(value: u64) -> GranulePosition {
+    GranulePosition::new(value).expect("a position")
+  }
+
+  /// A stream whose first page has left, numbered zero.
+  fn opened() -> LogicalStream<Vec<u8>> {
+    let mut stream = LogicalStream::new(Serial::new(1), vec![0; BODY_BYTES_MAX]).expect("a buffer");
+    let mut pages = stream
+      .push(b"first", GranulePosition::ZERO, Placement::Shared)
+      .expect("a first packet");
+    assert!(pages.next().is_none());
+    drop(pages);
+    assert_eq!(
+      stream.flush().expect("a page").map(|page| page.sequence()),
+      Some(0)
+    );
+    stream
+  }
+
+  /// **A page's number does not wrap**: a stream that could not number a
+  /// packet's pages, and the last page after them, in 32 bits refuses
+  /// the packet by name, before a byte of it is laid — and still ends,
+  /// its last page numbered within them. The rest of the framing's laws
+  /// read whole streams back, in `tests/framing.rs`; this one needs a
+  /// stream four thousand million pages long, and sets the number.
+  #[test]
+  fn a_pages_number_does_not_wrap() {
+    let mut stream = opened();
+    stream.sequence = u64::from(u32::MAX) - 3;
+    let mut pages = stream
+      .push(b"a", position(1), Placement::Closing)
+      .expect("a packet with numbers left");
+    assert!(pages.next().is_none());
+    drop(pages);
+    // The packet after it hands the page out, numbered.
+    let mut pages = stream
+      .push(b"b", position(2), Placement::Closing)
+      .expect("a packet with numbers left");
+    assert_eq!(pages.next().map(|page| page.sequence()), Some(u32::MAX - 3));
+    assert!(pages.next().is_none());
+    drop(pages);
+    let before = stream.counts();
+    assert_eq!(
+      stream
+        .push(b"c", position(3), Placement::Shared)
+        .map(|_| ()),
+      Err(PageRefusal::SequenceExhausted)
+    );
+    assert_eq!(stream.counts(), before);
+    let last = stream.finish().expect("the last page");
+    assert_eq!((last.sequence(), last.is_last()), (u32::MAX - 2, true));
+    assert_eq!(last.body(), b"b");
+
+    // A packet is judged by the pages it fills: twenty of them do not
+    // fit ten numbers, and one does.
+    let mut stream = opened();
+    stream.sequence = u64::from(u32::MAX) - 10;
+    let large = vec![0u8; 20 * BODY_BYTES_MAX];
+    assert_eq!(
+      stream
+        .push(&large, position(1), Placement::Shared)
+        .map(|_| ()),
+      Err(PageRefusal::SequenceExhausted)
+    );
+    assert!(
+      stream
+        .push(&large[..BODY_BYTES_MAX], position(1), Placement::Shared)
+        .is_ok()
+    );
+  }
+
+  /// **A header's fields lie where RFC 3533 puts them** (section 6): the
+  /// capture pattern, the version, the flags, the position, the serial
+  /// number, the page's number, the checksum and the segment table, each
+  /// least significant byte first.
+  #[test]
+  fn a_headers_fields_lie_where_the_rfc_puts_them() {
+    let mut stream =
+      LogicalStream::new(Serial::new(0x0403_0201), vec![0; BODY_BYTES_MAX]).expect("a buffer");
+    let mut pages = stream
+      .push(b"abc", position(0x0807_0605_0403_0201), Placement::Shared)
+      .expect("a packet");
+    assert!(pages.next().is_none());
+    drop(pages);
+    let page = stream.finish().expect("a page");
+    let header = page.header();
+    assert_eq!(&header[..4], b"OggS");
+    assert_eq!(header[4], 0);
+    assert_eq!(header[5], FIRST | LAST);
+    assert_eq!(header[6..14], [1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(header[14..18], [1, 2, 3, 4]);
+    assert_eq!(header[18..22], [0; 4]);
+    assert_eq!(header[26..], [1, 3]);
+    assert_eq!(page.body(), b"abc");
+    // The checksum is of the whole page, its own field zero.
+    let mut whole = header.to_vec();
+    whole[22..26].fill(0);
+    whole.extend_from_slice(page.body());
+    assert_eq!(page.checksum(), crc::scalar(0, &whole));
+    assert_eq!(header[22..26], page.checksum().to_le_bytes());
+    assert_eq!(page.serial(), Serial::new(0x0403_0201));
+    assert_eq!(
+      page.granule_position(),
+      Some(position(0x0807_0605_0403_0201))
+    );
+    assert_eq!(page.segments(), [3]);
+    assert!(page.is_first() && page.is_last() && !page.is_continued());
+    assert_eq!(std::format!("{}", page.serial()), "0x04030201");
+  }
+}

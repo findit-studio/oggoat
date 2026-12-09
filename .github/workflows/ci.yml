@@ -161,6 +161,34 @@ jobs:
     - name: Run test
       run: cargo hack test --feature-powerset --exclude-no-default-features --exclude-features loom
 
+  # The laws that read the writer's output back through FFmpeg's Ogg
+  # demuxer, beside symphonia and the `ogg` crate. The `test` lanes above
+  # run them too, and there each skips, saying why, where the runner has
+  # no `ffmpeg` or one without the encoder it needs; here FFmpeg is the
+  # pinned build of `.github/actions/ffmpeg`, with every encoder the laws
+  # are about, and a law that does not run fails. macOS only: the action
+  # takes the codec libraries from Homebrew.
+  readers:
+    name: readers
+    runs-on: macos-latest
+    steps:
+    - uses: actions/checkout@v7
+    - name: Cache cargo build and registry
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: ${{ runner.os }}-readers-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-readers-
+    - uses: ./.github/actions/ffmpeg
+    - name: Install Rust
+      run: rustup update stable && rustup default stable
+    - name: Run the reader laws
+      run: cargo test --test readers
+
   sanitizer:
     name: sanitizer
     runs-on: ubuntu-latest
@@ -293,6 +321,7 @@ jobs:
       - build
       - cross
       - test
+      - readers
       - sanitizer
     steps:
       - uses: actions/checkout@v7
