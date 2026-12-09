@@ -189,6 +189,46 @@ jobs:
     - name: Run the reader laws
       run: cargo test --test readers
 
+  # What the carry-less fold of the page checksum gains over the tables,
+  # on the runner's own processor: PCLMULQDQ on x86_64, PMULL on aarch64.
+  # The figures are in the log, the road taken printed before them; a
+  # shared runner's are rough, and the lane holds them to nothing — it
+  # fails only where the benchmark does not run.
+  bench:
+    name: bench
+    strategy:
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+    - uses: actions/checkout@v7
+    - name: Cache cargo build and registry
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: ${{ runner.os }}-bench-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-bench-
+    - name: Install Rust
+      run: rustup update stable && rustup default stable
+    - name: Name the processor
+      run: |
+        uname -m
+        if [ -r /proc/cpuinfo ]; then
+          grep -m1 'model name' /proc/cpuinfo || true
+          grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(pclmulqdq|vpclmulqdq|ssse3|sse4_1|avx2|avx512f)$' | tr '\n' ' ' || true
+          echo
+        else
+          sysctl -n machdep.cpu.brand_string
+        fi
+    - name: Measure the page checksum
+      run: cargo bench --bench crc -- --warm-up-time 1 --measurement-time 3
+
   sanitizer:
     name: sanitizer
     runs-on: ubuntu-latest
