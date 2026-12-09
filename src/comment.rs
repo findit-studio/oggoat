@@ -26,6 +26,23 @@
 //! field of a chapter — `CHAPTERnnnURL` — is written as a field like any
 //! other ([`Comment::with_fields`]).
 //!
+//! A field of the caller's that FFmpeg's reader takes for the start or
+//! the title of a chapter the chapters number is refused by name
+//! ([`CommentRefusal::ChapterField`]): the two would name one chapter,
+//! and the reader keeps one of them. It takes a name for a chapter's as
+//! `ogm_chapter` does (`oggparsevorbis.c` 43–72): `CHAPTER` in any case,
+//! a number of three characters at most, and the name ten bytes at most
+//! — the start — or ending in `NAME` — the title. A chapter field of a
+//! number the chapters do not state is the caller's, and FFmpeg reads it
+//! as a chapter beside them.
+//!
+//! A value is written as it is stated, every byte: a NUL among them as
+//! well, which the specification allows of UTF-8. FFmpeg's reader keeps
+//! a value as a C string (`vorbis_parse_single_comment`,
+//! `oggparsevorbis.c` 85–145), and reads a value — a chapter's title too
+//! — up to its first NUL; the readers of the comment's own lengths read
+//! it whole. A caller that writes for FFmpeg's reader writes no NUL.
+//!
 //! # Encoding
 //!
 //! [`Comment::encoded_len`] judges the whole comment and counts its
@@ -126,6 +143,16 @@ pub enum CommentRefusal {
     number: u16,
     /// Its start, in milliseconds.
     start_ms: u64,
+  },
+  /// A field's name is one FFmpeg's reader takes for the start or the
+  /// title of a chapter the chapters state (see [the module](self), on
+  /// chapters): the two would name one chapter.
+  #[error("field {index}'s name is chapter {number}'s, which a chapter states")]
+  ChapterField {
+    /// The field's place in the list.
+    index: usize,
+    /// The chapter's number.
+    number: u16,
   },
   /// The buffer is shorter than the comment.
   #[error("the comment is {needed} bytes, the buffer {bytes}")]
@@ -244,6 +271,21 @@ impl<'a> Comment<'a> {
         count.add(1);
       }
     }
+    // The chapters are in order, each number once: a field's is looked
+    // up among them.
+    for (index, (name, _)) in self.fields.iter().enumerate() {
+      if let Some(number) = chapter_of(name)
+        && self
+          .chapters
+          .binary_search_by_key(&number, |chapter| i32::from(chapter.number))
+          .is_ok()
+      {
+        return Err(CommentRefusal::ChapterField {
+          index,
+          number: number as u16,
+        });
+      }
+    }
     length(count.get()?)?;
     len.get()
   }
@@ -342,6 +384,42 @@ fn chapter_name(number: u16) -> [u8; 10] {
   name[8] = b'0' + (number / 10 % 10) as u8;
   name[9] = b'0' + (number % 10) as u8;
   name
+}
+
+/// The number of the chapter FFmpeg's reader takes a field named `name`
+/// for — its start, or its title — or `None` where it takes the field for
+/// one of its own (`ogm_chapter`, `oggparsevorbis.c` 43–72 in FFmpeg
+/// 9.0.1): `CHAPTER` in any case and nine bytes at least, then what
+/// `sscanf("%03d")` reads — spaces passed over, a sign and digits, three
+/// characters at most — and then a name of ten bytes at most, or one that
+/// ends in `NAME` in any case.
+fn chapter_of(name: &str) -> Option<i32> {
+  let name = name.as_bytes();
+  if name.len() < 9 || !name[..7].eq_ignore_ascii_case(b"CHAPTER") {
+    return None;
+  }
+  let mut rest = &name[7..];
+  while let [b' ', tail @ ..] = rest {
+    rest = tail;
+  }
+  let width = &rest[..rest.len().min(3)];
+  let (sign, digits) = match width {
+    [b'-', digits @ ..] => (-1, digits),
+    [b'+', digits @ ..] => (1, digits),
+    digits => (1, digits),
+  };
+  let digits = &digits[..digits
+    .iter()
+    .take_while(|byte| byte.is_ascii_digit())
+    .count()];
+  if digits.is_empty() {
+    return None;
+  }
+  let number = digits
+    .iter()
+    .fold(0i32, |number, digit| number * 10 + i32::from(digit - b'0'));
+  (name.len() <= 10 || name[name.len() - 4..].eq_ignore_ascii_case(b"NAME"))
+    .then_some(sign * number)
 }
 
 /// `HH:MM:SS.mmm`, of a start below a hundred hours.
@@ -497,6 +575,62 @@ mod tests {
       })
     );
     assert!(judge(&[Chapter::new(7, CHAPTER_START_END_MS - 1)]).is_ok());
+  }
+
+  /// **A field FFmpeg's reader takes for a stated chapter's is refused by
+  /// name**: its start or its title, in any case, and by every name
+  /// `ogm_chapter` reads a number from — of fewer digits, behind a space
+  /// or a sign; a chapter field of another number, a further field of
+  /// the chapter, and a name FFmpeg's reader takes for its own are the
+  /// caller's.
+  #[test]
+  fn a_field_that_names_a_stated_chapter_is_refused() {
+    let chapters = [Chapter::new(1, 0), Chapter::new(12, 5000)];
+    let judge = |name: &str| {
+      Comment::new()
+        .with_fields(&[("TITLE", "t"), (name, "00:00:10.000")])
+        .with_chapters(&chapters)
+        .encoded_len()
+        .map(|_| ())
+    };
+    for (name, number) in [
+      ("CHAPTER001", 1),
+      ("chapter001", 1),
+      ("Chapter001Name", 1),
+      ("CHAPTER001NAME", 1),
+      ("CHAPTER1NAME", 1),
+      ("CHAPTER01", 1),
+      ("CHAPTER 01", 1),
+      ("CHAPTER+01", 1),
+      ("CHAPTER012", 12),
+      ("CHAPTER12x", 12),
+      ("CHAPTER012 the NAME", 12),
+    ] {
+      assert_eq!(
+        judge(name),
+        Err(CommentRefusal::ChapterField { index: 1, number }),
+        "{name}"
+      );
+    }
+    for name in [
+      "CHAPTER002",
+      "CHAPTER002NAME",
+      "CHAPTER001URL",
+      "CHAPTER-01",
+      "CHAPTERS",
+      "CHAPTER",
+      "CHAPTERxx1",
+      "CHAPTER0012",
+    ] {
+      assert_eq!(judge(name), Ok(()), "{name}");
+    }
+    // With no chapter stated, every field is the caller's.
+    assert!(
+      Comment::new()
+        .with_fields(&[("CHAPTER001", "00:00:10.000")])
+        .encoded_len()
+        .is_ok()
+    );
   }
 
   /// **A buffer shorter than the comment is refused, and not written**.
