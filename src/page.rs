@@ -838,7 +838,7 @@ impl<B> fmt::Debug for Pages<'_, '_, B> {
   }
 }
 
-#[cfg(all(test, feature = "alloc"))]
+#[cfg(test)]
 mod tests {
   use std::{vec, vec::Vec};
 

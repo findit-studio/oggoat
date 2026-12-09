@@ -423,7 +423,7 @@ mod aarch64 {
   }
 }
 
-#[cfg(all(test, feature = "alloc"))]
+#[cfg(test)]
 mod tests {
   use std::{vec, vec::Vec};
 
@@ -518,6 +518,39 @@ mod tests {
         for len in [4096, 65_024, 65_025, 65_052, 65_307] {
           let run = &bytes[align..align + len];
           assert_eq!(update(0, run), scalar(0, run), "length {len} at {align}");
+        }
+      }
+    }
+  }
+
+  /// **Every road answers the definition at every length a page has**:
+  /// from nothing to a page's most — 65 307 bytes, its header and its
+  /// body — at every alignment of the run in memory. The definition is
+  /// carried a byte at a time from each length to the next, so the law
+  /// costs the roads' own summing and nothing else: two thousand million
+  /// bytes an alignment, which a build without optimisation, and Miri,
+  /// are spared. CI runs it with `--release` on each processor it has
+  /// (`.github/workflows/ci.yml`: `bench`, `i686`).
+  #[test]
+  #[cfg_attr(
+    any(miri, debug_assertions),
+    ignore = "sums two thousand million bytes an alignment: run with `--release`"
+  )]
+  fn every_road_answers_the_definition_at_every_length_of_a_page() {
+    const PAGE: usize = 65_307;
+    let bytes = noise(PAGE + 15, 5);
+    for align in 0..16 {
+      let run = &bytes[align..align + PAGE];
+      let mut expected = 0;
+      for len in 0..=PAGE {
+        assert_eq!(update(0, &run[..len]), expected, "length {len} at {align}");
+        // The tables' road too, which the fold's does not take: at two
+        // alignments, since it reads a byte at a time.
+        if align < 2 {
+          assert_eq!(scalar(0, &run[..len]), expected, "length {len} at {align}");
+        }
+        if len < PAGE {
+          expected = bitwise(expected, &run[len..=len]);
         }
       }
     }

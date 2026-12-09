@@ -368,7 +368,7 @@ fn chapter_start(start_ms: u64) -> [u8; 12] {
   ]
 }
 
-#[cfg(all(test, feature = "alloc"))]
+#[cfg(test)]
 mod tests {
   use std::{string::String, vec, vec::Vec};
 

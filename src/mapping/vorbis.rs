@@ -155,7 +155,7 @@ impl Timeline {
   }
 }
 
-#[cfg(all(test, feature = "alloc"))]
+#[cfg(test)]
 pub(crate) mod tests {
   use std::{vec, vec::Vec};
 

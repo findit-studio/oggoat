@@ -103,6 +103,69 @@ jobs:
           rustup target add ${{ matrix.target }}
           cargo build --target ${{ matrix.target }}
 
+  # The layers below `mux` need no `std`, and those below it no `alloc`:
+  # built and linted for a processor with no operating system, where
+  # neither exists to be used by mistake — a use of `alloc` in a layer
+  # that claims `core` fails the first build, a use of `std` in `mux` the
+  # second. Then the laws of those layers, run as the build without
+  # features compiles them, which the `test` lanes leave out.
+  no-std:
+    name: no_std
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - name: Cache cargo build and registry
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: ${{ runner.os }}-no-std-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-no-std-
+    - name: Install Rust
+      run: rustup update stable && rustup default stable && rustup component add clippy && rustup target add thumbv7em-none-eabihf
+    - name: Build for thumbv7em-none-eabihf, with `core` alone and with `alloc`
+      run: |
+        cargo build --no-default-features --target thumbv7em-none-eabihf
+        cargo build --no-default-features --features alloc --target thumbv7em-none-eabihf
+    - name: Apply clippy lints
+      run: |
+        cargo clippy --no-default-features --target thumbv7em-none-eabihf
+        cargo clippy --no-default-features --features alloc --target thumbv7em-none-eabihf
+        cargo clippy --no-default-features --all-targets
+    - name: Run the laws of the layers that need only `core`
+      run: cargo test --no-default-features
+
+  # 32-bit x86, run and not only built: the carry-less fold of the page
+  # checksum is compiled apart for it (`core::arch::x86`), and the runner's
+  # processor runs it. The checksum's law of every length a page has is
+  # run here with optimisation, as in `bench`.
+  i686:
+    name: i686
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+    - name: Cache cargo build and registry
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: ${{ runner.os }}-i686-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-i686-
+    - name: Install Rust
+      run: rustup update stable && rustup default stable && rustup target add i686-unknown-linux-gnu
+    - name: Install the 32-bit C library
+      run: sudo apt-get update -y && sudo apt-get install -y gcc-multilib
+    - name: Run test
+      run: cargo test --target i686-unknown-linux-gnu
+    - name: Hold the page checksum to its definition at every length of a page
+      run: cargo test --release --target i686-unknown-linux-gnu --lib crc::
+
   build:
     name: build
     strategy:
@@ -194,6 +257,11 @@ jobs:
   # The figures are in the log, the road taken printed before them; a
   # shared runner's are rough, and the lane holds them to nothing — it
   # fails only where the benchmark does not run.
+  #
+  # And, on the same two processors, the law the `test` lanes are spared
+  # without optimisation: the fold and the tables against the checksum's
+  # definition at every length a page has, 0 to 65 307 bytes, at every
+  # alignment.
   bench:
     name: bench
     strategy:
@@ -228,6 +296,8 @@ jobs:
         fi
     - name: Measure the page checksum
       run: cargo bench --bench crc -- --warm-up-time 1 --measurement-time 3
+    - name: Hold the page checksum to its definition at every length of a page
+      run: cargo test --release --lib crc::
 
   sanitizer:
     name: sanitizer
@@ -358,6 +428,8 @@ jobs:
     needs:
       - rustfmt
       - clippy
+      - no-std
+      - i686
       - build
       - cross
       - test

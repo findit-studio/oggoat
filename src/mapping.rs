@@ -392,7 +392,7 @@ pub(crate) fn split_xiph(extradata: &[u8], first: usize) -> Option<[&[u8]; 3]> {
   Some([first, second, third])
 }
 
-#[cfg(all(test, feature = "alloc"))]
+#[cfg(test)]
 mod tests {
   use std::{vec, vec::Vec};
 

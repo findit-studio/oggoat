@@ -128,6 +128,13 @@ extern crate alloc as std;
 #[cfg(feature = "std")]
 extern crate std;
 
+// The unit tests of the layers that need only `core` are run without the
+// `alloc` feature too, over the code as such a build compiles it: the
+// tests themselves make their inputs in vectors, which no code outside
+// them can name there.
+#[cfg(all(test, not(feature = "alloc")))]
+extern crate std;
+
 pub mod comment;
 pub mod crc;
 #[cfg(feature = "std")]
