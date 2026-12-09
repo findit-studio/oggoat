@@ -381,6 +381,36 @@ pub(crate) mod tests {
     assert_eq!(placed.position.get(), 1);
   }
 
+  /// **A frame lasts a tick, whatever it states**: one that states no
+  /// duration, and one that states a duration of no ticks, are each the
+  /// one frame they are, placed as a frame that states a tick is — where
+  /// a position counts a frame at its end, and where at its start.
+  #[test]
+  fn a_frame_that_states_no_tick_is_one_frame() {
+    for revision in [0, 1] {
+      let mut stated = timeline(revision, 6);
+      let mut unstated = timeline(revision, 6);
+      let mut zero = timeline(revision, 6);
+      for (index, data) in [KEY, INTER, INTER, KEY, INTER].into_iter().enumerate() {
+        let pts = index as i64;
+        let (next, whole) = stated
+          .place(&Packet::new(data, pts, 1))
+          .expect("a frame of a tick");
+        stated = next;
+        let (next, placed) = unstated
+          .place(&Packet::without_duration(data, pts))
+          .expect("a frame that states no duration");
+        unstated = next;
+        assert_eq!(placed, whole, "3.2.{revision}, frame {index}: no duration");
+        let (next, placed) = zero
+          .place(&Packet::new(data, pts, 0))
+          .expect("a frame of no ticks");
+        zero = next;
+        assert_eq!(placed, whole, "3.2.{revision}, frame {index}: no ticks");
+      }
+    }
+  }
+
   /// **A frame after a gap has its page to itself**, so that a page
   /// states its time.
   #[test]
