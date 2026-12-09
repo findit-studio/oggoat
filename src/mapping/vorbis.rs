@@ -95,8 +95,8 @@ impl<'a> Headers<'a> {
   }
 
   /// The identification header and the setup header, each a packet. The
-  /// setup header is read through to its modes: what a decoder could not
-  /// open is refused by name.
+  /// setup header is read through to its modes, and one that does not
+  /// read is refused by name.
   pub fn new(identification: &'a [u8], setup: &'a [u8]) -> Result<Self, HeaderRefusal> {
     let opens = identification.len() == IDENTIFICATION_BYTES
       && &identification[..7] == b"\x01vorbis"
@@ -287,7 +287,9 @@ impl Modes {
   /// lays it out (4.2.4), of a stream of `channels` channels: `None`
   /// where it ends early, or states what a decoder must refuse — another
   /// codebook pattern, a lookup, floor, residue or mapping type it does
-  /// not know, a field kept at zero that is not, no framing bit.
+  /// not know, a field kept at zero that is not, no framing bit — or a
+  /// lookup table whose length the specification leaves undefined, of
+  /// type 1 in no dimension.
   ///
   /// Only how far each part reaches is read: the numbers the parts state
   /// of each other are the decoder's to hold. Nothing is allocated — what
@@ -913,14 +915,15 @@ pub(crate) mod tests {
     assert_eq!(headers.block_size(&[0xFF]), None);
   }
 
-  /// **A setup header a decoder would not open is refused**: one that
-  /// ends early, at any byte; one whose framing bit is clear; and one
-  /// that states what the specification has not — a codebook without its
-  /// pattern, a lookup table, a floor, a residue or a mapping of a type
-  /// unknown, a time placeholder, a mapping's reserved bits or a mode's
-  /// window that is not zero, a mode of a mapping the header lacks.
+  /// **A setup header that does not read through to its modes is
+  /// refused**: one that ends early, at any byte; one whose framing bit
+  /// is clear; and one that states what the specification has not — a
+  /// codebook without its pattern, a lookup table, a floor, a residue or
+  /// a mapping of a type unknown, a time placeholder, a mapping's
+  /// reserved bits or a mode's window that is not zero, a mode of a
+  /// mapping the header lacks.
   #[test]
-  fn a_setup_header_a_decoder_would_not_open_is_refused() {
+  fn a_setup_header_that_does_not_read_through_to_its_modes_is_refused() {
     for (channels, good) in [(1, setup(&[false, true])), (2, winding())] {
       assert!(Modes::read(&good, channels).is_some());
       for len in 0..good.len() {

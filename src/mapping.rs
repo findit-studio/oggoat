@@ -10,8 +10,8 @@
 //!
 //! Each mapping is two types. Its **headers** are made of what an encoder
 //! hands a muxer — FFmpeg's codec extradata, or for VP8, which has none,
-//! the stream's own parameters — judged once, and refused by name where a
-//! reader could not open the stream they describe ([`HeaderRefusal`]). Its
+//! the stream's own parameters — judged once, and refused by name where
+//! they are not as the mapping reads them ([`HeaderRefusal`]). Its
 //! **timeline** is the granule position rule, a state that borrows
 //! nothing: a packet and the timeline before it give the packet's position
 //! and the timeline after it, or a refusal by name ([`PacketRefusal`]),
@@ -224,8 +224,9 @@ pub struct Placed {
   pub end: i64,
 }
 
-/// A refusal of a stream's headers: a reader could not open the stream
-/// they describe. Nothing was written.
+/// A refusal of a stream's headers: they are not laid out as the mapping
+/// reads them, or state what its packets cannot hold — each variant names
+/// which. Nothing was written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum HeaderRefusal {
@@ -269,9 +270,10 @@ pub enum HeaderRefusal {
   /// Vorbis: the third packet does not open `\x05vorbis`, or does not
   /// read through to its modes as the specification lays a setup header
   /// out — its codebooks, floors, residues, mappings and modes, and the
-  /// framing bit after them (4.2.4): a decoder could not open the stream,
-  /// and this crate could not tell the block a packet is of.
-  #[error("the Vorbis setup header is not one a reader opens")]
+  /// framing bit after them (4.2.4): this crate could not tell the block a
+  /// packet is of. One that does read through is held to no more: what its
+  /// parts state of each other is the decoder's to judge.
+  #[error("the Vorbis setup header does not read through to its modes")]
   VorbisSetup,
   /// FLAC: the extradata is not a STREAMINFO block of 34 bytes, bare or
   /// behind `fLaC` and its block header, or states no sample rate.
