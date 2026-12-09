@@ -12,6 +12,29 @@
 //! The encoders and FFmpeg's reader are the `ffmpeg` and `ffprobe`
 //! programs ([`support::cli`]): a law skips, saying so, where they are
 //! absent.
+//!
+//! # Which reader holds what
+//!
+//! A law named for "every reader" holds each codec to the readers that
+//! read it, and no other; this is what each checks, of the files a law
+//! over an encoder's packets writes (`hold`):
+//!
+//! | reader | Opus | Vorbis | FLAC | Theora | VP8 |
+//! |---|---|---|---|---|---|
+//! | RFC 3533, from the bytes (`support::pages`) | packets, positions, headers carried | same | same | same | same |
+//! | the `ogg` crate | packets, positions | same | same | same | same |
+//! | FFmpeg's demuxer (`ffprobe`) | packets, times, durations | same | same | same, key frames | same, key frames |
+//! | FFmpeg's decoders (`framecrc`) | every frame, beside its own file | same | same | same | same |
+//! | symphonia's demuxer | packets, the pre-skip, the samples spanned | packets, the samples spanned | same as Vorbis | — | — |
+//! | symphonia's decoders | — | every packet, the samples | same as Vorbis | — | — |
+//!
+//! symphonia has no Opus decoder and no video mapping, and opens no file
+//! without a mapping of its own. The `ogg` crate reads Ogg's framing, and
+//! decodes nothing. `OGGOAT_READERS=required` makes an absent FFmpeg a
+//! failure rather than a skip; it does not widen the table. opusfile and
+//! libvorbisfile are not in the suite: what is said of them in the
+//! crate's documentation was read off them by hand, and the source it
+//! cites.
 
 mod support;
 
@@ -21,7 +44,7 @@ use oggoat::{
   comment::{Chapter, Comment, VENDOR},
   io::{WriteError, Writer},
   mapping::{HeaderRefusal, Packet, PacketRefusal, flac, opus, theora, vorbis, vp8},
-  mux::{Codec, MuxOpenError, MuxRefusal, MuxReport, Options, Track, Uncarried},
+  mux::{Codec, MuxOpenError, MuxRefusal, MuxReport, Muxer, Options, Track, Uncarried},
   page::Serial,
 };
 use support::{
@@ -127,7 +150,14 @@ fn mux_reported(
     .collect();
   let mut writer = Writer::open(Vec::new(), &tracks, options).expect("a table");
   for packet in &encoded.packets {
-    let offered = if timed {
+    let video = matches!(
+      encoded.streams[packet.stream].codec.as_str(),
+      "theora" | "vp8"
+    );
+    // FFmpeg states a duration of zero where it does not know one, as
+    // libavcodec's libvpx wrapper does of every frame after an alternate
+    // reference: a caller says so ([`Packet::without_duration`]).
+    let offered = if timed && !(video && packet.duration == 0) {
       Packet::new(&packet.data, packet.pts, packet.duration)
     } else {
       Packet::without_duration(&packet.data, packet.pts)
@@ -150,7 +180,8 @@ fn mux_reported(
   }
   let written = writer.written();
   let (bytes, report) = writer.finish_into_sink().expect("an end");
-  assert!(bytes.len() as u64 > written);
+  // A track whose last packet is cut ended at it.
+  assert!(bytes.len() as u64 >= written);
   (bytes, report)
 }
 
@@ -167,8 +198,14 @@ fn read_back(bytes: &[u8]) -> Vec<RawStream> {
       assert_eq!(theirs.0, ours.data);
       assert_eq!(theirs.1, ours.granule);
     }
+    // The last packet is marked so — or the stream ends on a page of no
+    // packet after it (RFC 3533, section 4), as a video track does.
+    let ends_apart = stream
+      .pages
+      .last()
+      .is_some_and(|page| page.is_last() && page.segments.is_empty());
     assert!(
-      packets.last().expect("a packet").2,
+      packets.last().expect("a packet").2 || ends_apart,
       "the last packet is marked so"
     );
   }
@@ -192,9 +229,72 @@ fn packets_of(encoded: &Encoded, stream: usize) -> Vec<&EncodedPacket> {
     .collect()
 }
 
+/// The header packets a file holds of what an encoder handed over, cut
+/// out of its extradata by the framing FFmpeg gives it — not by the
+/// crate — and changed only as the mapping changes them: `None` for a
+/// comment header, which is the track's own
+/// (`metadata_and_chapters_read_back`), and for VP8's, which is made of
+/// the picture and the clock (`vp8_reads_back_by_every_reader`).
+fn carried_headers(stream: &EncodedStream) -> Vec<Option<Vec<u8>>> {
+  let extradata = &stream.extradata[..];
+  match stream.codec.as_str() {
+    // RFC 7845, section 5.1: the OpusHead as the encoder made it, every
+    // field, its output gain among them.
+    "opus" => vec![Some(extradata.to_vec()), None],
+    // FFmpeg's Xiph lacing (`av_xiphlacing`): the count of packets less
+    // one, the first two lengths in runs of 255, then the packets.
+    "vorbis" => {
+      assert_eq!(extradata[0], 2, "three packets");
+      let mut at = 1;
+      let mut lengths = [0usize; 2];
+      for length in &mut lengths {
+        while extradata[at] == 255 {
+          *length += 255;
+          at += 1;
+        }
+        *length += usize::from(extradata[at]);
+        at += 1;
+      }
+      let identification = extradata[at..at + lengths[0]].to_vec();
+      let setup = extradata[at + lengths[0] + lengths[1]..].to_vec();
+      vec![Some(identification), None, Some(setup)]
+    }
+    // FFmpeg's Theora extradata: each header behind its length, in two
+    // bytes, most significant first.
+    "theora" => {
+      let mut packets = Vec::new();
+      let mut rest = extradata;
+      while let [high, low, tail @ ..] = rest {
+        let len = usize::from(*high) << 8 | usize::from(*low);
+        packets.push(tail[..len].to_vec());
+        rest = &tail[len..];
+      }
+      assert_eq!(packets.len(), 3, "three packets");
+      vec![Some(packets[0].clone()), None, Some(packets[2].clone())]
+    }
+    // RFC 9639, section 10.1: the mapping's signature, its version 1.0,
+    // one header packet after this one, the stream's signature, and the
+    // STREAMINFO behind a block header that is not the last's, of 34
+    // bytes — every bit of the STREAMINFO handed over, its digest among
+    // them.
+    "flac" => {
+      let info = if extradata.starts_with(b"fLaC") {
+        &extradata[8..42]
+      } else {
+        &extradata[..34]
+      };
+      let first = [&b"\x7FFLAC\x01\x00\x00\x01fLaC\x00\x00\x00\x22"[..], info].concat();
+      vec![Some(first), None]
+    }
+    _ => vec![None, None],
+  }
+}
+
 /// **Every packet reads back, byte for byte**: by the reader of RFC 3533
-/// and by the `ogg` crate's, each track's headers and then the encoder's
-/// packets, in order, the stream ended on the page of its last.
+/// and by the `ogg` crate's, each track's headers — those it carries of
+/// the encoder's as the encoder handed them ([`carried_headers`]) — and
+/// then the encoder's packets, in order, the stream ended on the page of
+/// its last.
 fn every_packet_reads_back(encoded: &Encoded, ours: &[u8]) {
   let streams = read_back(ours);
   assert_eq!(streams.len(), encoded.streams.len());
@@ -208,13 +308,24 @@ fn every_packet_reads_back(encoded: &Encoded, ours: &[u8]) {
       "{}",
       stream.codec
     );
+    let carried = carried_headers(stream);
+    assert_eq!(carried.len(), headers);
+    for (nth, (read, carried)) in read.packets.iter().zip(&carried).enumerate() {
+      if let Some(carried) = carried {
+        assert_eq!(&read.data, carried, "{} header {nth}", stream.codec);
+      }
+    }
     for (read, written) in read.packets[headers..].iter().zip(&written) {
       assert_eq!(read.data, written.data, "{}", stream.codec);
     }
     assert!(read.ended);
+    // The last page holds the last packet — or none, after the page that
+    // does: a video track's, and one whose first page of packets is its
+    // last, which FFmpeg's reader would time forward.
     let last = read.pages.last().expect("a page");
+    let holder = read.packets.last().expect("a packet").last_page;
     assert!(
-      last.completed() > 0,
+      last.completed() > 0 || (last.segments.is_empty() && holder + 2 == read.pages.len()),
       "{}: the last page holds the last packet",
       stream.codec
     );
@@ -253,20 +364,38 @@ fn ffmpeg_reads_it_as_its_own(tools: &Tools, encoded: &Encoded, ours: &Path) {
   ffmpeg_reads_it(tools, encoded, ours, true);
 }
 
+/// The stream FFmpeg reads each track of `encoded`'s table as in this
+/// writer's file: its place among the streams' first pages, where a
+/// Theora track's comes first ([`Muxer::reader_index`]). FFmpeg's own
+/// writer keeps the table's order.
+fn read_as(encoded: &Encoded) -> Vec<usize> {
+  let tracks: Vec<Track<'_>> = encoded
+    .streams
+    .iter()
+    .enumerate()
+    .map(|(index, stream)| Track::new(Serial::new(serial(index)), codec(stream)))
+    .collect();
+  let muxer = Muxer::open(&tracks, Options::default()).expect("a table");
+  (0..tracks.len())
+    .map(|track| muxer.reader_index(track).expect("a track"))
+    .collect()
+}
+
 /// [`ffmpeg_reads_it_as_its_own`], the times held to the encoder's only
 /// where `as_stated`.
 fn ffmpeg_reads_it(tools: &Tools, encoded: &Encoded, ours: &Path, as_stated: bool) {
   let (ours, theirs) = (tools.probe(ours), tools.probe(&encoded.ffmpeg_ogg));
   assert_eq!(ours.complaints, "", "ffprobe complained of the file");
   assert_eq!(ours.streams().len(), encoded.streams.len());
+  let read_as = read_as(encoded);
   for (index, stream) in encoded.streams.iter().enumerate() {
     assert_eq!(
-      described(&ours, index),
+      described(&ours, read_as[index]),
       described(&theirs, index),
       "{}: the stream FFmpeg describes",
       stream.codec
     );
-    let (read, reference) = (ours.packets_of(index), theirs.packets_of(index));
+    let (read, reference) = (ours.packets_of(read_as[index]), theirs.packets_of(index));
     let written = packets_of(encoded, index);
     assert_eq!(read.len(), written.len(), "{}", stream.codec);
     assert_eq!(read.len(), reference.len(), "{}", stream.codec);
@@ -299,7 +428,27 @@ fn ffmpeg_decodes_it_as_its_own(tools: &Tools, encoded: &Encoded, ours: &Path) {
   let (frames, complaints) = tools.decode(ours);
   let (reference, reference_complaints) = tools.decode(&encoded.ffmpeg_ogg);
   assert!(!frames.is_empty());
-  assert_eq!(frames, reference, "the decoded frames");
+  // Each stream's frames, by the table's track: `framecrc` opens each
+  // line with the stream's place in the file.
+  let by_track = |frames: &str, read_as: &[usize]| {
+    let mut tracks = vec![Vec::new(); read_as.len()];
+    for line in frames.lines() {
+      let (stream, rest) = line.split_once(',').expect("a frame");
+      let stream: usize = stream.trim().parse().expect("a stream");
+      let track = read_as
+        .iter()
+        .position(|&read| read == stream)
+        .expect("a track");
+      tracks[track].push(rest.to_owned());
+    }
+    tracks
+  };
+  let table: Vec<usize> = (0..encoded.streams.len()).collect();
+  assert_eq!(
+    by_track(&frames, &read_as(encoded)),
+    by_track(&reference, &table),
+    "the decoded frames"
+  );
   assert_eq!(complaints, reference_complaints, "what FFmpeg warned of");
 }
 
@@ -582,6 +731,212 @@ fn opus_reads_back_by_every_reader() {
   }
 }
 
+/// **An Opus track of no packet beside one of libopus's packets is read
+/// as nothing beside them, or refused**: after the other, it is ended and
+/// reported, and FFmpeg reads and decodes the other's packets as it does
+/// in a file of that track alone, and nothing of it; as the file's first
+/// Opus stream, the one opusfile reads, its end is refused by name —
+/// opusfile refuses a file whose first Opus stream holds no packet and
+/// states a pre-skip — and the writer stays whole, so that a packet
+/// written to it mends it.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn an_empty_opus_track_beside_another_is_reported_or_refused() {
+  let law = "an_empty_opus_track_beside_another_is_reported_or_refused";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["libopus"]) {
+    return;
+  }
+  let encoded = tools.encode(&[SOUND], &["-c:a", "libopus", "-b:a", "64k"]);
+  let stream = &encoded.streams[0];
+  let pre_skip = match codec(stream) {
+    Codec::Opus(head) => head.pre_skip(),
+    _ => unreachable!("an Opus stream"),
+  };
+  assert!(pre_skip > 0, "libopus states a pre-skip");
+  // The encoder's packets on track `full` of `tracks` Opus tracks.
+  let opened = |tracks: usize| {
+    let table: Vec<Track<'_>> = (0..tracks)
+      .map(|track| Track::new(Serial::new(serial(track)), codec(stream)))
+      .collect();
+    Writer::open(Vec::new(), &table, Options::default()).expect("a table")
+  };
+  let write_all = |writer: &mut Writer<Vec<u8>>, full: usize| {
+    for packet in &encoded.packets {
+      writer
+        .write(full, Packet::new(&packet.data, packet.pts, packet.duration))
+        .expect("an encoder's packet");
+    }
+  };
+  let probed_and_decoded = |name: &str, bytes: &[u8]| {
+    let path = encoded.dir.path().join(name);
+    std::fs::write(&path, bytes).expect("the file");
+    (tools.probe(&path), tools.decode(&path).0)
+  };
+
+  // The control: the track alone.
+  let mut alone = opened(1);
+  write_all(&mut alone, 0);
+  let (alone, _) = alone.finish_into_sink().expect("an end");
+  let (alone_read, alone_decoded) = probed_and_decoded("alone.opus", &alone);
+
+  // An empty track after it: ended, reported, and read as nothing.
+  let mut writer = opened(2);
+  write_all(&mut writer, 0);
+  let (bytes, report) = writer.finish_into_sink().expect("an end");
+  assert_eq!(report.uncarried(), [Uncarried::NoPackets { track: 1 }]);
+  let streams = read_back(&bytes);
+  assert!(streams.iter().all(|stream| stream.ended));
+  assert_eq!(streams[1].packets.len(), 2, "its headers alone");
+  let (read, decoded) = probed_and_decoded("second-empty.opus", &bytes);
+  assert_eq!(read.streams().len(), 2);
+  let packet = |packet: &ProbedPacket| (packet.pts, packet.duration, packet.data.clone());
+  assert_eq!(
+    read.packets_of(0).iter().map(packet).collect::<Vec<_>>(),
+    alone_read
+      .packets_of(0)
+      .iter()
+      .map(packet)
+      .collect::<Vec<_>>()
+  );
+  assert_eq!(read.packets_of(0).len(), encoded.packets.len());
+  assert!(read.packets_of(1).is_empty());
+  assert_eq!(
+    decoded, alone_decoded,
+    "the other track's sound, and none of it"
+  );
+
+  // The empty track first: its end is refused by name, by the track's
+  // end and by the file's, and the writer stays whole.
+  let refused = MuxRefusal::TrackEnd {
+    track: 0,
+    refusal: oggoat::mapping::EndRefusal::OpusEmpty { pre_skip },
+  };
+  let mut writer = opened(2);
+  write_all(&mut writer, 1);
+  let written = writer.written();
+  assert!(matches!(
+    writer.end_track(0),
+    Err(WriteError::Refused(refusal)) if refusal == refused
+  ));
+  assert!(!writer.is_failed());
+  assert_eq!(writer.written(), written);
+  // A packet mends it.
+  let first = &encoded.packets[0];
+  writer
+    .write(0, Packet::new(&first.data, first.pts, first.duration))
+    .expect("a packet");
+  let (bytes, report) = writer.finish_into_sink().expect("an end");
+  assert!(report.is_empty());
+  let (read, _) = probed_and_decoded("first-mended.opus", &bytes);
+  assert_eq!(read.packets_of(0).len(), 1);
+  assert_eq!(read.packets_of(1).len(), encoded.packets.len());
+  // Refused at the file's end as well.
+  let mut writer = opened(2);
+  write_all(&mut writer, 1);
+  let Err(error) = writer.finish_into_sink() else {
+    panic!("an empty first Opus stream is refused");
+  };
+  assert!(matches!(
+    error.error(),
+    WriteError::Refused(refusal) if *refusal == refused
+  ));
+}
+
+/// **Opus fed 24 kHz reads at its encoder's instants through mediaio's
+/// clock**: libopus fed 24 kHz states its times in 1/24000 — its first
+/// packet at −156 for 480 — which the mapping, at 48 kHz, refuses as
+/// they are; rescaled by mediaio's own clock (`mediaio::time`, the
+/// `mediatime` crate), each end on its own and with no rounding, as
+/// `tests/clock.rs` holds the bridge, every packet is taken, FFmpeg reads
+/// each at the instant and for the time the encoder stated, as it reads
+/// its own file of the same packets, and decodes the same sound.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn opus_fed_24_khz_reads_at_its_instants_through_mediaios_clock() {
+  use mediatime::{Rounding, Timebase};
+  let law = "opus_fed_24_khz_reads_at_its_instants_through_mediaios_clock";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["libopus"]) {
+    return;
+  }
+  let encoded = tools.encode(
+    &[SOUND],
+    &["-c:a", "libopus", "-b:a", "48k", "-ar", "24000"],
+  );
+  let stream = &encoded.streams[0];
+  assert_eq!(stream.time_base, (1, 24_000));
+  let first = &encoded.packets[0];
+  assert_eq!((first.pts, first.duration), (-156, 480));
+  let codec = codec(stream);
+  let rate = codec.tick_rate();
+  // The source's timebase, and the mapping's: `seconds / ticks` of a
+  // second a tick.
+  let (seconds, ticks) = stream.time_base;
+  let from = Timebase::new(
+    i32::try_from(seconds).expect("seconds"),
+    std::num::NonZeroI32::new(i32::try_from(ticks).expect("ticks")).expect("ticks"),
+  );
+  let to = Timebase::new(
+    i32::try_from(rate.seconds).expect("seconds"),
+    std::num::NonZeroI32::new(i32::try_from(rate.ticks).expect("ticks")).expect("ticks"),
+  );
+  let count = |at: i64| {
+    from
+      .checked_rescale_with(at, to, Rounding::Exact)
+      .expect("an instant 48 kHz counts")
+  };
+  // Directly, the times are refused by name.
+  let tracks = [Track::new(Serial::new(serial(0)), codec)];
+  let mut writer = Writer::open(Vec::new(), &tracks, Options::default()).expect("a table");
+  assert!(matches!(
+    writer.write(0, Packet::new(&first.data, first.pts, first.duration)),
+    Err(WriteError::Refused(MuxRefusal::Packet { .. }))
+  ));
+  let offered: Vec<(i64, u64)> = encoded
+    .packets
+    .iter()
+    .map(|packet| {
+      let start = count(packet.pts);
+      let end = count(packet.pts + packet.duration as i64);
+      (start, end.abs_diff(start))
+    })
+    .collect();
+  assert_eq!(offered[0], (-312, 960));
+  for (packet, &(pts, duration)) in encoded.packets.iter().zip(&offered) {
+    writer
+      .write(0, Packet::new(&packet.data, pts, duration))
+      .unwrap_or_else(|error| panic!("a packet at {pts}: {error}"));
+  }
+  let (bytes, report) = writer.finish_into_sink().expect("an end");
+  assert!(report.is_empty());
+  let path = encoded.dir.path().join("bridged.opus");
+  std::fs::write(&path, &bytes).expect("the file");
+  let (ours, theirs) = (tools.probe(&path), tools.probe(&encoded.ffmpeg_ogg));
+  assert_eq!(ours.complaints, "");
+  let (read, reference) = (ours.packets_of(0), theirs.packets_of(0));
+  assert_eq!(read.len(), offered.len());
+  for (number, ((read, reference), &(pts, duration))) in
+    read.iter().zip(&reference).zip(&offered).enumerate()
+  {
+    assert_eq!(
+      (read.pts, read.duration),
+      (Some(pts), Some(duration as i64)),
+      "packet {number}: beside the encoder's instant, at 48 kHz"
+    );
+    assert_eq!(
+      (read.pts, read.duration),
+      (reference.pts, reference.duration),
+      "packet {number}: beside FFmpeg's own file"
+    );
+  }
+  assert_eq!(
+    tools.decode(&path),
+    tools.decode(&encoded.ffmpeg_ogg),
+    "the sound FFmpeg decodes of its own file"
+  );
+}
+
 /// **Vorbis, as libvorbis encodes it, reads back by every reader**: its
 /// three headers out of Xiph's lacing, long and short blocks.
 #[test]
@@ -632,6 +987,56 @@ fn flac_reads_back_by_every_reader() {
     let encoded = tools.encode(&[sound], arguments);
     hold(&tools, &encoded);
   }
+}
+
+/// **Every field of a header handed over is written as it was handed
+/// over**: libopus's OpusHead with an output gain set — which FFmpeg
+/// applies, so the sound decoded changes with it — and FFmpeg's FLAC
+/// STREAMINFO with a digest set, each set here, outside the writer, and
+/// each read back byte for byte ([`carried_headers`]).
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn every_field_of_a_header_handed_over_reads_back() {
+  let law = "every_field_of_a_header_handed_over_reads_back";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["libopus", "flac"]) {
+    return;
+  }
+  // RFC 7845, section 5.1: the output gain, in steps of 1/256 dB, at
+  // bytes 16 and 17, least significant first.
+  let mut opus = tools.encode(&[SOUND], &["-c:a", "libopus", "-b:a", "64k"]);
+  let plain = mux(&opus, Comment::new(), Options::default());
+  let plain_path = opus.dir.path().join("plain.opus");
+  std::fs::write(&plain_path, &plain).expect("the file");
+  for gain in [-6 * 256i16, 3 * 256 + 1] {
+    opus.streams[0].extradata[16..18].copy_from_slice(&gain.to_le_bytes());
+    let ours = mux(&opus, Comment::new(), Options::default());
+    every_packet_reads_back(&opus, &ours);
+    let path = opus.dir.path().join("gain.opus");
+    std::fs::write(&path, &ours).expect("the file");
+    // FFmpeg applies the gain: the sound decoded is not the plain one's.
+    assert_ne!(
+      tools.decode(&path).0,
+      tools.decode(&plain_path).0,
+      "gain {gain}"
+    );
+  }
+
+  // RFC 9639, section 8.2: the MD5 digest of the samples, the
+  // STREAMINFO's last 16 bytes, which FFmpeg's encoder hands over as
+  // zeros and rewrites at its end.
+  let mut flac = tools.encode(&[SOUND_44K], &["-c:a", "flac"]);
+  let extradata = &mut flac.streams[0].extradata;
+  let at = if extradata.starts_with(b"fLaC") {
+    8 + 18
+  } else {
+    18
+  };
+  let digest: Vec<u8> = (1..=16).map(|byte| byte * 15).collect();
+  extradata[at..at + 16].copy_from_slice(&digest);
+  let ours = mux(&flac, Comment::new(), Options::default());
+  every_packet_reads_back(&flac, &ours);
+  assert!(ours.windows(16).any(|bytes| bytes == digest));
 }
 
 /// **Sound that states no duration is written as the samples it holds**:
@@ -992,9 +1397,9 @@ fn decoded_frames(frames: &str) -> Vec<(i64, String)> {
 ///   packets since the key frame.
 ///
 /// An invisible frame's own times are not read: libvpx's own, which state
-/// it for no time at the frame shown next, write the same file. And it
-/// ends its page, which FFmpeg's does not: wherever the stream is ended,
-/// FFmpeg's reader times the last page's frames as the encoder did.
+/// it for no time at the frame shown next, write the same file. And the
+/// stream ends on a page of no packet, which FFmpeg's does not: wherever
+/// it is ended, FFmpeg's reader times every frame as the encoder did.
 #[test]
 #[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
 fn vp8_with_invisible_frames_reads_back_by_every_reader() {
@@ -1083,18 +1488,14 @@ fn vp8_with_invisible_frames_reads_back_by_every_reader() {
     }
   }
 
-  // No page holds a frame after an invisible one. FFmpeg's reader times
-  // the packets of a stream's last page one after another, a frame's
-  // duration each, where on every other page it counts the frames shown
-  // (`vp8_packet`, `oggparsevp8.c`): a shown frame that followed an
-  // invisible one on the last page would be read a tick late.
+  // No packet lies on the last page. FFmpeg's reader times the packets
+  // of a stream's last page one after another, a frame's duration each,
+  // where on every other page it counts the frames shown (`vp8_packet`,
+  // `oggparsevp8.c`): a shown frame that followed an invisible one on the
+  // last page would be read a tick late.
   let pages = &read_back(&ours)[0];
-  for (index, packet) in pages.packets[2..].iter().enumerate() {
-    assert!(
-      shown(&packets[index]) || packet.ends_page,
-      "packet {index}: an invisible frame ends its page"
-    );
-  }
+  let last = pages.pages.last().expect("a page");
+  assert!(last.is_last() && last.segments.is_empty());
   // Wherever the stream ends: cut on the first invisible frame, one frame
   // and two frames after it, and before the next key frame, its last
   // page is read as the encoder stated it.
@@ -1146,8 +1547,10 @@ fn vp8_with_invisible_frames_reads_back_by_every_reader() {
   }
 
   // The positions, packet for packet, beside FFmpeg's own with a page
-  // ended at every packet.
-  let options = Options::new().with_page_duration(Duration::from_nanos(1));
+  // ended at every packet: here by a page target of a byte, which every
+  // packet reaches — an invisible frame lasts no time, and reaches no page
+  // duration.
+  let options = Options::new().with_page_bytes(1);
   let each = read_back(&mux(&encoded, Comment::new(), options));
   let theirs = std::fs::read(encoded.ffmpeg_each()).expect("FFmpeg's file");
   let theirs = support::streams(&support::pages(&theirs));
@@ -1379,6 +1782,95 @@ fn metadata_and_chapters_read_back() {
   }
 }
 
+/// **A field that names a stated chapter is refused, and a NUL is read as
+/// FFmpeg reads it**: a field FFmpeg's reader takes for the start or the
+/// title of a chapter the chapters state is refused by name at open,
+/// nothing written; a chapter field of another number is the caller's,
+/// and FFprobe reads it as a chapter beside the stated ones; a value
+/// that holds a NUL is written whole, which the `ogg` crate reads, and
+/// FFprobe reads up to the NUL — of a field, and of a chapter's title.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn a_chapter_stated_twice_is_refused_and_a_nul_is_read_as_ffmpeg_reads_it() {
+  let law = "a_chapter_stated_twice_is_refused_and_a_nul_is_read_as_ffmpeg_reads_it";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["libopus"]) {
+    return;
+  }
+  let encoded = tools.encode(&[SOUND], &["-c:a", "libopus"]);
+  let chapters = [
+    Chapter::new(1, 0).with_title("one"),
+    Chapter::new(3, 2000).with_title("th\0ree"),
+  ];
+  let open = |fields: &[(&str, &str)]| {
+    let comment = Comment::new().with_fields(fields).with_chapters(&chapters);
+    let tracks =
+      [Track::new(Serial::new(serial(0)), codec(&encoded.streams[0])).with_comment(comment)];
+    let mut out = Vec::new();
+    Muxer::open(&tracks, Options::default()).map(|mut muxer| {
+      let mut pages = muxer.headers().expect("header pages");
+      while let Some(page) = pages.next() {
+        out.extend_from_slice(page.header());
+      }
+    })
+  };
+  // The review's case: a raw start of chapter 1 beside the stated one.
+  for name in ["chapter001", "CHAPTER001NAME", "Chapter1Name"] {
+    assert!(
+      matches!(
+        open(&[("TITLE", "t"), (name, "00:00:10.000")]),
+        Err(MuxOpenError::Comment {
+          track: 0,
+          refusal: oggoat::comment::CommentRefusal::ChapterField {
+            index: 1,
+            number: 1
+          }
+        })
+      ),
+      "{name}"
+    );
+  }
+  let fields = [
+    ("TITLE", "a\0b"),
+    ("CHAPTER002", "00:00:01.000"),
+    ("CHAPTER002NAME", "two"),
+  ];
+  let comment = Comment::new().with_fields(&fields).with_chapters(&chapters);
+  let ours = mux(&encoded, comment, Options::default());
+  let path = encoded.dir.path().join("oggoat.ogg");
+  std::fs::write(&path, &ours).expect("the file");
+  let probed = tools.probe(&path);
+  assert_eq!(probed.complaints, "");
+  assert_eq!(probed.tag("TITLE"), Some("a"), "FFmpeg reads up to the NUL");
+  let read: Vec<(i64, i64, Option<&str>)> = probed
+    .chapters()
+    .iter()
+    .map(|chapter| {
+      (
+        number(chapter.get("id")).expect("an id"),
+        number(chapter.get("start")).expect("a start"),
+        chapter["tags"]["title"].as_str(),
+      )
+    })
+    .collect();
+  // FFmpeg lists the chapters in the order the comment names them: the
+  // caller's fields come before the chapters stated.
+  assert_eq!(
+    read,
+    [
+      (2, 1000, Some("two")),
+      (1, 0, Some("one")),
+      (3, 2000, Some("th"))
+    ]
+  );
+  // Every byte is on the page.
+  let streams = read_back(&ours);
+  let header = &streams[0].packets[1].data;
+  for needle in [&b"TITLE=a\0b"[..], b"CHAPTER003NAME=th\0ree"] {
+    assert!(header.windows(needle.len()).any(|bytes| bytes == needle));
+  }
+}
+
 /// **The page rules a caller sets change the pages, and no packet**: with
 /// pages of a quarter second, and with pages of a few hundred bytes,
 /// FFmpeg reads the same packets at the same times as with pages of a
@@ -1440,17 +1932,22 @@ fn the_page_rules_change_the_pages_and_no_packet() {
   }
 }
 
-/// **A stream laid on one page reads as FFmpeg's own does**: with no page
-/// duration, in this writer and in FFmpeg's, a short stream's packets are
-/// one page, the page that ends it — where a reader of Vorbis has one
-/// position to tell an encoder's delay from a last packet cut short, and
-/// FFmpeg's reads the first as the second (`vorbis_packet`,
-/// `oggparsevorbis.c`). The times it reads are not the encoder's, in
-/// either file; they are the same in both.
+/// **A stream with no page duration reads at the encoder's times**:
+/// with no page duration a short stream's packets would be one page, the
+/// page that ends it — where a reader of Vorbis has one position to tell
+/// an encoder's delay from a last packet cut short, and FFmpeg's reads
+/// the first as the second, timing a last page forward from the page
+/// before and a first back from its own (`vorbis_packet`,
+/// `oggparsevorbis.c`), as it does FFmpeg's own file of the packets. Here a Vorbis stream's first page of
+/// packets is not its last, and the packet cut short has the last page to
+/// itself; Opus, whose reader times a first page back from its position
+/// even where it is the last, lies on one. FFmpeg reads every packet at
+/// the time and for the duration its encoder stated, and decodes every
+/// sample from the stream's zero to its end.
 #[test]
 #[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
-fn a_stream_laid_on_one_page_reads_as_ffmpegs_own_does() {
-  let law = "a_stream_laid_on_one_page_reads_as_ffmpegs_own_does";
+fn a_stream_with_no_page_duration_reads_at_the_encoders_times() {
+  let law = "a_stream_with_no_page_duration_reads_at_the_encoders_times";
   let Some(tools) = tools(law) else { return };
   if !tools.encodes(law, &["libvorbis", "libopus"]) {
     return;
@@ -1459,16 +1956,367 @@ fn a_stream_laid_on_one_page_reads_as_ffmpegs_own_does() {
     &["-c:a", "libvorbis", "-q:a", "3"][..],
     &["-c:a", "libopus"],
   ] {
-    let encoded = tools.encode_with(&[SOUND], arguments, ":page_duration=0");
+    let encoded = tools.encode(&[SOUND], arguments);
     let options = Options::new().with_page_duration(Duration::ZERO);
     let ours = mux(&encoded, Comment::new(), options);
     let streams = read_back(&ours);
     let headers = headers(&encoded.streams[0]);
-    let data_pages = streams[0].pages.len() - streams[0].packets[headers].first_page;
-    assert_eq!(data_pages, 1, "{arguments:?}");
+    let first = &streams[0].pages[streams[0].packets[headers].first_page];
+    // Vorbis's first page of packets is not its last; Opus's may be.
+    assert!(
+      arguments[1] == "libopus" || !first.is_last(),
+      "{arguments:?}"
+    );
     let path = encoded.dir.path().join("oggoat.ogg");
     std::fs::write(&path, &ours).expect("the file");
-    ffmpeg_reads_it(&tools, &encoded, &path, false);
-    ffmpeg_decodes_it_as_its_own(&tools, &encoded, &path);
+    let probed = tools.probe(&path);
+    assert_eq!(probed.complaints, "", "{arguments:?}");
+    let read = probed.packets_of(0);
+    let written = packets_of(&encoded, 0);
+    assert_eq!(read.len(), written.len(), "{arguments:?}");
+    for (number, (read, written)) in read.iter().zip(&written).enumerate() {
+      assert_eq!(
+        (read.pts, read.duration),
+        (Some(written.pts), Some(written.duration as i64)),
+        "{arguments:?}: packet {number}"
+      );
+    }
+    let (frames, complaints) = tools.decode(&path);
+    assert_eq!(complaints, "", "{arguments:?}");
+    let samples: i64 = frames
+      .lines()
+      .map(|line| {
+        let duration = line.split(',').nth(3).expect("a duration");
+        duration.trim().parse::<i64>().expect("a number")
+      })
+      .sum();
+    let end = written
+      .last()
+      .map(|packet| packet.pts + packet.duration as i64);
+    assert_eq!(Some(samples), end, "{arguments:?}: the samples decoded");
+  }
+}
+
+/// Sound with a click every 0.37 s, which makes libvorbis switch to its
+/// short blocks and back: short blocks right after long ones.
+const CLICKS: &str =
+  "aevalsrc=0.6*lt(mod(t\\,0.37)\\,0.003)+0.05*sin(2*PI*300*t):sample_rate=48000:duration=6";
+
+/// Writes the packets of `encoded`'s one track, packet `n` offered at
+/// `times[n]` — its presentation time and duration, the duration `None`
+/// where not stated — with `options`, to the file `name` in the run's
+/// directory; answers the file and the report.
+fn write_at(
+  encoded: &Encoded,
+  times: &[(i64, Option<u64>)],
+  options: Options,
+  name: &str,
+) -> (std::path::PathBuf, MuxReport) {
+  let tracks = [Track::new(
+    Serial::new(serial(0)),
+    codec(&encoded.streams[0]),
+  )];
+  let mut writer = Writer::open(Vec::new(), &tracks, options).expect("a table");
+  for (packet, &(pts, duration)) in encoded.packets.iter().zip(times) {
+    let offered = match duration {
+      Some(duration) => Packet::new(&packet.data, pts, duration),
+      None => Packet::without_duration(&packet.data, pts),
+    };
+    writer
+      .write(0, offered)
+      .unwrap_or_else(|error| panic!("{name}: the packet at {pts}: {error}"));
+  }
+  let (bytes, report) = writer.finish_into_sink().expect("an end");
+  let path = encoded.dir.path().join(name);
+  std::fs::write(&path, bytes).expect("the file");
+  (path, report)
+}
+
+/// The page rules the timing laws write with: the default, a page for
+/// every packet, and pages of 80 ms.
+fn timing_options() -> [Options; 3] {
+  [
+    Options::default(),
+    Options::new().with_page_bytes(1),
+    Options::new().with_page_duration(Duration::from_millis(80)),
+  ]
+}
+
+/// **Vorbis is read at the times and the samples offered**: libvorbis's
+/// own packets — a stream of 441 samples, its priming and its last packet
+/// cut short, and one whose clicks put short blocks right after long ones —
+/// offered at the encoder's times and 16000 samples later, and written
+/// with the page rules of [`timing_options`]. FFmpeg's demuxer reads
+/// every packet at the time and for the duration offered, and FFmpeg
+/// decodes every sample from the first packet's end to the last's, with
+/// nothing to complain of.
+///
+/// Before this law a short stream's packets shared their one page, whose
+/// priming FFmpeg read as sound and whose cut it took from the wrong
+/// packet; and a short block after a long one inside a page was read
+/// late and short, at (1338496, 128) for (1338048, 576).
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn vorbis_is_read_at_the_times_and_samples_offered() {
+  let law = "vorbis_is_read_at_the_times_and_samples_offered";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["libvorbis"]) {
+    return;
+  }
+  let tiny = tools.encode(
+    &["aevalsrc=sin(2*PI*440*t):sample_rate=44100:duration=0.01"],
+    &["-c:a", "libvorbis"],
+  );
+  // Its priming, a packet, and the last cut short: 441 samples.
+  assert_eq!(
+    tiny
+      .packets
+      .iter()
+      .map(|packet| (packet.pts, packet.duration))
+      .collect::<Vec<_>>(),
+    [(-128, 128), (0, 128), (128, 313)]
+  );
+  let clicks = tools.encode(&[CLICKS], &["-c:a", "libvorbis"]);
+  let headers = vorbis::Headers::from_extradata(&clicks.streams[0].extradata).expect("headers");
+  let blocks: Vec<u16> = clicks
+    .packets
+    .iter()
+    .map(|packet| headers.block_size(&packet.data).expect("an audio packet"))
+    .collect();
+  let short_after_long = blocks.windows(2).filter(|pair| pair[1] < pair[0]).count();
+  assert!(
+    short_after_long >= 10,
+    "{short_after_long} short blocks after long ones"
+  );
+
+  for encoded in [&tiny, &clicks] {
+    for offset in [0, 16_000] {
+      for (rule, options) in timing_options().into_iter().enumerate() {
+        let times: Vec<(i64, Option<u64>)> = encoded
+          .packets
+          .iter()
+          .map(|packet| (packet.pts + offset, Some(packet.duration)))
+          .collect();
+        let context = format!("{} packets at +{offset}, rule {rule}", times.len());
+        let (path, _) = write_at(encoded, &times, options, "offered.ogg");
+        let probed = tools.probe(&path);
+        assert_eq!(probed.complaints, "", "{context}");
+        let read = probed.packets_of(0);
+        assert_eq!(read.len(), times.len(), "{context}");
+        for (number, (read, &(pts, duration))) in read.iter().zip(&times).enumerate() {
+          assert_eq!(
+            (read.pts, read.duration),
+            (Some(pts), duration.map(|duration| duration as i64)),
+            "{context}: packet {number}"
+          );
+        }
+        let (frames, complaints) = tools.decode(&path);
+        assert_eq!(complaints, "", "{context}");
+        let samples: i64 = frames
+          .lines()
+          .map(|line| {
+            let duration = line.split(',').nth(3).expect("a duration");
+            duration.trim().parse::<i64>().expect("a number")
+          })
+          .sum();
+        let end = |(pts, duration): (i64, Option<u64>)| pts + duration.expect("stated") as i64;
+        assert_eq!(
+          samples,
+          end(times[times.len() - 1]) - end(times[0]),
+          "{context}: the samples decoded"
+        );
+      }
+    }
+  }
+}
+
+/// Whether FFmpeg's complaints are only that a key frame shares its page
+/// with the frame after it: its reader takes a page's key frame flag from
+/// the page's position, which states the frame after, and mends it from
+/// the frame's own bits (`ogg_validate_keyframe`, `oggdec.c`).
+fn only_keyframes_mended(complaints: &str) -> bool {
+  complaints
+    .lines()
+    .all(|line| line.contains("Broken file, keyframe not correctly marked"))
+}
+
+/// **Video is read at the times offered**: libtheora's frames and
+/// libvpx's two-pass frames with their alternate references — a stream of
+/// one frame, and the encoder's frames as they are, later by 100 ticks,
+/// with gaps of two ticks among them and before the last, each frame
+/// stating the time to the next, a tick, or nothing; and for VP8 each
+/// alternate reference given two and three times in a row, a run of
+/// invisible frames, at its times and with gaps — written with the page
+/// rules of [`timing_options`].
+/// FFmpeg's demuxer reads every frame shown at the time offered, and an
+/// invisible VP8 frame at the time of the frame shown after it; FFmpeg
+/// decodes the pictures of its own file of the encoder's frames, each at
+/// the time offered. The durations a page cannot state are reported.
+///
+/// Before this law FFmpeg read a frame after a gap that the frame before
+/// it did not state at the end of that frame — three frames offered at 0,
+/// 1 and 10 were read at 0, 1 and 2 — and a single frame offered at 10
+/// at 0; a run of invisible frames was refused.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn video_is_read_at_the_times_offered() {
+  let law = "video_is_read_at_the_times_offered";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["libtheora", "libvpx"]) {
+    return;
+  }
+  let theora = tools.encode(&[PICTURES_25], &["-c:v", "libtheora", "-g", "12"]);
+  let vp8 = tools.encode_two_pass(
+    PICTURES_LONG,
+    &[
+      "-c:v",
+      "libvpx",
+      "-b:v",
+      "100k",
+      "-g",
+      "30",
+      "-auto-alt-ref",
+      "1",
+      "-lag-in-frames",
+      "16",
+    ],
+  );
+  for encoded in [&theora, &vp8] {
+    let vp8 = encoded.streams[0].codec == "vp8";
+    let shown = |packet: &EncodedPacket| !vp8 || packet.data[0] & 0x10 != 0;
+    let (reference, _) = tools.decode(&encoded.ffmpeg_ogg);
+    let reference = decoded_frames(&reference);
+    let with_packets = |packets: Vec<EncodedPacket>| Encoded {
+      streams: encoded.streams.clone(),
+      packets,
+      ffmpeg_ogg: encoded.ffmpeg_ogg.clone(),
+      dir: tempfile::tempdir().expect("a directory"),
+    };
+    let one = with_packets(encoded.packets[..1].to_vec());
+    // Runs of two and three invisible frames: each of libvpx's alternate
+    // references, given again.
+    let runs: Vec<Encoded> = if vp8 {
+      [2, 3]
+        .map(|run| {
+          let mut packets = Vec::new();
+          for packet in &encoded.packets {
+            let times = if shown(packet) { 1 } else { run };
+            packets.extend(std::iter::repeat_n(packet.clone(), times));
+          }
+          with_packets(packets)
+        })
+        .into()
+    } else {
+      Vec::new()
+    };
+    // The frames shown, from zero, and whether a gap of two ticks comes
+    // before each — among them, and before the last — but never right
+    // after the first frame, nor two in a row, which no page lets
+    // FFmpeg's reader read.
+    let gap_before = |nth: i64, last: i64| {
+      let among = |nth: i64| nth >= 3 && nth % 9 == 3;
+      among(nth) || (nth == last && nth >= 2 && !among(nth - 1))
+    };
+    // What each frame states of its duration: the time to the next frame
+    // shown, a tick, or nothing.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Stated {
+      ToNext,
+      Tick,
+      Nothing,
+    }
+    let mut cases: Vec<(&Encoded, i64, bool, Stated)> = vec![
+      (&one, 10, false, Stated::Tick),
+      (encoded, 0, false, Stated::Tick),
+      (encoded, 100, false, Stated::Nothing),
+      (encoded, 100, true, Stated::ToNext),
+      (encoded, 0, true, Stated::Tick),
+      (encoded, 0, true, Stated::Nothing),
+    ];
+    for run in &runs {
+      cases.extend([
+        (run, 0, false, Stated::Tick),
+        (run, 100, true, Stated::Tick),
+      ]);
+    }
+    for (stream, offset, gaps, stated) in cases {
+      // Each frame shown at its time; an invisible one at the time of the
+      // frame shown after it, as libvpx states it.
+      let count = stream.packets.iter().filter(|packet| shown(packet)).count() as i64;
+      let mut shown_times = Vec::new();
+      let mut at = offset;
+      for nth in 0..count {
+        if gaps && gap_before(nth, count - 1) {
+          at += 2;
+        }
+        shown_times.push(at);
+        at += 1;
+      }
+      let mut times = Vec::new();
+      let mut nth = 0;
+      for packet in &stream.packets {
+        let pts = shown_times[nth.min(shown_times.len() - 1)];
+        let to_next = shown_times
+          .get(nth + 1)
+          .map_or(1, |next| (next - pts) as u64);
+        let duration = match (stated, shown(packet)) {
+          (Stated::Nothing, _) => None,
+          (Stated::ToNext, true) => Some(to_next),
+          (Stated::ToNext, false) => Some(0),
+          (Stated::Tick, _) => Some(1),
+        };
+        times.push((pts, duration));
+        nth += usize::from(shown(packet));
+      }
+      for (rule, options) in timing_options().into_iter().enumerate() {
+        let context = format!(
+          "{} of {} frames at +{offset}, gaps {gaps}, {stated:?}, rule {rule}",
+          encoded.streams[0].codec,
+          stream.packets.len()
+        );
+        let (path, report) = write_at(stream, &times, options, "offered.ogg");
+        let stated_long = times
+          .iter()
+          .zip(&stream.packets)
+          .any(|(&(_, duration), packet)| {
+            shown(packet) && duration.is_some_and(|duration| duration != 1)
+          });
+        assert_eq!(
+          report
+            .uncarried()
+            .contains(&Uncarried::FrameDurations { track: 0 }),
+          stated_long,
+          "{context}"
+        );
+        let probed = tools.probe(&path);
+        assert!(
+          only_keyframes_mended(&probed.complaints),
+          "{context}: {}",
+          probed.complaints
+        );
+        let read = probed.packets_of(0);
+        assert_eq!(read.len(), stream.packets.len(), "{context}");
+        for (number, ((read, written), &(pts, _))) in
+          read.iter().zip(&stream.packets).zip(&times).enumerate()
+        {
+          assert_eq!(read.data, written.data, "{context}: packet {number}");
+          assert_eq!(read.key, written.key, "{context}: packet {number}");
+          assert_eq!(read.pts, Some(pts), "{context}: packet {number}");
+        }
+        let (frames, complaints) = tools.decode_at_read_times(&path);
+        assert!(
+          only_keyframes_mended(&complaints),
+          "{context}: {complaints}"
+        );
+        let frames = decoded_frames(&frames);
+        assert_eq!(frames.len(), shown_times.len(), "{context}");
+        for (number, ((ours, theirs), &pts)) in
+          frames.iter().zip(&reference).zip(&shown_times).enumerate()
+        {
+          assert_eq!(ours.1, theirs.1, "{context}: picture {number}");
+          assert_eq!(ours.0, pts, "{context}: picture {number}'s time");
+        }
+      }
+    }
   }
 }

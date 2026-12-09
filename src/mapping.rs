@@ -91,6 +91,19 @@ pub mod vp8;
 /// ([`PacketRefusal::DurationDisagrees`], [`PacketRefusal::OpusLateCut`],
 /// [`PacketRefusal::Gap`], [`PacketRefusal::Overlap`]).
 ///
+/// The conversion is the caller's, made with its own clocks: mediaio's
+/// (`mediaio::time::Timebase::checked_rescale_with`, of the `mediatime`
+/// crate) makes it exactly. Each end of a packet is rescaled on its own —
+/// its time, and its time and duration — and the duration is their
+/// difference, so that packets that meet in the source's clock meet in
+/// the stream's under any rounding; a duration unknown stays unknown; an
+/// instant the stream's clock cannot count, or one past an `i64` in it,
+/// is the rescale's to name. The laws of `tests/clock.rs` hold that
+/// conversion over clocks of other rates and of other fractions, a time
+/// before zero, a time between two ticks and one past an `i64`, and
+/// `tests/readers.rs` holds libopus's packets at 24 kHz, so converted, to
+/// FFmpeg's reading of them.
+///
 /// # The duration is stated, or it is not
 ///
 /// A caller that has the packet's duration states it ([`Self::new`]),
@@ -196,6 +209,13 @@ impl TickRate {
     }
   }
 
+  /// `ticks` ticks, in nanoseconds, rounded toward zero. The product is
+  /// below 2⁶³ · 2³² · 2³⁰, within 127 bits.
+  #[cfg(feature = "alloc")]
+  pub(crate) const fn nanos(&self, ticks: i64) -> i128 {
+    (ticks as i128) * (self.seconds as i128) * 1_000_000_000 / (self.ticks as i128)
+  }
+
   /// Whether `left` ticks of this clock end before `right` ticks of
   /// `other`'s.
   pub const fn precedes(&self, left: i64, other: &Self, right: i64) -> bool {
@@ -221,6 +241,10 @@ pub struct Placed {
   /// the duration is the one the packet's bytes state, where the caller
   /// stated none.
   pub end: i64,
+  /// Whether the stream ends with it: an Opus or Vorbis packet cut short,
+  /// after which no packet is taken, and whose page a reader cuts at its
+  /// end only where that page is the stream's last.
+  pub ends: bool,
 }
 
 /// A refusal of a stream's headers: they are not laid out as the mapping
@@ -375,12 +399,11 @@ pub enum PacketRefusal {
     /// where the caller stated none.
     duration: u64,
   },
-  /// Theora or VP8: the frame is counted before the one before it: each
-  /// where it ends — or, in a Theora stream before version 3.2.1, where
-  /// it is presented, which is what such a stream's positions count.
-  #[error("a frame is counted at {offered} ticks, before the last one's {last}")]
+  /// Theora or VP8: the frame is presented before the frame shown
+  /// before it.
+  #[error("a frame is presented at {offered} ticks, before the last one's {last}")]
   TimeWentBack {
-    /// Where the last frame was counted.
+    /// Where the last frame shown is presented.
     last: i64,
     /// Where this one is.
     offered: i64,
@@ -513,22 +536,88 @@ pub enum PacketRefusal {
     /// The most the field counts.
     most: u64,
   },
-  /// Theora or VP8: the frame ends where the one shown before it did: a
-  /// position names one frame.
-  #[error("a frame ends at {end} ticks, where the one before it did")]
+  /// Theora or VP8: the frame is presented where the one shown before it
+  /// is: a position names one frame.
+  #[error("a frame is presented at {pts} ticks, as the one before it is")]
   FrameRepeated {
-    /// Where both end.
-    end: i64,
+    /// Where both are presented.
+    pts: i64,
+  },
+  /// Theora or VP8: a frame shown states a duration of zero. A frame
+  /// shown lasts a tick at least; a caller that does not know how long
+  /// says so ([`Packet::without_duration`]) — FFmpeg's zero, which means
+  /// that, is a duration not known.
+  #[error("a frame shown at {pts} ticks states that it lasts no time")]
+  FrameLastsNothing {
+    /// The frame's presentation time.
+    pts: i64,
+  },
+  /// Theora or VP8: a frame shown after a gap — more than a tick after
+  /// the frame shown before it — where that frame is the stream's first,
+  /// or a VP8 frame right after a page whose position FFmpeg's reader
+  /// takes for a time of zero. The reader times every packet of such a
+  /// page back from its position, as it does the stream's first page,
+  /// and the first packet of any other page at the position of the page
+  /// before: no layout of the two frames has it read the gap (see
+  /// [`theora`](self::theora#the-page)).
+  #[error(
+    "a frame at {pts} ticks after a gap behind the stream's first frame: FFmpeg's reader would time it a tick after that one"
+  )]
+  GapAfterFirstFrame {
+    /// The frame's presentation time.
+    pts: i64,
+  },
+  /// Theora or VP8: a frame shown after a gap, where the packet before it
+  /// is a frame shown after a gap too. FFmpeg's reader reads a gap only
+  /// into a packet that its page's position times, after the page's
+  /// first: each of the two needs the one before it to open its page
+  /// (see [`theora`](self::theora#the-page)).
+  #[error(
+    "a frame at {pts} ticks after a gap, right after another frame after a gap: FFmpeg's reader would time one of them a tick after the frame before it"
+  )]
+  GapAfterGap {
+    /// The frame's presentation time.
+    pts: i64,
+  },
+  /// FLAC: the stream's first frame is presented elsewhere than at zero.
+  /// RFC 9639 lets a stream begin later (section 10.1), but FFmpeg's
+  /// reader times a FLAC stream's first frame at zero whatever its page
+  /// states, and every frame of that page after it from there; no page
+  /// of the stream itself says otherwise to it.
+  #[error("a FLAC stream's first frame at {pts} ticks: FFmpeg's reader would time it at zero")]
+  FlacStartsElsewhere {
+    /// The first frame's presentation time.
+    pts: i64,
+  },
+  /// Vorbis: a short block right after a long one whose end is the
+  /// stream's zero. FFmpeg's reader reads a page's first packet against
+  /// the block before it unless the page before states zero, when it
+  /// reads it with no block before it, as it does every packet after a
+  /// page's first: the short block would be read a block short and late,
+  /// on whatever page it lay.
+  #[error(
+    "a short Vorbis block at {pts} right after a long one that ends at zero: FFmpeg's reader would read it short"
+  )]
+  VorbisShortBlockAtZero {
+    /// The packet's presentation time.
+    pts: i64,
+  },
+  /// VP8: an invisible key frame right after another invisible frame.
+  /// Both are counted with the frame shown after them, and a key frame's
+  /// position counts no frame since a key frame: its position would not
+  /// climb past the one before it (see [`vp8`](self::vp8#the-position)).
+  /// No encoder is known to make one: libvpx shows every key frame.
+  #[error(
+    "an invisible VP8 key frame at {pts} ticks right after another invisible frame: its position would not climb"
+  )]
+  Vp8InvisibleKeyInRun {
+    /// The frame's stated presentation time.
+    pts: i64,
   },
   /// VP8: the packet is empty: its first byte says whether it is a key
   /// frame and whether it is shown.
   #[error("the VP8 packet is empty")]
   Vp8Empty,
-  /// VP8: a second invisible frame in a row. FFmpeg's reader would take
-  /// the frame shown after the two a tick late, wherever in the stream
-  /// they lay ([`vp8`]); no encoder is known to make such a run.
-  #[error("a second invisible VP8 frame in a row: a reader would take the frame after them late")]
-  Vp8InvisibleRun,
   /// VP8: the frame ends past the 32 bits the position counts frames in.
   #[error("a VP8 frame ends at {end} ticks, past the position's 32 bits")]
   Vp8FrameCount {
@@ -555,6 +644,63 @@ pub enum EndRefusal {
     /// The pre-skip the stream's header states.
     pre_skip: u16,
   },
+  /// Opus: the stream holds no packet, and its header states a
+  /// pre-skip: more to skip than the stream holds. opusfile reads a
+  /// file's first Opus stream (`op_fetch_headers_impl`, `opusfile.c`
+  /// 494–506), and where it holds no packet, refuses the file for a
+  /// pre-skip other than zero (`op_find_initial_pcm_offset`, 851–858):
+  /// the muxer refuses the end of that stream alone, and reports another
+  /// Opus stream that ends so ([`Uncarried::NoPackets`]), which opusfile
+  /// does not read and FFmpeg's reader reads as a stream of no packet.
+  ///
+  /// [`Uncarried::NoPackets`]: crate::mux::Uncarried::NoPackets
+  #[error("an Opus stream of no packet whose header states a pre-skip of {pre_skip}")]
+  OpusEmpty {
+    /// The pre-skip the stream's header states.
+    pre_skip: u16,
+  },
+}
+
+/// What the page of a Theora or VP8 packet needs of the packet before
+/// it (see [`theora`](self::theora#the-page)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Before {
+  /// It is the stream's first packet, alone on the first data page.
+  pub(crate) first: bool,
+  /// It is a frame shown after a gap.
+  pub(crate) gap: bool,
+  /// It is a key frame, which ends its page.
+  pub(crate) key: bool,
+}
+
+/// Where a Theora or VP8 packet lies, by the packet before it — `None`
+/// before the stream's first — whether it is a key frame, and whether it
+/// is a frame shown after a gap (see [`theora`](self::theora#the-page)).
+pub(crate) const fn frame_placement(
+  before: Option<Before>,
+  key: bool,
+  gap: bool,
+  pts: i64,
+) -> Result<Placement, PacketRefusal> {
+  let Some(before) = before else {
+    return Ok(Placement::Alone);
+  };
+  if gap {
+    if before.first {
+      return Err(PacketRefusal::GapAfterFirstFrame { pts });
+    }
+    if before.gap {
+      return Err(PacketRefusal::GapAfterGap { pts });
+    }
+    return Ok(Placement::WithPrevious);
+  }
+  Ok(if key {
+    Placement::Alone
+  } else if before.key {
+    Placement::Opening
+  } else {
+    Placement::Shared
+  })
 }
 
 /// Holds a packet presented at `pts` to where the one before it ended.

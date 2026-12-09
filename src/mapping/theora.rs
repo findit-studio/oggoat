@@ -21,10 +21,15 @@
 //! writer has them (`ogg_write_packet_internal`, `oggenc.c` 721–732 in
 //! FFmpeg 9.0.1).
 //!
-//! A frame lasts a tick at least: one that states no duration, or a
-//! duration of zero, is counted the one frame it is, as libavformat
-//! counts it before FFmpeg's writer sees it (`guess_pkt_duration`,
-//! `libavformat/mux.c` 605–633 in FFmpeg 9.0.1).
+//! A frame lasts a tick at least: one that states no duration is counted
+//! the one frame it is, as libavformat counts it before FFmpeg's writer
+//! sees it (`guess_pkt_duration`, `libavformat/mux.c` 605–633 in FFmpeg
+//! 9.0.1); one that states a duration of zero is refused by name
+//! ([`PacketRefusal::FrameLastsNothing`]) — FFmpeg's zero is a duration
+//! not known, which a caller says as such ([`Packet::without_duration`]).
+//! A duration other than a tick is no page's to state: FFmpeg's reader
+//! reads every frame as a tick long, and the muxer reports it
+//! ([`crate::mux::Uncarried::FrameDurations`]).
 //!
 //! Whether a frame is a key frame is the packet's own word: its second
 //! bit clear, of a packet that holds a frame at all (section 7.1). A
@@ -37,16 +42,39 @@
 //!
 //! # The page
 //!
-//! A key frame has its page to itself, and so has a frame that ends more
-//! than a tick after the one before it: a page states the position of
-//! its last packet alone, and a reader finds a key frame, or the time
-//! after a gap, by a page that states it (`ogg_buffer_data`, `oggenc.c`
-//! 224–236).
+//! A page states the position of the last packet it completes, and
+//! FFmpeg's reader times the others from it in two ways
+//! (`ogg_read_packet`, `ogg.c`, and the mapping's `packet` and `gptopts`
+//! in `oggparsetheora.c` and `oggparsevp8.c`, FFmpeg 9.0.1): a page's
+//! **first** packet at the time the page before it ends — unless that is
+//! zero, which it takes for no time — and every **later** one, and the
+//! first where the page before states no time, back from the page's own
+//! position, a tick a frame shown. A stream's **last** page it times
+//! forward instead, a tick a frame, from the page before. So:
+//!
+//! - a **key frame** has its page to itself, as FFmpeg's writer gives it
+//!   (`ogg_buffer_data`, `oggenc.c` 224–236), and the frame after it opens
+//!   the next page; the stream's first frame is alone on the first;
+//! - a frame shown **after a gap** — more than a tick after the frame
+//!   shown before it — is read at its time where it does not open its
+//!   page: it is laid on the page of the frame before it, that page
+//!   closed before that frame, or before the last piece of one laid
+//!   across pages ([`crate::page::Placement::WithPrevious`]). Where the
+//!   frame before it is the stream's first, on a page the reader times
+//!   back from its own position ([`PacketRefusal::GapAfterFirstFrame`]),
+//!   or is itself after a gap, and must open its page
+//!   ([`PacketRefusal::GapAfterGap`]), no layout of the two has the gap
+//!   read, and the frame is refused by name;
+//! - the stream **ends on a page of no packet**, after the page of its
+//!   last frame: no page of frames is the last, which the reader would
+//!   time forward, and read a gap on a tick early (see [the
+//!   muxer](crate::mux), on the end).
 
 use super::{
-  HeaderRefusal, Packet, PacketRefusal, Placed, TickRate, end_of, position_of, split_xiph,
+  Before, HeaderRefusal, Packet, PacketRefusal, Placed, TickRate, end_of, frame_placement,
+  split_xiph,
 };
-use crate::page::{GranulePosition, Placement};
+use crate::page::GranulePosition;
 
 /// The comment header's prefix: its packet type, and the codec's name.
 pub const COMMENT_PREFIX: &[u8; 7] = b"\x81theora";
@@ -174,40 +202,38 @@ pub struct Timeline {
   ends: bool,
   /// The count of the last key frame.
   key: Option<u64>,
-  /// The count of the last frame.
-  last: Option<u64>,
+  /// The last frame's presentation time and count, and what the next
+  /// one's page needs of it.
+  last: Option<(i64, u64, Before)>,
 }
 
 impl Timeline {
   /// Where `packet` lies, and the timeline after it.
   pub fn place(&self, packet: &Packet<'_>) -> Result<(Self, Placed), PacketRefusal> {
     let key = is_key_frame(packet.data()).ok_or(PacketRefusal::TheoraNotAFrame)?;
-    // A frame lasts a tick at least: one that states no duration, or one
-    // of zero, is the one frame it is.
-    let duration = packet.duration().unwrap_or(1).max(1);
-    let unrepresentable = PacketRefusal::Unrepresentable {
-      pts: packet.pts(),
-      duration,
+    let pts = packet.pts();
+    // A frame lasts a tick, or as long as it says; one that says no
+    // time is refused, and one that does not know lasts a tick.
+    let duration = match packet.duration() {
+      None => 1,
+      Some(0) => return Err(PacketRefusal::FrameLastsNothing { pts }),
+      Some(duration) => duration,
     };
-    let end = end_of(packet.pts(), duration).ok_or(unrepresentable)?;
-    let ended = position_of(end, 0).ok_or(unrepresentable)?;
-    let count = if self.ends {
-      ended.get()
-    } else {
-      u64::try_from(packet.pts()).map_err(|_| unrepresentable)?
-    };
-    if let Some(last) = self.last {
-      if count == last {
-        return Err(PacketRefusal::FrameRepeated { end });
+    let unrepresentable = PacketRefusal::Unrepresentable { pts, duration };
+    let end = end_of(pts, duration).ok_or(unrepresentable)?;
+    // The frame is counted where it is presented: FFmpeg's reader times
+    // each packet as a frame of one tick, whatever its duration.
+    let at = u64::try_from(pts).map_err(|_| unrepresentable)?;
+    let count = if self.ends { at + 1 } else { at };
+    let mut gap = false;
+    if let Some((last, last_count, _)) = self.last {
+      if count == last_count {
+        return Err(PacketRefusal::FrameRepeated { pts });
       }
-      if count < last {
-        // Each count is a position's or a presentation time's, and so
-        // within 63 bits: neither is made of a sum that could pass them.
-        return Err(PacketRefusal::TimeWentBack {
-          last: last as i64,
-          offered: count as i64,
-        });
+      if count < last_count {
+        return Err(PacketRefusal::TimeWentBack { last, offered: pts });
       }
+      gap = count > last_count + 1;
     }
     let from = if key {
       count
@@ -227,22 +253,27 @@ impl Timeline {
       return Err(unrepresentable);
     }
     let position = GranulePosition::new(from << self.shift | since).ok_or(unrepresentable)?;
-    let alone = key || self.last.is_none_or(|last| count > last + 1);
+    let placement = frame_placement(self.last.map(|(_, _, before)| before), key, gap, pts)?;
     Ok((
       Self {
         key: Some(from),
-        last: Some(count),
+        last: Some((
+          pts,
+          count,
+          Before {
+            first: self.last.is_none(),
+            gap,
+            key,
+          },
+        )),
         ..*self
       },
       Placed {
         position,
-        placement: if alone {
-          Placement::Alone
-        } else {
-          Placement::Shared
-        },
-        start: packet.pts(),
+        placement,
+        start: pts,
         end,
+        ends: false,
       },
     ))
   }
@@ -253,6 +284,7 @@ pub(crate) mod tests {
   use std::{vec, vec::Vec};
 
   use super::*;
+  use crate::page::Placement;
 
   /// An identification header of version 3.2.`revision`, `rate` frames a
   /// second, the key frame shift `shift`.
@@ -365,17 +397,17 @@ pub(crate) mod tests {
   }
 
   /// **A position is the key frame's count above the shift and the
-  /// frames since below it**, a key frame alone on its page and the
-  /// frames after it sharing theirs.
+  /// frames since below it**, a key frame alone on its page, the frame
+  /// after it opening the next, and the frames after that sharing it.
   #[test]
   fn a_position_splits_at_the_shift() {
     let mut timeline = timeline(1, 6);
     let frames = [
       (KEY, 1 << 6, Placement::Alone),
-      (INTER, 1 << 6 | 1, Placement::Shared),
+      (INTER, 1 << 6 | 1, Placement::Opening),
       (&[][..], 1 << 6 | 2, Placement::Shared),
       (KEY, 4 << 6, Placement::Alone),
-      (INTER, 4 << 6 | 1, Placement::Shared),
+      (INTER, 4 << 6 | 1, Placement::Opening),
     ];
     for (index, (data, position, placement)) in frames.into_iter().enumerate() {
       let (next, placed) = timeline
@@ -401,16 +433,17 @@ pub(crate) mod tests {
     assert_eq!(placed.position.get(), 1);
   }
 
-  /// **A frame lasts a tick, whatever it states**: one that states no
-  /// duration, and one that states a duration of no ticks, are each the
-  /// one frame they are, placed as a frame that states a tick is — where
-  /// a position counts a frame at its end, and where at its start.
+  /// **A frame is counted where it is presented**: one that states no
+  /// duration is placed as one that states a tick, and so is one that
+  /// states more, which only ends later; one that states no ticks is
+  /// refused by name — where a position counts a frame at its end, and
+  /// where at its start.
   #[test]
-  fn a_frame_that_states_no_tick_is_one_frame() {
+  fn a_frame_is_counted_where_it_is_presented() {
     for revision in [0, 1] {
       let mut stated = timeline(revision, 6);
       let mut unstated = timeline(revision, 6);
-      let mut zero = timeline(revision, 6);
+      let mut longer = timeline(revision, 6);
       for (index, data) in [KEY, INTER, INTER, KEY, INTER].into_iter().enumerate() {
         let pts = index as i64;
         let (next, whole) = stated
@@ -422,28 +455,55 @@ pub(crate) mod tests {
           .expect("a frame that states no duration");
         unstated = next;
         assert_eq!(placed, whole, "3.2.{revision}, frame {index}: no duration");
-        let (next, placed) = zero
-          .place(&Packet::new(data, pts, 0))
-          .expect("a frame of no ticks");
-        zero = next;
-        assert_eq!(placed, whole, "3.2.{revision}, frame {index}: no ticks");
+        let (next, placed) = longer
+          .place(&Packet::new(data, pts, 3))
+          .expect("a frame of three ticks");
+        longer = next;
+        assert_eq!(
+          (placed.position, placed.placement, placed.end),
+          (whole.position, whole.placement, pts + 3),
+          "3.2.{revision}, frame {index}: three ticks"
+        );
+        assert_eq!(
+          stated.place(&Packet::new(data, pts + 1, 0)),
+          Err(PacketRefusal::FrameLastsNothing { pts: pts + 1 })
+        );
       }
     }
   }
 
-  /// **A frame after a gap has its page to itself**, so that a page
-  /// states its time.
+  /// **A frame after a gap shares a page with the packet before it**,
+  /// which opens that page, so that FFmpeg's reader times it back from
+  /// the page's position; the frames after it in step share it too, and
+  /// a key frame after a gap has the frame after it open the next. Where
+  /// the frame before is the stream's first, or itself after a gap, no
+  /// page does, and the frame is refused by name.
   #[test]
-  fn a_frame_after_a_gap_lies_alone() {
-    let timeline = timeline(1, 6);
-    let (timeline, _) = timeline.place(&Packet::new(KEY, 0, 1)).expect("the first");
-    let (timeline, placed) = timeline
-      .place(&Packet::new(INTER, 5, 1))
-      .expect("after a gap");
+  fn a_frame_after_a_gap_shares_a_page_with_the_frame_before_it() {
+    let place =
+      |timeline: Timeline, data: &[u8], pts: i64| timeline.place(&Packet::new(data, pts, 1));
+    let (first, _) = place(timeline(1, 6), KEY, 0).expect("the first");
+    assert_eq!(
+      place(first, INTER, 5),
+      Err(PacketRefusal::GapAfterFirstFrame { pts: 5 })
+    );
+    let (timeline, _) = place(first, INTER, 1).expect("in step");
+    let (timeline, placed) = place(timeline, INTER, 5).expect("after a gap");
     assert_eq!(placed.position.get(), 1 << 6 | 5);
-    assert_eq!(placed.placement, Placement::Alone);
-    let (_, placed) = timeline.place(&Packet::new(INTER, 6, 1)).expect("in step");
+    assert_eq!(placed.placement, Placement::WithPrevious);
+    assert_eq!(
+      place(timeline, INTER, 9),
+      Err(PacketRefusal::GapAfterGap { pts: 9 })
+    );
+    let (timeline, placed) = place(timeline, INTER, 6).expect("in step");
     assert_eq!(placed.placement, Placement::Shared);
+    let (timeline, placed) = place(timeline, KEY, 9).expect("a key frame after a gap");
+    assert_eq!(
+      (placed.position.get(), placed.placement),
+      (10 << 6, Placement::WithPrevious)
+    );
+    let (_, placed) = place(timeline, INTER, 10).expect("in step");
+    assert_eq!(placed.placement, Placement::Opening);
   }
 
   /// **What the field cannot state is refused by name**: a header among
@@ -479,13 +539,13 @@ pub(crate) mod tests {
     );
     assert_eq!(
       timeline.place(&Packet::new(INTER, 3, 1)),
-      Err(PacketRefusal::FrameRepeated { end: 4 })
+      Err(PacketRefusal::FrameRepeated { pts: 3 })
     );
     assert_eq!(
       timeline.place(&Packet::new(INTER, 1, 1)),
       Err(PacketRefusal::TimeWentBack {
-        last: 4,
-        offered: 2
+        last: 3,
+        offered: 1
       })
     );
     assert!(timeline.place(&Packet::new(KEY, 4, 1)).is_ok());
@@ -529,8 +589,8 @@ pub(crate) mod tests {
     assert_eq!(
       new.place(&Packet::new(INTER, 0, 1)),
       Err(PacketRefusal::TimeWentBack {
-        last: far,
-        offered: 1
+        last: far - 1,
+        offered: 0
       })
     );
   }

@@ -389,8 +389,21 @@ impl Tools {
   /// prints them — and what FFmpeg complained of, which a clean file
   /// leaves empty.
   pub fn decode(&self, path: &Path) -> (String, String) {
+    self.decode_with(path, &[])
+  }
+
+  /// [`Self::decode`], each frame at the time FFmpeg's demuxer gave it:
+  /// not moved to begin the file at zero, as FFmpeg moves it unless told
+  /// to copy times (`-copyts`).
+  pub fn decode_at_read_times(&self, path: &Path) -> (String, String) {
+    self.decode_with(path, &["-copyts"])
+  }
+
+  fn decode_with(&self, path: &Path, options: &[&str]) -> (String, String) {
     let output = Command::new(&self.ffmpeg)
-      .args(["-v", "warning", "-xerror", "-i"])
+      .args(["-v", "warning", "-xerror"])
+      .args(options)
+      .arg("-i")
       .arg(path)
       .args(["-map", "0", "-f", "framecrc", "-"])
       .output()

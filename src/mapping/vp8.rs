@@ -15,25 +15,32 @@
 //! # The position
 //!
 //! Three counts in one field. Above bit 32, the frames through the
-//! packet's end, at the stream's frame rate. At bit 30, two bits that
-//! count invisible frames: 3 on a frame that is shown, and on an
-//! invisible one — an alternate reference a decoder keeps and never
-//! shows — the invisible frames before it in a row, which here is always
-//! 0: a second in a row is not written (see [the page](self#the-page)).
-//! At bit 3, 27 bits of the frames since the last key frame, zero on a
-//! key frame itself. Whether a frame is a key frame and whether it is
-//! shown are the packet's own word, its first byte's bits 0 and 4
-//! (RFC 6386, section 9.1).
+//! packet's end, at the stream's frame rate. At bit 30, two bits of
+//! invisible frames: 3 on a frame that is shown, and 0 on one that is
+//! not — an alternate reference a decoder keeps and never shows — on
+//! every such frame, the second of a run of them too. FFmpeg's writer
+//! counts a run there, 0, 1, 2 (`ogg_write_packet_internal`, `oggenc.c`
+//! 739–748), but its reader takes a tick from the count of a page that
+//! ends on a zero there, and from no other (`vp8_gptopts`,
+//! `oggparsevp8.c` 79–99): a page that ended on the second of a run would
+//! be read a tick late, and one that ends on any invisible frame written
+//! here is read right. At bit 3, 27 bits of the frames since the last key
+//! frame, zero on a key frame itself — so that a run of invisible frames,
+//! of one count above bit 32 and one at bit 30, still climbs. Whether a
+//! frame is a key frame and whether it is shown are the packet's own
+//! word, its first byte's bits 0 and 4 (RFC 6386, section 9.1).
 //!
 //! # A frame's time
 //!
 //! A frame that is **shown** ends where its times say, and lasts a tick
-//! at least: one that states no duration, or a duration of zero — as
-//! libavcodec's libvpx wrapper states of every frame after an alternate
-//! reference — is counted the one frame it is, as libavformat counts it
-//! before FFmpeg's writer sees it (`guess_pkt_duration`,
-//! `libavformat/mux.c` 605–633 in FFmpeg 9.0.1). It ends after the frame
-//! shown before it ([`PacketRefusal::TimeWentBack`],
+//! at least: one that states no duration is counted the one frame it is,
+//! as libavformat counts it before FFmpeg's writer sees it
+//! (`guess_pkt_duration`, `libavformat/mux.c` 605–633 in FFmpeg 9.0.1).
+//! A duration of zero — what libavcodec's libvpx wrapper states of every
+//! frame after an alternate reference, for a duration it does not know —
+//! is refused by name ([`PacketRefusal::FrameLastsNothing`]): a caller
+//! says it does not know ([`Packet::without_duration`]). It ends after
+//! the frame shown before it ([`PacketRefusal::TimeWentBack`],
 //! [`PacketRefusal::FrameRepeated`]).
 //!
 //! A frame that is **never shown** has no time of its own, and the one
@@ -55,45 +62,44 @@
 //! not a key frame ([`PacketRefusal::StartsOnInterFrame`]), a frame past
 //! the 32 bits the frames are counted in
 //! ([`PacketRefusal::Vp8FrameCount`]) or the 27 the distance is
-//! ([`PacketRefusal::KeyFrameDistance`]). And so is what the field
-//! states and FFmpeg's reader does not read back: a second invisible
-//! frame in a row ([`PacketRefusal::Vp8InvisibleRun`]).
+//! ([`PacketRefusal::KeyFrameDistance`]), and an invisible key frame
+//! right after another invisible frame, whose position — the same frames,
+//! the same zero at bit 30, and a distance of zero — would not climb
+//! ([`PacketRefusal::Vp8InvisibleKeyInRun`]).
 //!
 //! # The page
 //!
-//! A key frame has its page to itself, and so has a shown frame that
-//! ends more than a tick after the one shown before it, as Theora's do
-//! ([`super::theora`]).
+//! A key frame has its page to itself, a shown frame after a gap is laid
+//! on the page of the frame before it, and the stream ends on a page of
+//! no packet, as Theora's do, for the reasons Theora's do
+//! ([`super::theora#the-page`]): FFmpeg's reader times a page's first
+//! packet from the page before, its later ones back from the page's
+//! position, and the last page forward.
 //!
-//! An invisible frame ends its page. FFmpeg's reader times the packets
-//! of a page from the page's position and the shown frames it holds —
-//! but not those of a stream's last page, which it times one after
-//! another from the page before, a frame's duration each, an invisible
-//! frame's too (`vp8_packet`, `oggparsevp8.c`: the walk is skipped on a
-//! page marked last). Every shown frame that shared a last page with an
-//! invisible one before it would be read a tick late; on a page that
-//! begins after the invisible frame's, each is read at its own time,
-//! last page or not. Which page will be the last is not known when a
-//! frame is laid, so every invisible frame ends its page: a page header
-//! for each alternate reference, of which an encoder makes one in a
-//! group of frames.
+//! An invisible frame lies anywhere on a page, a run of them too. The
+//! reader times a page back from its position by its frames that are
+//! shown, an invisible frame taking no time (`vp8_packet`,
+//! `oggparsevp8.c` 101–137), and takes a tick from the position of a page
+//! that ends on one (see [the position](self#the-position)); no page of
+//! frames is the last, which it would time forward, an invisible frame
+//! a frame long. So each frame is read at its time, a run's frames and
+//! the frame shown after the run among them, wherever the pages fall —
+//! as `vp8_with_invisible_frames_reads_back_by_every_reader` and
+//! `video_is_read_at_the_times_offered` hold of libvpx's runs of one and
+//! of runs of two and three made from them.
 //!
-//! A second invisible frame in a row is refused
-//! ([`PacketRefusal::Vp8InvisibleRun`]), wherever in the stream it
-//! falls. The reader gives a page's first packet the time the page
-//! before it states, and takes a tick from the position of a page that
-//! ends on an invisible frame only where the count at bit 30 is zero: on
-//! the *first* of a run, and not on a second or a third (`vp8_gptopts`).
-//! The frame shown after a run would open the page after the run's last
-//! frame, and be read a tick late, on whatever page of the stream that
-//! was; laid on that frame's page instead, it would be read a tick late
-//! where the page is the stream's last, as above. No layout of a run is
-//! read back right wherever it falls, so none is written. No encoder is
-//! known to make one: libvpx's alternate reference is one frame,
-//! followed by frames that are shown.
+//! One more frame cannot be read at its time: a frame shown after a gap,
+//! right after a page whose position the reader takes for a time of zero
+//! — that of a stream that opens on an invisible key frame at zero, or
+//! whose first frame shown is presented before zero. The reader times
+//! the page after it back from its own position, as it does the
+//! stream's first, and the frame would be read a tick after the one
+//! before it ([`PacketRefusal::GapAfterFirstFrame`]).
 
-use super::{HeaderRefusal, Packet, PacketRefusal, Placed, TickRate, end_of};
-use crate::page::{GranulePosition, Placement};
+use super::{
+  Before, HeaderRefusal, Packet, PacketRefusal, Placed, TickRate, end_of, frame_placement,
+};
+use crate::page::GranulePosition;
 
 /// The comment header's prefix: the mapping's signature, a packet type of
 /// two, and the byte FFmpeg's reader holds it to.
@@ -183,7 +189,8 @@ impl Header {
   pub const fn timeline(&self) -> Timeline {
     Timeline {
       last: None,
-      shown: 0,
+      shown: None,
+      through: 0,
     }
   }
 }
@@ -191,11 +198,15 @@ impl Header {
 /// The position rule: see [the module](self).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timeline {
-  /// The last frame's position.
-  last: Option<u64>,
-  /// The frames through the end of the last frame shown — before any is,
-  /// through the stream's first packet's presentation time.
-  shown: u32,
+  /// The last frame's position, and what the next packet's page needs of
+  /// it.
+  last: Option<(u64, Before)>,
+  /// The last frame shown: its presentation time.
+  shown: Option<i64>,
+  /// The frames through the end of the last frame shown — or, before
+  /// one, through the time the invisible frame the stream opens on
+  /// states: that of the frame shown after it.
+  through: u32,
 }
 
 impl Timeline {
@@ -209,12 +220,13 @@ impl Timeline {
     if self.last.is_none() && !key {
       return Err(PacketRefusal::StartsOnInterFrame);
     }
-    // A frame lasts a tick at least.
-    let duration = packet.duration().unwrap_or(1).max(1);
-    let unrepresentable = PacketRefusal::Unrepresentable {
-      pts: packet.pts(),
-      duration,
+    let pts = packet.pts();
+    let duration = match packet.duration() {
+      None => 1,
+      Some(0) if shown => return Err(PacketRefusal::FrameLastsNothing { pts }),
+      Some(duration) => duration,
     };
+    let unrepresentable = PacketRefusal::Unrepresentable { pts, duration };
     // The frames a count of 32 bits states, of a tick that may lie
     // before the stream's zero or past them.
     let counted = |ticks: i64| {
@@ -226,98 +238,121 @@ impl Timeline {
         }
       })
     };
-    // Before any frame is shown, the frames before the stream's first.
-    let before = match self.last {
-      Some(_) => self.shown,
-      None => counted(packet.pts())?,
-    };
     let (frames, start, end, gap) = if shown {
-      let end = end_of(packet.pts(), duration).ok_or(unrepresentable)?;
-      let frames = counted(end)?;
+      // Counted where it is presented: FFmpeg's reader times each frame
+      // shown as one tick, whatever its duration.
+      let frames = counted(pts.saturating_add(1))?;
+      let mut gap = false;
       if self.last.is_some() {
-        if frames < before {
-          return Err(PacketRefusal::TimeWentBack {
-            last: i64::from(before),
-            offered: end,
+        if frames <= self.through {
+          return Err(match self.shown {
+            Some(_) if frames == self.through => PacketRefusal::FrameRepeated { pts },
+            Some(last) => PacketRefusal::TimeWentBack { last, offered: pts },
+            None => PacketRefusal::TimeWentBack {
+              last: i64::from(self.through),
+              offered: pts,
+            },
           });
         }
-        if frames == before {
-          return Err(PacketRefusal::FrameRepeated { end });
-        }
+        gap = frames > self.through + 1;
       }
       (
         frames,
-        packet.pts(),
-        end,
-        u64::from(frames) > u64::from(before) + 1,
+        pts,
+        end_of(pts, duration).ok_or(unrepresentable)?,
+        gap,
       )
     } else {
-      // Never shown: it is counted with the frame shown after it, and
-      // takes no time of its own.
-      let through = i64::from(before);
-      (counted(through + 1)?, through, through, false)
+      // Never shown: counted with the frame shown after it, one past the
+      // last one shown, and of no time of its own.
+      let through = match self.last {
+        Some(_) => self.through,
+        // A stream that opens on an invisible key frame is counted from
+        // the time it states, which an encoder makes the time of the frame
+        // shown after it: the reader times the stream's first page back
+        // from its position, to that time.
+        None => counted(pts)?,
+      };
+      (
+        counted(i64::from(through) + 1)?,
+        i64::from(through),
+        i64::from(through),
+        false,
+      )
     };
-    let (invisible, distance) = match self.last {
-      None => (if shown { 3 } else { 0 }, 0),
-      Some(last) => {
-        let invisible = match last >> 30 & 3 {
-          _ if shown => 3,
-          // The frame before was shown: the first of its run.
-          3 => 0,
-          // A second in a row: the frame shown after the two would be
-          // read a tick late.
-          _ => return Err(PacketRefusal::Vp8InvisibleRun),
-        };
-        let distance = if key {
-          0
-        } else {
-          (last >> 3 & DISTANCE_MAX) + 1
-        };
-        if distance > DISTANCE_MAX {
-          return Err(PacketRefusal::KeyFrameDistance {
-            frames: distance,
-            most: DISTANCE_MAX,
-          });
-        }
-        (invisible, distance)
-      }
+    // Three on a frame shown, and zero on every invisible one: the
+    // reader takes a tick from the count of a page that ends on a frame
+    // of zero, and from no other (`vp8_gptopts`).
+    let invisible = if shown { 3 } else { 0 };
+    let distance = match self.last {
+      Some((last, _)) if !key => (last >> 3 & DISTANCE_MAX) + 1,
+      _ => 0,
     };
+    if distance > DISTANCE_MAX {
+      return Err(PacketRefusal::KeyFrameDistance {
+        frames: distance,
+        most: DISTANCE_MAX,
+      });
+    }
     let position = u64::from(frames) << 32 | invisible << 30 | distance << 3;
-    // A position moves forward. An invisible frame is counted one past
-    // the last frame shown. A shown frame is counted past that frame
-    // too: past an invisible frame before it, or with it, at three in
-    // the bits where the invisible one has zero.
-    debug_assert!(self.last.is_none_or(|last| position > last));
+    // A position climbs: a frame shown is counted past the last one
+    // shown, an invisible frame one past it, a frame shown after it with
+    // three where the invisible one has zero, and a second invisible
+    // frame a frame further from its key frame — unless it is a key
+    // frame itself, at a distance of zero.
+    if self.last.is_some_and(|(last, _)| position <= last) {
+      return Err(PacketRefusal::Vp8InvisibleKeyInRun { pts });
+    }
     // The frames are within 32 bits, so the field's sign bit is clear
     // below 2³¹ of them, and past it no reader's signed field holds it.
     let position = GranulePosition::new(position).ok_or(PacketRefusal::Vp8FrameCount {
       end: i64::from(frames),
     })?;
+    let placement = frame_placement(self.last.map(|(_, before)| before), key, gap, pts)?;
     Ok((
       Self {
-        last: Some(position.get()),
-        shown: if shown { frames } else { before },
+        last: Some((
+          position.get(),
+          Before {
+            // FFmpeg's reader times the first packet of a page from the
+            // page before — unless that page states a time of zero, which
+            // it takes for none, and times the page back from its own
+            // position, as it does the stream's first.
+            first: self.last.is_none_or(|(last, _)| reads_zero(last)),
+            gap,
+            key,
+          },
+        )),
+        shown: if shown { Some(pts) } else { self.shown },
+        through: if shown {
+          frames
+        } else {
+          // One past the frames through the last frame shown.
+          frames - 1
+        },
       },
       Placed {
         position,
-        placement: if key || gap {
-          Placement::Alone
-        } else if shown {
-          Placement::Shared
-        } else {
-          // No shown frame follows an invisible one on its page.
-          Placement::Closing
-        },
+        placement,
         start,
         end,
+        ends: false,
       },
     ))
   }
 }
 
+/// Whether FFmpeg's reader takes the page that ends on a frame of
+/// `position` for a time of zero: the frames it counts, less one where
+/// its run of invisible frames is zero (`vp8_gptopts`).
+const fn reads_zero(position: u64) -> bool {
+  position >> 32 == (position >> 30 & 3 == 0) as u64
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::page::Placement;
 
   /// A shown key frame, a shown inter frame, and an invisible one.
   const KEY: &[u8] = &[0x10, 0, 0];
@@ -378,8 +413,9 @@ mod tests {
   /// **A position is the frames, the invisible count and the distance**,
   /// as FFmpeg's writer makes it of the same packets
   /// (`ogg_write_packet_internal`, `oggenc.c` 738–748): a key frame alone
-  /// on its page at a distance of zero, an invisible frame counted from
-  /// zero with the frame shown after it, and ending its page.
+  /// on its page at a distance of zero, the frame after it opening the
+  /// next, an invisible frame counted at zero with the frame shown after
+  /// it, and a frame after a gap sharing a page with the frame before.
   #[test]
   fn a_position_is_the_frames_the_invisible_count_and_the_distance() {
     let mut timeline = timeline();
@@ -388,11 +424,11 @@ mod tests {
     type Frame = (&'static [u8], i64, u64, u64, u64, Placement);
     let frames: [Frame; 6] = [
       (KEY, 0, 1, 3, 0, Placement::Alone),
-      (INTER, 1, 2, 3, 1, Placement::Shared),
-      (HIDDEN, 2, 3, 0, 2, Placement::Closing),
+      (INTER, 1, 2, 3, 1, Placement::Opening),
+      (HIDDEN, 2, 3, 0, 2, Placement::Shared),
       (INTER, 2, 3, 3, 3, Placement::Shared),
       (KEY, 3, 4, 3, 0, Placement::Alone),
-      (INTER, 9, 10, 3, 1, Placement::Alone),
+      (INTER, 9, 10, 3, 1, Placement::WithPrevious),
     ];
     for (index, (data, pts, frames, invisible, distance, placement)) in
       frames.into_iter().enumerate()
@@ -427,8 +463,11 @@ mod tests {
   /// **An invisible frame is counted with the frame shown after it,
   /// whatever time it states**: the times of libavcodec's libvpx wrapper
   /// — the invisible frame at the next frame's time for one tick, every
-  /// frame after it for none — those of libvpx itself, those a muxer that
-  /// wants times to climb has moved, and none at all, give one stream.
+  /// frame after it for none, which a caller hands over as a duration
+  /// not known, FFmpeg's zero meaning that — those of libvpx itself,
+  /// those a muxer that wants times to climb has moved, and none at all,
+  /// give one stream. A frame shown that states a duration of zero is
+  /// refused by name.
   #[test]
   fn an_invisible_frame_is_counted_with_the_frame_shown_after_it() {
     // Each packet's presentation time and duration, by who states them.
@@ -436,11 +475,11 @@ mod tests {
     let libavcodec: Times = [
       (0, Some(1)),
       (1, Some(1)),
-      (1, Some(0)),
-      (2, Some(0)),
-      (3, Some(0)),
+      (1, None),
+      (2, None),
+      (3, None),
       (4, Some(0)),
-      (4, Some(0)),
+      (4, None),
     ];
     let libvpx: Times = [
       (0, Some(1)),
@@ -491,16 +530,23 @@ mod tests {
           (if shown { end - 1 } else { end }, end),
           "{name}, packet {index}"
         );
-        // And ends its page: no shown frame follows it there.
+        // The key frame alone, and the packet after it opening a page.
         assert_eq!(
           placed.placement,
-          match (index, shown) {
-            (0, _) => Placement::Alone,
-            (_, true) => Placement::Shared,
-            (_, false) => Placement::Closing,
+          match index {
+            0 => Placement::Alone,
+            1 => Placement::Opening,
+            _ => Placement::Shared,
           },
           "{name}, packet {index}"
         );
+        if shown {
+          assert_eq!(
+            timeline.place(&Packet::new(data, pts, 0)),
+            Err(PacketRefusal::FrameLastsNothing { pts }),
+            "{name}, packet {index}"
+          );
+        }
         timeline = next;
       }
     }
@@ -533,65 +579,66 @@ mod tests {
       .place(&Packet::new(INTER, 5, 1))
       .expect("the frame shown after it");
     assert_eq!(placed.position.get(), 6 << 32 | 3 << 30 | 1 << 3);
-    assert_eq!(placed.placement, Placement::Shared);
+    assert_eq!(placed.placement, Placement::Opening);
   }
 
-  /// **A second invisible frame in a row is refused by name, wherever it
-  /// falls**: after an invisible frame that follows frames shown, after
-  /// an invisible key frame that opens the stream, after one in its
-  /// middle — the second a key frame or not, whatever times it states.
-  /// FFmpeg's reader would take the frame shown after the two a tick
-  /// late ([the page](super#the-page)). The frame shown next is taken at
-  /// its own time, and after it an invisible frame is the first of a
-  /// run again.
+  /// **A run of invisible frames is counted at zero each, and the frame
+  /// shown after it at its own time**: after frames shown, after an
+  /// invisible key frame that opens the stream, after one in its middle,
+  /// a run of one, two or three — whatever times each states — is counted
+  /// one past the last frame shown with a run count of zero, which
+  /// FFmpeg's reader takes a tick from wherever a page ends on one
+  /// (`vp8_gptopts`), and the frame shown after the run is counted at its
+  /// own time. An invisible key frame in the run's middle is refused by
+  /// name: its position would not climb.
   #[test]
-  fn a_second_invisible_frame_in_a_row_is_refused() {
+  fn a_run_of_invisible_frames_is_counted_at_zero_each() {
     const HIDDEN_KEY: &[u8] = &[0x00, 0, 0];
-    // The frames a run follows, its first invisible frame the last of
-    // them, and the frames shown among them.
+    // The frames a run follows, and the frames shown among them.
     let leads: [(&[&[u8]], u64); 3] = [
-      (&[KEY, INTER, HIDDEN], 2),
+      (&[KEY, INTER], 2),
       (&[HIDDEN_KEY], 0),
       (&[KEY, INTER, HIDDEN_KEY], 2),
     ];
     for (lead, shown) in leads {
-      let at = shown as i64;
-      let mut timeline = timeline();
-      let mut pts = 0;
-      for data in lead {
-        timeline = timeline
-          .place(&Packet::new(data, pts, 1))
-          .expect("a frame in order")
-          .0;
-        pts += i64::from(data[0] >> 4 & 1);
-      }
-      assert_eq!(pts, at);
-      for second in [HIDDEN, HIDDEN_KEY] {
-        for packet in [
-          Packet::new(second, at, 1),
-          Packet::new(second, at, 0),
-          Packet::without_duration(second, at + 7),
-        ] {
+      for run in 1..=3 {
+        let at = shown as i64;
+        let mut timeline = timeline();
+        let mut pts = 0;
+        for data in lead {
+          timeline = timeline
+            .place(&Packet::new(data, pts, 1))
+            .expect("a frame in order")
+            .0;
+          pts += i64::from(data[0] >> 4 & 1);
+        }
+        assert_eq!(pts, at);
+        for nth in 0..run {
+          for packet in [
+            Packet::new(HIDDEN, at, 1),
+            Packet::new(HIDDEN, at, 0),
+            Packet::without_duration(HIDDEN, at + 7),
+          ] {
+            let (_, placed) = timeline
+              .place(&packet)
+              .unwrap_or_else(|refusal| panic!("after {lead:?}, {nth}: {refusal}"));
+            assert_eq!(placed.position.get() >> 30, (shown + 1) << 2);
+          }
+          timeline = timeline
+            .place(&Packet::new(HIDDEN, at, 0))
+            .expect("an invisible frame")
+            .0;
           assert_eq!(
-            timeline.place(&packet),
-            Err(PacketRefusal::Vp8InvisibleRun),
-            "after {lead:?}"
+            timeline.place(&Packet::new(HIDDEN_KEY, at, 0)),
+            Err(PacketRefusal::Vp8InvisibleKeyInRun { pts: at })
           );
         }
+        let (_, placed) = timeline
+          .place(&Packet::new(INTER, at, 1))
+          .expect("the frame shown after the run");
+        assert_eq!(placed.position.get() >> 30, (shown + 1) << 2 | 3);
+        assert_eq!((placed.start, placed.end), (at, at + 1));
       }
-      let (timeline, placed) = timeline
-        .place(&Packet::new(INTER, at, 1))
-        .expect("the frame shown after one invisible frame");
-      assert_eq!(placed.position.get() >> 30, (shown + 1) << 2 | 3);
-      assert_eq!((placed.start, placed.end), (at, at + 1));
-      let (timeline, placed) = timeline
-        .place(&Packet::new(HIDDEN, at + 1, 1))
-        .expect("the first of a run");
-      assert_eq!(placed.position.get() >> 30, (shown + 2) << 2);
-      assert_eq!(
-        timeline.place(&Packet::new(HIDDEN, at + 1, 1)),
-        Err(PacketRefusal::Vp8InvisibleRun)
-      );
     }
   }
 
@@ -618,7 +665,7 @@ mod tests {
       })
     );
     assert_eq!(
-      fresh.place(&Packet::new(KEY, 1 << 32, 0)),
+      fresh.place(&Packet::new(KEY, (1 << 32) - 1, 1)),
       Err(PacketRefusal::Vp8FrameCount { end: 1 << 32 })
     );
     assert_eq!(
@@ -642,8 +689,8 @@ mod tests {
     assert_eq!(
       timeline.place(&Packet::new(INTER, 3, 1)),
       Err(PacketRefusal::TimeWentBack {
-        last: 5,
-        offered: 4
+        last: 4,
+        offered: 3
       })
     );
     // A second shown frame at one time is one frame counted twice,
@@ -651,7 +698,7 @@ mod tests {
     for data in [INTER, KEY] {
       assert_eq!(
         timeline.place(&Packet::new(data, 4, 1)),
-        Err(PacketRefusal::FrameRepeated { end: 5 })
+        Err(PacketRefusal::FrameRepeated { pts: 4 })
       );
     }
     // An invisible frame at that time is no frame of the count's, and
@@ -660,9 +707,52 @@ mod tests {
       .place(&Packet::new(HIDDEN, 4, 1))
       .expect("an invisible frame");
     assert_eq!(
-      timeline.place(&Packet::new(INTER, 4, 0)),
-      Err(PacketRefusal::FrameRepeated { end: 5 })
+      timeline.place(&Packet::without_duration(INTER, 4)),
+      Err(PacketRefusal::FrameRepeated { pts: 4 })
     );
-    assert!(timeline.place(&Packet::new(INTER, 5, 0)).is_ok());
+    assert!(timeline.place(&Packet::without_duration(INTER, 5)).is_ok());
+    // A stream that opens on an invisible key frame is counted from the
+    // time it states: the frame shown after it is held there.
+    let (opened, _) = fresh
+      .place(&Packet::new(&[0x00, 0, 0], 6, 0))
+      .expect("an invisible key frame");
+    assert_eq!(
+      opened.place(&Packet::new(INTER, 5, 1)),
+      Err(PacketRefusal::TimeWentBack {
+        last: 6,
+        offered: 5
+      })
+    );
+    assert_eq!(
+      opened.place(&Packet::new(INTER, 7, 1)),
+      Err(PacketRefusal::GapAfterFirstFrame { pts: 7 })
+    );
+    let (_, placed) = opened
+      .place(&Packet::new(INTER, 6, 1))
+      .expect("the frame shown after it");
+    assert_eq!(placed.position.get() >> 30, 7 << 2 | 3);
+    // A page FFmpeg's reader takes for a time of zero — a frame shown at
+    // -1, or an invisible one the stream opens on at zero — has the page
+    // after it timed back from its own position: a gap right after its
+    // first frame is refused, as one after the stream's first is.
+    for lead in [
+      [(KEY, -1), (INTER, 0)],
+      [(&[0x00, 0, 0][..], 0), (INTER, 0)],
+    ] {
+      let mut timeline = self::timeline();
+      for (data, pts) in lead {
+        timeline = timeline
+          .place(&Packet::new(data, pts, 1))
+          .expect("in order")
+          .0;
+      }
+      assert_eq!(
+        timeline.place(&Packet::new(INTER, 4, 1)),
+        Err(PacketRefusal::GapAfterFirstFrame { pts: 4 })
+      );
+      let (timeline, _) = timeline.place(&Packet::new(INTER, 1, 1)).expect("the next");
+      let (_, placed) = timeline.place(&Packet::new(INTER, 4, 1)).expect("a gap");
+      assert_eq!(placed.placement, Placement::WithPrevious);
+    }
   }
 }

@@ -198,10 +198,13 @@ fn read_back(bytes: &[u8]) -> Vec<RawStream> {
 }
 
 /// **A stream opens with every track's first page, in the table's
-/// order**, each holding its mapping's first header packet alone; then
-/// each track's other headers, in that order, on pages of their own —
-/// and every header packet is the one its mapping's specification
-/// writes, the comment the track's own.
+/// order but a Theora track's first**, each holding its mapping's first
+/// header packet alone — Theora's specification has a Theora stream's
+/// first page open the group (Appendix A.3.2) — then each track's other
+/// headers, in that order, on pages of their own; a reader reads each
+/// track as the stream [`Muxer::reader_index`] names. Every header packet
+/// is the one its mapping's specification writes, the comment the
+/// track's own.
 #[test]
 fn a_stream_opens_with_every_tracks_first_page() {
   let material = Material::new();
@@ -234,9 +237,36 @@ fn a_stream_opens_with_every_tracks_first_page() {
 
   let pages = support::pages(&out);
   let serials: Vec<u32> = pages.iter().map(|page| page.serial).collect();
-  // Every first page, then every track's other headers: the table's
-  // order both times, so that track `n` reads back as stream `n`.
-  assert_eq!(serials, [100, 101, 102, 103, 104, 100, 101, 102, 103, 104]);
+  // Every first page, then every track's other headers: the Theora
+  // track's first, the rest in the table's order, both times.
+  assert_eq!(serials, [101, 100, 102, 103, 104, 101, 100, 102, 103, 104]);
+  let read_as: Vec<Option<usize>> = (0..6).map(|track| muxer.reader_index(track)).collect();
+  assert_eq!(read_as, [Some(1), Some(0), Some(2), Some(3), Some(4), None]);
+  // Two Theora tracks come first in their order; VP8, which states no
+  // such rule, keeps its place.
+  let order = [
+    Kind::Vp8,
+    Kind::Opus,
+    Kind::Theora,
+    Kind::Vorbis,
+    Kind::Theora,
+  ];
+  let tables: Vec<Track<'_>> = order
+    .iter()
+    .enumerate()
+    .map(|(index, kind)| Track::new(Serial::new(200 + index as u32), material.codec(*kind)))
+    .collect();
+  let mut grouped = Muxer::open(&tables, Options::default()).expect("a table");
+  let mut grouped_out = Vec::new();
+  drain(grouped.headers().expect("header pages"), &mut grouped_out);
+  let firsts: Vec<u32> = support::pages(&grouped_out)
+    .iter()
+    .filter(|page| page.is_first())
+    .map(|page| page.serial)
+    .collect();
+  assert_eq!(firsts, [202, 204, 200, 201, 203]);
+  let read_as: Vec<Option<usize>> = (0..5).map(|track| grouped.reader_index(track)).collect();
+  assert_eq!(read_as, [Some(2), Some(3), Some(0), Some(4), Some(1)]);
   assert!(pages[..5].iter().all(|page| page.is_first()));
   assert!(pages.iter().all(|page| page.granule == 0));
   let header_bytes = out.len();
@@ -308,7 +338,19 @@ fn a_stream_opens_with_every_tracks_first_page() {
     assert_eq!(stream.packets.len(), headers.len() + 1, "{kind:?}");
     let data = stream.packets.last().expect("a packet");
     assert!(data.begins_page && data.ends_page, "{kind:?}");
-    assert_eq!(data.first_page, stream.pages.len() - 1);
+    // Its page is the stream's first of data, which FFmpeg's reader times
+    // back from its position, and would time forward as the last: the
+    // last is a page of no packet after it — but FLAC's, which the reader
+    // times from zero whatever the page.
+    if kind == Kind::Flac {
+      assert_eq!(data.first_page, stream.pages.len() - 1, "{kind:?}");
+    } else {
+      assert_eq!(data.first_page, stream.pages.len() - 2, "{kind:?}");
+      assert!(
+        stream.pages[data.first_page + 1].segments.is_empty(),
+        "{kind:?}"
+      );
+    }
     assert!(stream.ended);
   }
 }
@@ -342,12 +384,23 @@ fn a_comment_past_a_page_is_continued_across_pages() {
     let mut muxer = Muxer::open(&[track], Options::default()).expect("a table");
     let mut out = Vec::new();
     drain(muxer.headers().expect("header pages"), &mut out);
+    // A packet of data after the headers: a file of none is refused.
+    let (data, pts, duration) = match kind {
+      Kind::Opus => (synth::opus_packet(1, 40), -i64::from(PRE_SKIP), 960),
+      Kind::Vorbis => (synth::vorbis_packet(true, 3, 40), 0, 1024),
+      Kind::Flac => (synth::flac_frame(4096, 0, 5, 40), 0, 4096),
+      Kind::Theora => (synth::theora_frame(true, 2, 40), 0, 1),
+      Kind::Vp8 => (synth::vp8_frame(true, true, 4, 40), 0, 1),
+    };
+    write(&mut muxer, 0, &data, pts, duration, &mut out);
     drain(muxer.finish().expect("an end"), &mut out);
     let streams = read_back(&out);
     let expected = comment_bytes(VENDOR, &[format!("METADATA_BLOCK_PICTURE={picture}")]);
     let headers = material.headers(kind, &expected);
-    assert_eq!(streams[0].data(), headers, "{kind:?}");
-    assert!(streams[0].pages.len() >= 4, "{kind:?}");
+    assert_eq!(streams[0].data()[..headers.len()], headers, "{kind:?}");
+    assert_eq!(streams[0].data()[headers.len()], data, "{kind:?}");
+    let first_data_page = streams[0].packets[headers.len()].first_page;
+    assert!(first_data_page >= 3, "{kind:?}");
     // Every header page of Theora (Appendix A.2.1), Vorbis (Appendix A.2)
     // and FLAC (RFC 9639, section 10.1) states zero. Opus has only those
     // a header packet ends on state zero (RFC 7845, section 4), and VP8,
@@ -358,7 +411,7 @@ fn a_comment_past_a_page_is_continued_across_pages() {
       Kind::Opus | Kind::Vp8 => u64::MAX,
     };
     let mut continued = 0;
-    for page in &streams[0].pages {
+    for page in &streams[0].pages[..first_data_page] {
       let expected = if page.completed() == 0 && !page.segments.is_empty() {
         continued += 1;
         unended
@@ -368,9 +421,8 @@ fn a_comment_past_a_page_is_continued_across_pages() {
       assert_eq!(page.granule, expected, "{kind:?} page {}", page.sequence);
     }
     assert!(continued > 0, "{kind:?}");
-    // No packet followed: the stream ends on a page of no segments.
-    let last = streams[0].pages.last().expect("a page");
-    assert!(last.is_last() && last.segments.is_empty(), "{kind:?}");
+    // The packet of data begins a page: no header shares one with it.
+    assert!(streams[0].packets[headers.len()].begins_page, "{kind:?}");
   }
 }
 
@@ -406,9 +458,12 @@ fn a_page_spans_the_page_duration() {
     on_pages(Options::new().with_page_duration(Duration::from_millis(500))),
     [25, 25, 25, 25, 20]
   );
+  // The first page of data is not the last: FFmpeg's reader times the
+  // first back from its position, and the last forward from the page
+  // before. The stream ends on a page of no packet after it.
   assert_eq!(
     on_pages(Options::new().with_page_duration(Duration::ZERO)),
-    [120]
+    [120, 0]
   );
   // 30 bytes a packet: the seventh brings a page past 200.
   assert_eq!(
@@ -424,8 +479,13 @@ fn a_page_spans_the_page_duration() {
 }
 
 /// **A key frame begins a page, and stands alone on it**, in Theora and
-/// in VP8, and so does the frame after a gap in the times: a reader that
-/// seeks lands on a page whose position names the frame it wants.
+/// in VP8, and the frame after it begins the next: a reader that seeks
+/// lands on a page whose position names the frame it wants. The frame
+/// after a gap in the times shares its page with the frame before it,
+/// which opens that page: FFmpeg's reader times a page's first packet at
+/// the position of the page before, and a packet after it back from the
+/// page's own (`ogg_calc_pts`, `oggdec.c`). The stream ends on a page of
+/// no packet.
 #[test]
 fn a_key_frame_stands_alone_on_its_page() {
   let material = Material::new();
@@ -460,120 +520,144 @@ fn a_key_frame_stands_alone_on_its_page() {
       .iter()
       .map(|packet| packet.begins_page && packet.ends_page)
       .collect();
+    // The frame at 4 is left alone by the page split before the frame
+    // at 5, which the frame after the gap joins.
     assert_eq!(
       alone,
-      [true, false, false, true, false, false, true, false, false],
+      [true, false, false, true, true, false, false, false, false],
       "{kind:?}"
     );
     let begins: Vec<bool> = packets.iter().map(|packet| packet.begins_page).collect();
     assert_eq!(
       begins,
-      [true, true, false, true, true, false, true, true, false],
+      [true, true, false, true, true, true, false, false, false],
       "{kind:?}"
     );
+    assert_eq!(packets[5].last_page, packets[6].first_page, "{kind:?}");
+    let last = streams[0].pages.last().expect("a page");
+    assert!(last.is_last() && last.segments.is_empty(), "{kind:?}");
   }
 }
 
-/// **A run of invisible VP8 frames is refused by name, wherever it
-/// falls**: the second invisible frame in a row — after frames shown,
-/// after an invisible key frame that opens the stream, after one in its
-/// middle, at the stream's end; a key frame itself or not — and the
-/// muxer writes, byte for byte, the stream it writes where none was
-/// offered.
-///
-/// In that stream FFmpeg's reader finds every frame that opens a page at
-/// its own time. It gives a page's first packet the position of the page
-/// before (`ogg_calc_pts`, `oggdec.c`), a tick less where the bits at 30
-/// are zero (`vp8_gptopts`, `oggparsevp8.c`): the first invisible frame
-/// of a run, and no second — the frame shown after a second would open
-/// a page a tick late.
+/// The times FFmpeg's reader gives the frames of a VP8 stream that ends
+/// on a page of no packet (`ogg_calc_pts`, `oggdec.c`; `vp8_packet` and
+/// `vp8_gptopts`, `oggparsevp8.c`): a packet the first of its page to end
+/// there takes the time the page before states — unless that is none or
+/// zero, as before the first page of frames, when it and the packets of
+/// its page after it are timed back from the page's own position, a
+/// frame shown a tick each; a packet after another on its page is timed
+/// back so too.
+fn vp8_read_times(stream: &RawStream) -> Vec<i64> {
+  let time = |granule: u64| (granule >> 32) as i64 - i64::from(granule >> 30 & 3 == 0);
+  let shown = |data: &[u8]| i64::from(data[0] >> 4 & 1);
+  let packets = &stream.packets[2..];
+  let mut times = Vec::with_capacity(packets.len());
+  let mut carried: Option<i64> = None;
+  for (index, packet) in packets.iter().enumerate() {
+    let page = packet.last_page;
+    let time_read = match carried.take() {
+      Some(time) if time != 0 => time,
+      _ => {
+        let rest: i64 = packets[index..]
+          .iter()
+          .take_while(|later| later.last_page == page)
+          .map(|later| shown(&later.data))
+          .sum();
+        time(stream.pages[page].granule) - rest
+      }
+    };
+    times.push(time_read);
+    let page_end = packets
+      .get(index + 1)
+      .is_none_or(|next| next.last_page != page);
+    if page_end {
+      carried = Some(time(stream.pages[page].granule));
+    }
+  }
+  times
+}
+
+/// **A run of invisible VP8 frames is read at its times, wherever it
+/// falls**: one, two or three invisible frames in a row — after frames
+/// shown, after an invisible key frame that opens the stream, at the
+/// stream's end, with a gap after them or none — each with a run count
+/// of zero, which FFmpeg's reader takes a tick from wherever a page ends
+/// on one (`vp8_gptopts`), and every frame shown is read at its time by
+/// the reader's rule ([`vp8_read_times`]), with whatever page rule. An
+/// invisible key frame right after an invisible frame is refused by
+/// name: its position would not climb.
 #[test]
-fn a_run_of_invisible_vp8_frames_is_refused_wherever_it_falls() {
+fn a_run_of_invisible_vp8_frames_is_read_at_its_times() {
   let material = Material::new();
-  // Whether a frame is a key frame, and whether it is shown: an
-  // invisible frame opens the stream, follows frames shown, stands as a
-  // key frame in the middle, follows a key frame, and ends the stream.
+  // Whether a frame is a key frame, whether it is shown, and the ticks
+  // of a gap before it.
   let frames = [
-    (true, false),
-    (false, true),
-    (false, true),
-    (false, false),
-    (false, true),
-    (false, true),
-    (false, true),
-    (true, false),
-    (false, true),
-    (true, true),
-    (false, false),
-    (false, true),
-    (false, true),
-    (false, false),
+    (true, false, 0),
+    (false, true, 0),
+    (false, true, 0),
+    (false, false, 0),
+    (false, true, 0),
+    (false, true, 0),
+    (false, false, 0),
+    (false, false, 0),
+    (false, true, 3),
+    (false, true, 0),
+    (true, true, 0),
+    (false, false, 0),
+    (false, false, 0),
+    (false, false, 0),
+    (false, true, 0),
+    (false, true, 2),
+    (false, false, 0),
   ];
-  let run = PacketRefusal::Vp8InvisibleRun;
-  assert_eq!(
-    run.to_string(),
-    "a second invisible VP8 frame in a row: a reader would take the frame after them late"
-  );
   for options in [
     Options::default(),
     Options::new().with_page_duration(Duration::ZERO),
     Options::new().with_page_duration(Duration::from_millis(80)),
     Options::new().with_page_bytes(120),
+    Options::new().with_page_bytes(1),
   ] {
-    let write_all = |with_runs: bool| {
-      let mut out = Vec::new();
-      let mut muxer = opened(&material, &[Kind::Vp8], options, &mut out);
-      let mut shown_before = 0;
-      for (index, (key, shown)) in frames.into_iter().enumerate() {
-        let data = synth::vp8_frame(key, shown, index as u64, 50);
-        write(&mut muxer, 0, &data, shown_before, 1, &mut out);
-        shown_before += i64::from(shown);
-        if with_runs && !shown {
-          for second_is_key in [false, true] {
-            let second = synth::vp8_frame(second_is_key, false, 99, 50);
-            assert_eq!(
-              muxer
-                .write(0, Packet::new(&second, shown_before, 1))
-                .map(|_| ())
-                .expect_err("a second invisible frame in a row"),
-              MuxRefusal::Packet {
-                track: 0,
-                refusal: run
-              },
-              "after frame {index}"
-            );
-          }
-        }
+    let mut out = Vec::new();
+    let mut muxer = opened(&material, &[Kind::Vp8], options, &mut out);
+    let mut at = 0;
+    let mut times: Vec<(i64, bool)> = Vec::new();
+    for (index, (key, shown, gap)) in frames.into_iter().enumerate() {
+      at += gap;
+      let data = synth::vp8_frame(key, shown, index as u64, 50);
+      if !shown && times.last().is_some_and(|&(_, shown)| !shown) {
+        let key = synth::vp8_frame(true, false, 99, 50);
+        assert_eq!(
+          muxer
+            .write(0, Packet::new(&key, at, 0))
+            .map(|_| ())
+            .expect_err("an invisible key frame in a run"),
+          MuxRefusal::Packet {
+            track: 0,
+            refusal: PacketRefusal::Vp8InvisibleKeyInRun { pts: at }
+          },
+          "{options:?}, before frame {index}"
+        );
       }
-      drain(muxer.finish().expect("an end"), &mut out);
-      out
-    };
-    let out = write_all(true);
-    assert_eq!(out, write_all(false), "{options:?}");
+      write(&mut muxer, 0, &data, at, u64::from(shown), &mut out);
+      times.push((at, shown));
+      at += i64::from(shown);
+    }
+    drain(muxer.finish().expect("an end"), &mut out);
 
     let streams = read_back(&out);
     let stream = &streams[0];
-    let packets = &stream.packets[2..];
-    assert_eq!(packets.len(), frames.len());
-    let mut shown_before = 0;
-    let mut opened_a_page = 0;
-    for (index, (packet, (_, shown))) in packets.iter().zip(frames).enumerate() {
-      // The stream's first frame is timed from its own page.
-      if packet.begins_page && index > 0 {
-        let before = stream.pages[packet.first_page - 1].granule;
-        let read = (before >> 32) as i64 - i64::from(before >> 30 & 3 == 0);
-        assert_eq!(read, shown_before, "{options:?}, frame {index}");
-        opened_a_page += 1;
-      }
-      if !shown {
-        assert!(packet.ends_page, "{options:?}, frame {index}");
+    assert_eq!(stream.packets.len(), 2 + frames.len());
+    // The track ends on a page of no packet.
+    assert_eq!(stream.pages.last().map(|page| page.completed()), Some(0));
+    let read = vp8_read_times(stream);
+    for (index, (packet, &(at, shown))) in stream.packets[2..].iter().zip(&times).enumerate() {
+      if shown {
+        assert_eq!(read[index], at, "{options:?}, frame {index}");
+      } else if packet.ends_page {
+        // The page's position is the invisible frame's own.
         assert_eq!(packet.granule >> 30 & 3, 0, "{options:?}, frame {index}");
       }
-      shown_before += i64::from(shown);
     }
-    // Every invisible frame but the stream's last has a frame after it,
-    // on the next page.
-    assert!(opened_a_page >= 4, "{options:?}: {opened_a_page}");
   }
 }
 
@@ -667,7 +751,7 @@ fn a_refused_call_changes_nothing() {
         refused(&mut muxer, 1, &synth::theora_frame(false, 1, 9), 0, 1),
         MuxRefusal::Packet {
           track: 1,
-          refusal: PacketRefusal::FrameRepeated { end: 1 }
+          refusal: PacketRefusal::FrameRepeated { pts: 0 }
         }
       );
     }
@@ -687,10 +771,15 @@ fn a_refused_call_changes_nothing() {
       1,
       &mut out,
     );
-    let last = muxer.end_track(0).expect("the track's last page");
-    assert!(last.is_last());
-    out.extend_from_slice(last.header());
-    out.extend_from_slice(last.body());
+    // Both packets lie on the track's first page of data, which is held
+    // and handed out before its last page, of no packet.
+    assert_eq!(
+      drain(
+        muxer.end_track(0).expect("the track's last pages"),
+        &mut out
+      ),
+      2
+    );
     if with_refusals {
       assert_eq!(
         refused(&mut muxer, 0, &packet, 1920 - i64::from(PRE_SKIP), 960),
@@ -765,8 +854,15 @@ fn pages_left_unread_fail_the_muxer() {
   failed(&mut muxer);
 
   // The last pages, never asked for.
+  let packet = synth::opus_packet(1, 9);
+  let at = -i64::from(PRE_SKIP);
   let mut muxer = opened(&material, &[Kind::Opus], Options::default(), &mut out);
+  write(&mut muxer, 0, &packet, at, 960, &mut out);
   drop(muxer.finish());
+  failed(&mut muxer);
+  let mut muxer = opened(&material, &[Kind::Opus], Options::default(), &mut out);
+  write(&mut muxer, 0, &packet, at, 960, &mut out);
+  drop(muxer.end_track(0));
   failed(&mut muxer);
 
   // Forgotten, not dropped: no destructor runs, and the muxer has failed
@@ -784,6 +880,7 @@ fn pages_left_unread_fail_the_muxer() {
   failed(&mut muxer);
 
   let mut muxer = opened(&material, &[Kind::Opus], Options::default(), &mut out);
+  write(&mut muxer, 0, &small, -i64::from(PRE_SKIP), 960, &mut out);
   std::mem::forget(muxer.finish());
   failed(&mut muxer);
 
@@ -1181,11 +1278,10 @@ fn what_is_not_carried_is_reported() {
   assert_eq!(muxer.report().uncarried(), learned);
 
   // A track that ends with no packet: by its own end, and by the
-  // stream's.
-  let last = muxer.end_track(1).expect("an end");
-  out.extend_from_slice(last.header());
-  out.extend_from_slice(last.body());
-  learned.push(Uncarried::NoPackets { track: 1 });
+  // stream's. The file's first Opus stream is not one of them: opusfile
+  // refuses the file where it holds no packet.
+  drain(muxer.end_track(2).expect("an end"), &mut out);
+  learned.push(Uncarried::NoPackets { track: 2 });
   assert_eq!(muxer.report().uncarried(), learned);
   write(
     &mut muxer,
@@ -1195,9 +1291,16 @@ fn what_is_not_carried_is_reported() {
     1,
     &mut out,
   );
+  write(
+    &mut muxer,
+    1,
+    &synth::opus_packet(1, 40),
+    -i64::from(PRE_SKIP),
+    960,
+    &mut out,
+  );
   drain(muxer.finish().expect("an end"), &mut out);
   learned.extend([
-    Uncarried::NoPackets { track: 2 },
     Uncarried::NoPackets { track: 3 },
     Uncarried::NoPackets { track: 5 },
   ]);
@@ -1222,9 +1325,112 @@ fn what_is_not_carried_is_reported() {
   assert_eq!(muxer.report(), &oggoat::mux::MuxReport::default());
 }
 
+/// **A file with nothing to play is refused, and so is an empty first
+/// Opus stream that states a pre-skip; any other empty track is
+/// reported**: the end that would leave no track with a packet is
+/// refused by name, by the track's end and by the file's; the end of the
+/// file's first Opus stream — the one opusfile reads, after any Theora
+/// stream — with no packet and a pre-skip is refused by name, as opusfile
+/// refuses the file; each refusal leaves the muxer open, and a packet
+/// mends it. An Opus stream after the first, one whose pre-skip is zero,
+/// and a track of another codec end with no packet, are reported, and the
+/// file's other packets read back as written.
+#[test]
+fn a_file_with_nothing_to_play_and_an_empty_first_opus_stream_are_refused() {
+  let material = Material::new();
+  let empty = MuxRefusal::TrackEnd {
+    track: 1,
+    refusal: EndRefusal::OpusEmpty { pre_skip: PRE_SKIP },
+  };
+  let packet = synth::opus_packet(1, 40);
+
+  // No packet anywhere: the last end is refused, before the Opus rule.
+  let mut out = Vec::new();
+  let mut muxer = opened(
+    &material,
+    &[Kind::Vorbis, Kind::Opus],
+    Options::default(),
+    &mut out,
+  );
+  let known = muxer.report().uncarried().to_vec();
+  drain(muxer.end_track(0).expect("an end"), &mut out);
+  assert_eq!(
+    muxer.end_track(1).map(|_| ()),
+    Err(MuxRefusal::NothingWritten)
+  );
+  assert_eq!(muxer.finish().map(|_| ()), Err(MuxRefusal::NothingWritten));
+  assert!(!muxer.is_failed() && !muxer.is_finished());
+  write(&mut muxer, 1, &packet, -i64::from(PRE_SKIP), 960, &mut out);
+  drain(muxer.finish().expect("an end"), &mut out);
+  let mut learned = known.clone();
+  learned.push(Uncarried::NoPackets { track: 0 });
+  assert_eq!(muxer.report().uncarried(), learned);
+  let streams = read_back(&out);
+  assert_eq!(streams[1].packets[2].data, packet);
+
+  // The first Opus stream, after a Theora stream, with no packet: its
+  // end refused, the second's taken.
+  let mut out = Vec::new();
+  let kinds = [Kind::Theora, Kind::Opus, Kind::Opus];
+  let mut muxer = opened(&material, &kinds, Options::default(), &mut out);
+  write(&mut muxer, 2, &packet, -i64::from(PRE_SKIP), 960, &mut out);
+  assert_eq!(muxer.end_track(1).map(|_| ()), Err(empty));
+  assert_eq!(muxer.finish().map(|_| ()), Err(empty));
+  assert!(!muxer.is_failed() && !muxer.is_finished());
+  assert!(muxer.report().is_empty());
+  write(&mut muxer, 1, &packet, -i64::from(PRE_SKIP), 960, &mut out);
+  drain(muxer.finish().expect("an end"), &mut out);
+  assert_eq!(
+    muxer.report().uncarried(),
+    [Uncarried::NoPackets { track: 0 }]
+  );
+  // The second Opus stream with no packet ends, reported.
+  let mut out = Vec::new();
+  let mut muxer = opened(&material, &kinds, Options::default(), &mut out);
+  write(&mut muxer, 1, &packet, -i64::from(PRE_SKIP), 960, &mut out);
+  drain(muxer.end_track(2).expect("an end"), &mut out);
+  drain(muxer.finish().expect("an end"), &mut out);
+  assert_eq!(
+    muxer.report().uncarried(),
+    [
+      Uncarried::NoPackets { track: 2 },
+      Uncarried::NoPackets { track: 0 }
+    ]
+  );
+  let streams = read_back(&out);
+  assert!(streams.iter().all(|stream| stream.ended));
+  assert_eq!(streams[1].packets[2].data, packet);
+  assert_eq!(streams[2].packets.len(), 2);
+
+  // The first Opus stream with no packet and a pre-skip of zero: a
+  // stream of no sample, which opusfile takes — ended, reported.
+  let head = synth::opus_head(2, 0);
+  let tracks = [
+    Track::new(
+      Serial::new(1),
+      Codec::Opus(opus::Head::parse(&head).expect("an OpusHead")),
+    ),
+    Track::new(Serial::new(2), material.codec(Kind::Opus)),
+  ];
+  let mut muxer = Muxer::open(&tracks, Options::default()).expect("a table");
+  let mut out = Vec::new();
+  drain(muxer.headers().expect("header pages"), &mut out);
+  write(&mut muxer, 1, &packet, -i64::from(PRE_SKIP), 960, &mut out);
+  drain(muxer.finish().expect("an end"), &mut out);
+  assert_eq!(
+    muxer.report().uncarried(),
+    [Uncarried::NoPackets { track: 0 }]
+  );
+  read_back(&out);
+}
+
 /// **The end comes track by track, in the order of their last packets**:
-/// a track of no packet first, on a page of no segments; and each page
-/// that ends a track is the page of its last packet.
+/// a track of no packet first, on a page of no segments. A page that ends
+/// a track is the page of its last packet — but where that page is the
+/// track's first of data, which FFmpeg's reader times back from its
+/// position and would time forward as a last page, and in a video track,
+/// whose last page FFmpeg's reader times forward a frame at a time: there
+/// the page is handed out, and the track ends on a page of no packet.
 #[test]
 fn the_end_comes_in_the_order_of_the_last_packets() {
   let material = Material::new();
@@ -1262,7 +1468,7 @@ fn the_end_comes_in_the_order_of_the_last_packets() {
     );
   }
   let before = support::pages(&out).len();
-  assert_eq!(drain(muxer.finish().expect("an end"), &mut out), 4);
+  assert_eq!(drain(muxer.finish().expect("an end"), &mut out), 7);
   let pages = support::pages(&out);
   let last: Vec<(u32, bool, usize, u64)> = pages[before..]
     .iter()
@@ -1279,10 +1485,13 @@ fn the_end_comes_in_the_order_of_the_last_packets() {
     last,
     [
       (103, true, 0, 0),
-      (101, true, 2, 1920),
-      (102, true, 2, 2048),
+      (101, false, 2, 1920),
+      (101, true, 0, 1920),
+      (102, false, 2, 2048),
+      (102, true, 0, 2048),
       // The last frame is two past its key frame, the first.
-      (100, true, 2, 1 << SHIFT | 2),
+      (100, false, 2, 1 << SHIFT | 2),
+      (100, true, 0, 1 << SHIFT | 2),
     ]
   );
   read_back(&out);
@@ -1496,9 +1705,7 @@ fn the_adapter_writes_the_muxers_pages_and_nothing_else() {
   ));
   assert_eq!(writer.written(), before);
 
-  let last = muxer.end_track(1).expect("a last page");
-  by_hand.extend_from_slice(last.header());
-  by_hand.extend_from_slice(last.body());
+  drain(muxer.end_track(1).expect("a last page"), &mut by_hand);
   writer.end_track(1).expect("an end");
   drain(muxer.finish().expect("an end"), &mut by_hand);
   // What the sink has taken is every page handed out so far.
@@ -1813,7 +2020,8 @@ fn the_adapter_hands_back_the_sink_and_the_report() {
   assert_eq!(opus_spans(&sink), [Ok((0, 3840))]);
   // The invisible frame is counted with the frame shown after it — two
   // frames through its end, and not the six its own time would have
-  // counted — and ends its page, where its position is read.
+  // counted — and shares a page with it; the track ends on a page of no
+  // packet, which states the last position.
   let positions: Vec<u64> = streams[0].pages[2..]
     .iter()
     .map(|page| page.granule)
@@ -1822,7 +2030,7 @@ fn the_adapter_hands_back_the_sink_and_the_report() {
     positions,
     [
       1 << 32 | 3 << 30,
-      2 << 32 | 1 << 3,
+      2 << 32 | 3 << 30 | 2 << 3,
       2 << 32 | 3 << 30 | 2 << 3
     ]
   );
@@ -1842,8 +2050,6 @@ struct Model {
   long: bool,
   /// The VP8 packets since the last key frame.
   distance: u64,
-  /// Whether the last VP8 frame was one that is not shown.
-  hidden: bool,
 }
 
 impl Model {
@@ -1858,7 +2064,6 @@ impl Model {
       key: 0,
       long: false,
       distance: 0,
-      hidden: false,
     }
   }
 
@@ -1883,6 +2088,9 @@ impl Model {
         // it: for a quarter of its block and of the block taken to lie
         // before it — the first mode's, the short one, which is also
         // what a long block's window says here.
+        // A short block right after a long one that ends at zero is
+        // refused: FFmpeg's reader would read it short.
+        let long = long || (self.written.len() == 1 && self.long);
         let duration = synth::vorbis_samples(self.long, long);
         if first {
           self.next = -(duration as i64);
@@ -1922,9 +2130,8 @@ impl Model {
         // takes no time: here it states the times libavcodec gives it,
         // the next frame's.
         let key = key || first;
-        let hidden = long && !key && !self.hidden;
+        let hidden = long && !key;
         self.distance = if key { 0 } else { self.distance + 1 };
-        self.hidden = hidden;
         let count = pts as u64 + 1;
         let position = count << 32 | if hidden { 0 } else { 3 << 30 } | self.distance << 3;
         if hidden {
@@ -1962,8 +2169,8 @@ proptest! {
   /// track's headers and packets, by both readers, each page stating the
   /// position its mapping's specification gives the last packet it
   /// completes — whether the packet stated its duration or stated none; a
-  /// video track's key frames alone on their pages, a VP8 frame that is
-  /// not shown ending its own; every track ended; the counts what was
+  /// video track's key frames alone on their pages, VP8 frames that are
+  /// not shown in runs among them; every track ended; the counts what was
   /// written.
   #[test]
   #[cfg_attr(miri, ignore = "the lengths this draws take Miri hours")]
@@ -1993,6 +2200,30 @@ proptest! {
       };
       write_packet(&mut muxer, track, packet, &mut out);
     }
+    // A file of no packet at all would play nothing: it is refused, and
+    // the muxer stays open.
+    if models.iter().all(|model| model.written.is_empty()) {
+      prop_assert_eq!(muxer.finish().map(|_| ()), Err(MuxRefusal::NothingWritten));
+      prop_assert!(!muxer.is_finished() && !muxer.is_failed());
+      return Ok(());
+    }
+    // Nor would opusfile play a file whose first Opus stream holds no
+    // packet and states a pre-skip: its end is refused, and a packet
+    // mends it.
+    if let Some(track) = kinds.iter().position(|kind| *kind == Kind::Opus)
+      && models[track].written.is_empty()
+    {
+      prop_assert_eq!(
+        muxer.finish().map(|_| ()),
+        Err(MuxRefusal::TrackEnd {
+          track,
+          refusal: EndRefusal::OpusEmpty { pre_skip: PRE_SKIP },
+        })
+      );
+      prop_assert!(!muxer.is_finished() && !muxer.is_failed());
+      let (data, pts, duration) = models[track].packet(40, false, false, 0);
+      write(&mut muxer, track, &data, pts, duration, &mut out);
+    }
     drain(muxer.finish().expect("an end"), &mut out);
 
     let streams = read_back(&out);
@@ -2021,10 +2252,6 @@ proptest! {
         if key {
           prop_assert!(packet.begins_page && packet.ends_page, "track {} key frame {}", track, index);
         }
-        // A VP8 frame that is not shown ends its page.
-        if model.kind == Kind::Vp8 && data[0] & 0x10 == 0 {
-          prop_assert!(packet.ends_page, "track {} invisible frame {}", track, index);
-        }
         if packet.first_page != packet.last_page {
           prop_assert!(packet.begins_page, "track {} packet {}", track, index);
         }
@@ -2040,5 +2267,216 @@ proptest! {
       bytes += counts.bytes;
     }
     prop_assert_eq!(bytes, out.len() as u64);
+  }
+}
+
+/// The data pages of `bytes` in the order they lie, each with its track's
+/// serial number and the time its position states, in ticks of 48 kHz —
+/// the Opus tracks' clock, the pre-skip off — or of a VP8 track's frames
+/// at 25 per second, counted at 48 kHz.
+fn data_page_times(bytes: &[u8], vp8: &[u32]) -> Vec<(u32, i64)> {
+  support::pages(bytes)
+    .iter()
+    .filter(|page| page.completed() > 0 && page.granule != 0)
+    .map(|page| {
+      let time = if vp8.contains(&page.serial) {
+        (page.granule >> 32) as i64 * 48_000 / 25
+      } else {
+        page.granule as i64 - i64::from(PRE_SKIP)
+      };
+      (page.serial, time)
+    })
+    .collect()
+}
+
+/// **Pages lie in the order of their times, as far as a page's span,
+/// whichever tracks stop**: thirty Opus tracks written in the order of
+/// their packets' times, each stopping at its own time and the first
+/// after a second, none of them ended before the file is — and VP8 with
+/// Opus, the video stopping early. No page of data lies after a page that
+/// ends a page's span or more after it — a second by default, or the
+/// duration set — but the page of a video track's last frame, which waits
+/// for the track's end.
+///
+/// Before this law a track that stopped held its last page to the end of
+/// the file: thirty tracks of Opus put a page ending at a second after
+/// pages ending at nineteen.
+#[test]
+#[cfg_attr(miri, ignore = "writes thousands of pages")]
+fn pages_lie_in_the_order_of_their_times_whichever_tracks_stop() {
+  let material = Material::new();
+  for page_millis in [1000u64, 0, 200] {
+    let options = Options::new().with_page_duration(Duration::from_millis(page_millis));
+    let hold = match page_millis {
+      0 => 48_000,
+      millis => millis as i64 * 48,
+    };
+    // Thirty tracks of 20 ms packets, track `n` stopping after `n + 1`
+    // seconds' worth but the first, which stops after one.
+    let kinds = [Kind::Opus; 30];
+    let mut out = Vec::new();
+    let mut muxer = opened(&material, &kinds, options, &mut out);
+    let packet = synth::opus_packet(1, 30);
+    for index in 0..30 * 50 {
+      for track in 0..kinds.len() {
+        if index < (track as i64 + 1) * 50 {
+          let pts = index * 960 - i64::from(PRE_SKIP);
+          write(&mut muxer, track, &packet, pts, 960, &mut out);
+        }
+      }
+    }
+    drain(muxer.finish().expect("an end"), &mut out);
+    let pages = data_page_times(&out, &[]);
+    let mut latest = (0, 0);
+    for (number, &(serial, time)) in pages.iter().enumerate() {
+      assert!(
+        latest.1 - time < hold,
+        "{page_millis} ms: page {number}, of {serial}, ends at {time} after one of {} at {}",
+        latest.0,
+        latest.1
+      );
+      if time > latest.1 {
+        latest = (serial, time);
+      }
+    }
+    read_back(&out);
+
+    // VP8 with Opus: the frames stop after a second, the sound goes on
+    // for five.
+    let mut out = Vec::new();
+    let mut muxer = opened(
+      &material,
+      &[Kind::Vp8, Kind::Opus, Kind::Opus],
+      options,
+      &mut out,
+    );
+    for index in 0..250i64 {
+      if index % 2 == 0 && index < 50 {
+        let frame = synth::vp8_frame(index == 0, true, index as u64, 60);
+        write(&mut muxer, 0, &frame, index / 2, 1, &mut out);
+      }
+      for track in 1..3 {
+        let pts = index * 960 - i64::from(PRE_SKIP);
+        write(&mut muxer, track, &packet, pts, 960, &mut out);
+      }
+    }
+    drain(muxer.finish().expect("an end"), &mut out);
+    read_back(&out);
+    let pages = data_page_times(&out, &[100]);
+    // The page of the video's last frame, which waits for its end.
+    let waiting = pages.iter().rposition(|&(serial, _)| serial == 100);
+    let mut latest = 0;
+    for (number, &(serial, time)) in pages.iter().enumerate() {
+      if Some(number) != waiting {
+        assert!(
+          latest - time < hold,
+          "{page_millis} ms: page {number}, of {serial}, at {time} after {latest}"
+        );
+      }
+      latest = latest.max(time);
+    }
+  }
+}
+
+/// A sink that unwinds at its `nth` write.
+#[cfg(feature = "std")]
+#[derive(Debug)]
+struct Unwinding {
+  taken: Vec<u8>,
+  nth: usize,
+}
+
+#[cfg(feature = "std")]
+impl std::io::Write for Unwinding {
+  fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+    if self.nth == 0 {
+      panic!("the sink unwinds");
+    }
+    self.nth -= 1;
+    self.taken.extend_from_slice(bytes);
+    Ok(bytes.len())
+  }
+
+  fn flush(&mut self) -> std::io::Result<()> {
+    Ok(())
+  }
+}
+
+/// **A sink that unwinds leaves the writer failed**: caught, a panic in
+/// the sink while a packet's pages, a track's end or the file's end are
+/// written leaves the output cut there, and every later call of the
+/// writer is refused by name ([`MuxRefusal::Failed`]) — no end is made
+/// of a stream cut short.
+#[cfg(feature = "std")]
+#[test]
+fn a_sink_that_unwinds_leaves_the_writer_failed() {
+  use std::panic::{AssertUnwindSafe, catch_unwind};
+  let material = Material::new();
+  let tracks = [
+    Track::new(Serial::new(1), material.codec(Kind::Opus)),
+    Track::new(Serial::new(2), material.codec(Kind::Opus)),
+  ];
+  let packet = synth::opus_packet(1, 30);
+  let at = -i64::from(PRE_SKIP);
+  // The header pages are eight writes of the sink: a header and a body
+  // each of the two pages of each track. The first packet of each is held
+  // on its first page of data; a track's end hands that page out with a
+  // page of no packet after it, four writes.
+  for (call, nth) in [
+    ("a packet", 8),
+    ("a track's end", 8),
+    ("a second track's end", 12),
+  ] {
+    let mut writer = Writer::open(
+      Unwinding {
+        taken: Vec::new(),
+        nth,
+      },
+      &tracks,
+      Options::default(),
+    )
+    .expect("a table");
+    writer
+      .write(0, Packet::new(&packet, at, 960))
+      .expect("a packet");
+    writer
+      .write(1, Packet::new(&packet, at, 960))
+      .expect("a packet");
+    let unwound = catch_unwind(AssertUnwindSafe(|| match call {
+      "a packet" => {
+        let big = synth::opus_packet(2, 1200);
+        for index in 1..100 {
+          writer
+            .write(0, Packet::new(&big, at + index * 960, 960))
+            .expect("a packet");
+        }
+      }
+      "a track's end" => writer.end_track(0).expect("an end"),
+      _ => {
+        writer.end_track(1).expect("an end");
+        writer.end_track(0).expect("an end");
+      }
+    }));
+    assert!(unwound.is_err(), "{call}: the sink unwound");
+    assert!(writer.is_failed(), "{call}");
+    assert!(
+      matches!(
+        writer.write(1, Packet::new(&packet, at + 960, 960)),
+        Err(WriteError::Refused(MuxRefusal::Failed))
+      ),
+      "{call}"
+    );
+    assert!(
+      matches!(
+        writer.end_track(1),
+        Err(WriteError::Refused(MuxRefusal::Failed))
+      ),
+      "{call}"
+    );
+    let error = writer.finish().expect_err("a writer failed");
+    assert!(
+      matches!(error.error(), WriteError::Refused(MuxRefusal::Failed)),
+      "{call}: {error}"
+    );
   }
 }

@@ -136,7 +136,8 @@ struct Material {
 impl Material {
   fn new() -> Self {
     Self {
-      opus: synth::opus_head(2, 312),
+      // A pre-skip of zero: an Opus stream of no packet ends, reported.
+      opus: synth::opus_head(2, 0),
       vorbis: [
         synth::vorbis_identification(2, 44_100),
         synth::vorbis_setup(3000),
@@ -205,7 +206,7 @@ impl Feed {
   fn write(&self, muxer: &mut Muxer, round: i64, taken: &mut u64) {
     let key = usize::from(round % 30 != 0);
     let packets = [
-      Packet::new(&self.opus, round * 960 - 312, 960),
+      Packet::new(&self.opus, round * 960, 960),
       Packet::new(&self.vorbis, round * 1024, 1024),
       Packet::new(&self.flac, round * 4096, 4096),
       Packet::new(&self.theora[key], round, 1),
@@ -290,8 +291,7 @@ fn writing_allocates_nothing() {
   );
 
   let ((), ended) = watch(|| {
-    let last = muxer.end_track(0).expect("a last page");
-    taken += last.len() as u64;
+    drain(muxer.end_track(0).expect("a last page"), &mut taken);
     drain(muxer.finish().expect("an end"), &mut taken);
   });
   assert_eq!(ended, NOTHING);
@@ -304,16 +304,41 @@ fn writing_allocates_nothing() {
   assert_eq!(taken, counted);
   assert!(taken > 100 * (tracks.len() * BODY_BYTES_MAX) as u64);
 
-  // The most a table reports: every track ended with no packet.
+  // The most a table reports: every track but one ended with no packet,
+  // and that one a VP8 track whose frames state a duration no page
+  // carries and an invisible frame's times.
   let mut muxer = Muxer::open(&tracks, Options::default()).expect("a table");
+  let key = synth::vp8_frame(true, true, 9, 300);
   let ((), ended) = watch(|| {
     drain(muxer.headers().expect("header pages"), &mut taken);
-    let hidden = muxer.write(4, Packet::new(&hidden, 0, 1)).map(|_| ());
-    assert!(hidden.is_err());
+    let refused = muxer.write(4, Packet::new(&hidden, 0, 1)).map(|_| ());
+    assert!(refused.is_err());
+    drain(
+      muxer
+        .write(4, Packet::new(&key, 0, 2))
+        .expect("a key frame"),
+      &mut taken,
+    );
+    drain(
+      muxer
+        .write(4, Packet::new(&hidden, 9, 1))
+        .expect("an invisible frame"),
+      &mut taken,
+    );
     drain(muxer.finish().expect("an end"), &mut taken);
   });
   assert_eq!((ended.allocations, ended.reallocations), (0, 0));
-  assert_eq!(muxer.report().uncarried().len(), tracks.len());
+  assert_eq!(
+    muxer.report().uncarried(),
+    [
+      Uncarried::FrameDurations { track: 4 },
+      Uncarried::InvisibleFrameTimes { track: 4 },
+      Uncarried::NoPackets { track: 0 },
+      Uncarried::NoPackets { track: 1 },
+      Uncarried::NoPackets { track: 2 },
+      Uncarried::NoPackets { track: 3 },
+    ]
+  );
 }
 
 /// **An allocation that fails is an error the caller sees**: whichever of
@@ -387,14 +412,22 @@ fn a_copy_of_the_report_is_asked_for_and_may_be_refused() {
   let mut muxer = Muxer::open(&tracks, Options::default()).expect("a table");
   let mut taken = 0;
   drain(muxer.headers().expect("header pages"), &mut taken);
+  // Every track but the first ends with no packet.
+  let packet = synth::opus_packet(1, 160);
+  drain(
+    muxer
+      .write(0, Packet::new(&packet, 0, 960))
+      .expect("a packet"),
+    &mut taken,
+  );
   drain(muxer.finish().expect("an end"), &mut taken);
   let report = muxer.report();
-  assert_eq!(report.uncarried().len(), tracks.len());
+  assert_eq!(report.uncarried().len(), tracks.len() - 1);
 
   let (copy, asked) = watch(|| report.try_clone());
   assert_eq!(copy.as_ref(), Ok(report));
   assert_eq!((asked.allocations, asked.reallocations), (1, 0));
-  assert_eq!(asked.bytes, tracks.len() * size_of::<Uncarried>());
+  assert_eq!(asked.bytes, (tracks.len() - 1) * size_of::<Uncarried>());
   drop(copy);
 
   let (refused, asked) = watch(|| failing(0, || report.try_clone()));
@@ -478,7 +511,7 @@ fn the_adapter_adds_no_allocation() {
   let (sink, asked) = watch(|| {
     for round in 0..rounds {
       writer
-        .write(0, Packet::new(&feed.opus, round * 960 - 312, 960))
+        .write(0, Packet::new(&feed.opus, round * 960, 960))
         .expect("a packet");
       writer
         .write(2, Packet::new(&feed.flac, round * 4096, 4096))

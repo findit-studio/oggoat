@@ -564,6 +564,16 @@ impl Timeline {
     let end = end_of(packet.pts(), duration).ok_or(unrepresentable)?;
     let position = position_of(end, 0).ok_or(unrepresentable)?;
     let start = if self.last.is_some() { self.start } else { end };
+    // FFmpeg's reader times a page's packets after its first back from
+    // the page's position, and reads each one's samples with no block
+    // before it: a short block after a long one would be read short, and
+    // late. It opens its page, whose first packet is timed by the page
+    // before — unless that page states zero, which the reader takes for
+    // no time at all and times the packet back as well.
+    let short_after_long = self.last.is_some_and(|(_, previous)| block < previous);
+    if short_after_long && self.last.is_some_and(|(last, _)| last == 0) {
+      return Err(PacketRefusal::VorbisShortBlockAtZero { pts: packet.pts() });
+    }
     Ok((
       Self {
         start,
@@ -573,15 +583,17 @@ impl Timeline {
       },
       Placed {
         position,
-        // The pages before a cut state where a stream that began late
-        // began: the cut is not read into them.
-        placement: if cut.is_some() && start != 0 {
-          Placement::Alone
+        // A cut packet is the stream's last, and its page the last page,
+        // which the reader cuts at its end; the pages before it are timed
+        // back from their positions, the first page's among them.
+        placement: if cut.is_some() || short_after_long {
+          Placement::Opening
         } else {
           Placement::Shared
         },
         start: packet.pts(),
         end,
+        ends: cut.is_some(),
       },
     ))
   }
@@ -1081,7 +1093,9 @@ pub(crate) mod tests {
 
   /// **A packet's position is the samples through its end**: a quarter
   /// of its block and of the block before it past the position before
-  /// it — with the durations an encoder states, and with none.
+  /// it — with the durations an encoder states, and with none. A short
+  /// block after a long one opens its page, which FFmpeg's reader times
+  /// from the page before; every other packet shares one.
   #[test]
   fn a_position_is_the_samples_through_the_packets_end() {
     // The blocks, and the samples each packet gives after the one before
@@ -1111,7 +1125,17 @@ pub(crate) mod tests {
         at += duration as i64;
         assert_eq!(placed.position.get(), at as u64, "packet {index}");
         assert_eq!((placed.start, placed.end), (at - duration as i64, at));
-        assert_eq!(placed.placement, Placement::Shared);
+        let opens = index == 3;
+        assert_eq!(
+          placed.placement,
+          if opens {
+            Placement::Opening
+          } else {
+            Placement::Shared
+          },
+          "packet {index}"
+        );
+        assert!(!placed.ends);
         timeline = next;
       }
     }
@@ -1122,7 +1146,10 @@ pub(crate) mod tests {
   /// zero, states the same stream as one that counts it as FFmpeg does.
   /// With no duration stated it is counted as FFmpeg's parser counts it:
   /// a quarter of its block and of the block taken to lie before it —
-  /// the first mode's, or the one a long block's window names.
+  /// the first mode's, or the one a long block's window names. A short
+  /// block after a long first packet that ends at zero is refused: its
+  /// page would follow one that states zero, which FFmpeg's reader takes
+  /// for no time, and it would be timed back as a short block after none.
   #[test]
   fn the_first_packet_ends_where_its_times_say() {
     // A packet of the long block whose window says a long block came
@@ -1143,10 +1170,27 @@ pub(crate) mod tests {
       assert_eq!(placed.position.get(), second as u64);
       let block = if first.data()[0] & 0b10 != 0 { 512 } else { 64 };
       let (_, placed) = timeline
-        .place(&Packet::without_duration(SHORT, second))
+        .place(&Packet::without_duration(LONG, second))
         .expect("the second");
-      assert_eq!(placed.position.get(), second as u64 + block + 64);
+      assert_eq!(placed.position.get(), second as u64 + block + 512);
+      let short = timeline.place(&Packet::without_duration(SHORT, second));
+      if block == 512 && second == 0 {
+        assert_eq!(short, Err(PacketRefusal::VorbisShortBlockAtZero { pts: 0 }));
+      } else {
+        let (_, placed) = short.expect("a short second");
+        assert_eq!(placed.position.get(), second as u64 + block + 64);
+      }
     }
+    // After a long first packet that ends past zero, the short block
+    // opens its page.
+    let (late, _) = timeline()
+      .place(&Packet::new(LONG, 1000, 24))
+      .expect("the first");
+    let (_, placed) = late
+      .place(&Packet::without_duration(SHORT, 1024))
+      .expect("the second");
+    assert_eq!(placed.position.get(), 1024 + 512 + 64);
+    assert_eq!(placed.placement, Placement::Opening);
     // A first packet that ends before the stream's zero has no position.
     assert_eq!(
       timeline().place(&Packet::new(SHORT, -3, 2)),
@@ -1198,8 +1242,11 @@ pub(crate) mod tests {
       .place(&Packet::new(LONG, 0, 100))
       .expect("the last, cut");
     assert_eq!(placed.position.get(), 100);
-    // The stream began at its zero, so the cut shares its page.
-    assert_eq!(placed.placement, Placement::Shared);
+    // A cut packet opens its page and ends the stream there: FFmpeg's
+    // reader cuts only the last page's packets, timed from the page
+    // before.
+    assert_eq!(placed.placement, Placement::Opening);
+    assert!(placed.ends);
     assert_eq!(
       cut.place(&Packet::new(SHORT, 100, 576)),
       Err(PacketRefusal::AfterCut {
@@ -1212,8 +1259,7 @@ pub(crate) mod tests {
       .place(&Packet::new(LONG, 0, 0))
       .expect("the last, cut whole");
     assert_eq!(placed.position.get(), 0);
-    // A stream that began after its zero keeps the cut off the pages
-    // that say so.
+    // So it does in a stream that began after its zero.
     let (late, _) = self::timeline()
       .place(&Packet::new(SHORT, 872, 128))
       .expect("a late start");
@@ -1225,7 +1271,8 @@ pub(crate) mod tests {
       .place(&Packet::new(SHORT, 1128, 28))
       .expect("the last, cut");
     assert_eq!(placed.position.get(), 1156);
-    assert_eq!(placed.placement, Placement::Alone);
+    assert_eq!(placed.placement, Placement::Opening);
+    assert!(placed.ends);
   }
 
   /// **A packet a decoder passes over is refused by name**: one of no

@@ -32,40 +32,53 @@
 //!
 //! [`Muxer::headers`] hands out every track's header pages, as RFC 3533
 //! rules a stream of several (section 4): each track's first page, which
-//! holds its first header packet alone, before any other page, in the
-//! table's order; then the pages of each track's other headers, track by
-//! track, the last of them ended there, so that a track's first packet of
-//! data begins a page.
+//! holds its first header packet alone, before any other page; then the
+//! pages of each track's other headers, track by track, the last of them
+//! ended there, so that a track's first packet of data begins a page.
 //!
-//! **The order of the first pages is the order of the table, and the
-//! order of the table is the caller's to get right.** A reader numbers
-//! the streams by their first pages, so that track `n` of the table reads
-//! back as stream `n`, as from FFmpeg's writer (`ogg_write_header`,
-//! `oggenc.c`), and the muxer does not reorder what it was given. RFC
-//! 3533 leaves the order of the first pages to the mappings, and gives a
-//! video stream's before an audio stream's as what one may rule (section
-//! 4); Xiph's own tools put it so, for what names a file by its first
-//! page. So a caller that muxes video with audio **puts the video track
-//! first in the table**. A table in another order is written as it
-//! stands, and nothing says so.
+//! **The first pages are in the table's order, but a Theora track's come
+//! first**: the Theora specification has a Theora stream's first page
+//! open the group of streams it is muxed with (Appendix A.3.2). The rest
+//! keep the table's order. A reader numbers the streams by their first
+//! pages, and [`Muxer::reader_index`] names the stream it reads each
+//! track as; with no Theora track behind another, track `n` reads back as
+//! stream `n`, as from FFmpeg's writer (`ogg_write_header`, `oggenc.c`).
 //!
 //! After them, a page leaves when its stream finishes it, in the call
-//! that finished it. The muxer holds no page back to sort it among the
-//! other streams' — that queue is what grows with the stream in FFmpeg's
-//! writer — so the order of the streams' pages is the order of the
-//! caller's packets: packets written in the order of their times give
-//! pages in that order, as far as one page's span. A page spans the
-//! duration [`Options::with_page_duration`] sets, a second by default as
-//! in FFmpeg's writer (`oggenc.c` 93–94), and holds
+//! that finished it — or earlier, where the other tracks have gone on
+//! past it. A page held whose last packet ended a page's span before the
+//! packet being written begins — the duration
+//! [`Options::with_page_duration`] sets, a second by default as in
+//! FFmpeg's writer (`oggenc.c` 93–94), or a second where it sets none —
+//! is handed out before that packet's pages. So packets written in the
+//! order of their times give pages in that order as far as one page's
+//! span, whichever tracks stop taking packets, and the muxer holds no
+//! page back but each track's open one: nothing queues, and nothing grows
+//! with the stream. A video track's frame after a gap shares its page
+//! with the frame before it (see [`theora`](crate::mapping::theora#the-page)), so
+//! of video all but the last frame leaves so, and the last stays until
+//! the track has a packet after it or ends: **a caller ends a video track
+//! when its frames end** ([`Muxer::end_track`]), and the frames of the
+//! other tracks keep their order with it. A page holds
 //! [`Options::with_page_bytes`] at most where that is set.
 //!
-//! Each stream's last closed page is held until the stream has something
-//! after it ([`crate::page`]), so that the page which ends a stream is
-//! the page of its last packet. [`Muxer::finish`] ends every track that
-//! [`Muxer::end_track`] has not, in the order of their last packets'
-//! times. An end its mapping rules out — an Opus stream shorter than its
-//! pre-skip, which a reader must not take — is refused by name like a
-//! packet ([`MuxRefusal::TrackEnd`]), and the track stays open.
+//! [`Muxer::finish`] ends every track that [`Muxer::end_track`] has not,
+//! in the order of their last packets' times. A track ends on the page of
+//! its last packet — but where FFmpeg's reader would time that page
+//! otherwise than its position says, it ends on a page of no packet after
+//! it, which RFC 3533 allows (section 4): a video track's, whose last
+//! page the reader times forward a frame at a time from the page before,
+//! where a frame after a gap must be timed back from its page's position;
+//! and a Vorbis or Opus track's whose page held is still its first of
+//! data, which the reader times back from its position, and would time
+//! forward as a last page. A packet cut short ends its track at once, on
+//! its page: only a last page is cut, and only the stream's last packet
+//! is. An end its mapping rules out — an Opus stream shorter than its
+//! pre-skip, which a reader must not take, or the file's first Opus
+//! stream with no packet and a pre-skip, for which opusfile refuses the
+//! file — is refused by name like a packet ([`MuxRefusal::TrackEnd`]),
+//! and the track stays open; so is an end that would leave no track with
+//! a packet ([`MuxRefusal::NothingWritten`]), a file no reader plays.
 //!
 //! # Refusals
 //!
@@ -103,7 +116,7 @@
 //!   the frame shown after it, whatever it states ([`vp8`]).
 //! - **A track that ends with no packet** ([`Uncarried::NoPackets`]): its
 //!   header pages and its last page are written, and they are a stream no
-//!   reader plays.
+//!   reader plays; the file's other streams are read as written.
 //!
 //! Two things are the format's own, of every packet of every stream, and
 //! are not reported track by track. **A packet's presentation time,
@@ -217,7 +230,8 @@ impl Codec<'_> {
       // A track that ends with no packet.
       Self::Opus(_) => (None, 1),
       Self::Vorbis(headers) => (comment(headers.encoder_comment()), 1),
-      Self::Theora(headers) => (comment(headers.encoder_comment()), 1),
+      // And the frames' durations.
+      Self::Theora(headers) => (comment(headers.encoder_comment()), 2),
       Self::Flac(info) => (
         (info.unwritten_bytes() > 0).then_some(Uncarried::FlacBlocks {
           track,
@@ -225,8 +239,8 @@ impl Codec<'_> {
         }),
         1,
       ),
-      // And an invisible frame's times.
-      Self::Vp8(_) => (None, 2),
+      // And an invisible frame's times, and the frames' durations.
+      Self::Vp8(_) => (None, 3),
     }
   }
 
@@ -467,6 +481,13 @@ pub enum MuxRefusal {
     /// What its end was refused for.
     refusal: EndRefusal,
   },
+  /// The end of the last open track, where no track has a packet: a
+  /// stream of headers alone, which opusfile refuses and in which
+  /// FFmpeg's reader finds nothing to read. The tracks are as they were,
+  /// and a packet written to one mends it ([`Muxer::end_track`],
+  /// [`Muxer::finish`]).
+  #[error("no track has a packet: the stream would be headers alone")]
+  NothingWritten,
   /// The packet is one the framing cannot lay.
   #[error("track {track}'s pages: {refusal}")]
   Page {
@@ -510,11 +531,26 @@ pub enum Uncarried {
     /// The track.
     track: usize,
   },
-  /// A track that ended with no packet. Its header pages and its last
-  /// page are written, and no reader has anything of it to play: opusfile
-  /// refuses an Opus stream of a pre-skip and no audio, and FFmpeg's
-  /// reader a file of headers alone. Reported when the track ends
-  /// ([`Muxer::end_track`], [`Muxer::finish`]).
+  /// The durations a Theora or VP8 track's frames state, where one states
+  /// other than a tick: a frame is counted where it is presented, and
+  /// shown until the next frame's time, which is written; FFmpeg's reader
+  /// reads every frame as a tick long, and no page states how long the
+  /// last one lasts ([`theora`], [`vp8`]). Reported once a track, at the
+  /// first such frame written.
+  FrameDurations {
+    /// The track.
+    track: usize,
+  },
+  /// A track that ended with no packet, among others that have one: a
+  /// file of none is refused ([`MuxRefusal::NothingWritten`]). Its
+  /// header pages and its last page are written, and no reader has
+  /// anything of it to play: FFmpeg's reader reads the file's other
+  /// streams, and this one as a stream of no packet; opusfile and
+  /// vorbisfile read the first stream of their codec alone, and read it
+  /// as one of no sample where it is this — but for an Opus stream whose
+  /// header states a pre-skip, which opusfile refuses with the file, and
+  /// whose end is refused there ([`EndRefusal::OpusEmpty`]). Reported
+  /// when the track ends ([`Muxer::end_track`], [`Muxer::finish`]).
   NoPackets {
     /// The track.
     track: usize,
@@ -597,10 +633,16 @@ impl Timeline {
     })
   }
 
-  /// Whether the stream may end where it stands.
-  fn end(&self) -> Result<(), EndRefusal> {
+  /// Whether the stream may end where it stands, `read` whether it is
+  /// the file's first Opus stream: an Opus stream of no packet after it
+  /// is one opusfile does not read, and its end is taken and reported
+  /// ([`EndRefusal::OpusEmpty`], [`Uncarried::NoPackets`]).
+  fn end(&self, read: bool) -> Result<(), EndRefusal> {
     match self {
-      Self::Opus(timeline) => timeline.end(),
+      Self::Opus(timeline) => match timeline.end() {
+        Err(EndRefusal::OpusEmpty { .. }) if !read => Ok(()),
+        end => end,
+      },
       Self::Vorbis(_) | Self::Flac(_) | Self::Theora(_) | Self::Vp8(_) => Ok(()),
     }
   }
@@ -609,6 +651,39 @@ impl Timeline {
   /// rule does not read.
   fn passes_over_times(&self, packet: &Packet<'_>) -> bool {
     matches!(self, Self::Vp8(_)) && matches!(packet.data(), [first, ..] if first & 0x10 == 0)
+  }
+
+  /// Whether `packet` is a frame shown that states a duration other than
+  /// a tick, which no page states ([`Uncarried::FrameDurations`]).
+  fn drops_duration(&self, packet: &Packet<'_>) -> bool {
+    let video = match self {
+      Self::Theora(_) => true,
+      Self::Vp8(_) => !self.passes_over_times(packet),
+      _ => false,
+    };
+    video && packet.duration().is_some_and(|duration| duration != 1)
+  }
+
+  /// Whether the track is video: its pages are timed back from their
+  /// positions after their first packet, which a frame after a gap needs
+  /// the packet before it to be (see [`theora`]).
+  const fn is_video(&self) -> bool {
+    matches!(self, Self::Theora(_) | Self::Vp8(_))
+  }
+
+  /// Whether the track's last packet is to leave on a page of its own
+  /// before a last page of no segments, rather than on the last page:
+  /// FFmpeg's reader times the packets of a last page one after another
+  /// from the page before, and those of any other page back from its
+  /// position. Video's always do — a frame after a gap is timed so — and
+  /// Vorbis's and Opus's where the page held is the stream's first page
+  /// of data, from which the reader learns where the stream begins.
+  const fn ends_apart(&self, first_page_held: bool) -> bool {
+    match self {
+      Self::Theora(_) | Self::Vp8(_) => true,
+      Self::Vorbis(_) | Self::Opus(_) => first_page_held,
+      Self::Flac(_) => false,
+    }
   }
 }
 
@@ -623,14 +698,38 @@ struct Stream {
   header_count: usize,
   /// The time the open page's first packet is presented at.
   page_start: i64,
+  /// The time the last packet began at.
+  last_start: i64,
+  /// The time the packet before the last began at, where there was one:
+  /// of video, no later than the end of all a page held hands out
+  /// without its last frame.
+  previous_start: Option<i64>,
   /// Where the last packet ended, or `None` before any.
   end: Option<i64>,
+  /// The pages the track had handed out when its header pages had left.
+  data_from: u64,
+  /// Whether the track ended with a packet cut short, which ends it.
+  cut: bool,
   /// Whether the report says that an invisible frame's times were passed
   /// over.
   times_reported: bool,
+  /// Whether the report says that a frame's duration was not written.
+  durations_reported: bool,
 }
 
 impl Stream {
+  /// The pages the track's end hands out: the page held and a last page
+  /// of no segments where its last packet leaves apart, or the last page
+  /// alone.
+  fn last_pages(&self) -> u64 {
+    let first_page_held = self.pages.counts().pages == self.data_from;
+    if self.end.is_some() && self.pages.holds() && self.timeline.ends_apart(first_page_held) {
+      2
+    } else {
+      1
+    }
+  }
+
   /// Whether this track's last packet ended before `other`'s: a track of
   /// no packet before any of one.
   fn ended_before(&self, other: &Self) -> bool {
@@ -664,6 +763,10 @@ pub struct Muxer {
   header_bytes: Vec<u8>,
   report: MuxReport,
   page_nanos: u128,
+  /// How long a track's page held may go without a packet after it, by
+  /// another track's packets, before it leaves: a page's span, or a
+  /// second where no span is set.
+  hold_nanos: i128,
   phase: Phase,
 }
 
@@ -783,8 +886,13 @@ impl Muxer {
         headers,
         header_count,
         page_start: 0,
+        last_start: 0,
+        previous_start: None,
         end: None,
+        data_from: 0,
+        cut: false,
         times_reported: false,
+        durations_reported: false,
       });
     }
     debug_assert_eq!(out.at, header_bytes);
@@ -793,6 +901,11 @@ impl Muxer {
       header_bytes: packets,
       report: MuxReport { uncarried },
       page_nanos: options.page_duration.as_nanos(),
+      hold_nanos: match options.page_duration.as_nanos() {
+        0 => 1_000_000_000,
+        // A duration's nanoseconds are within 94 bits.
+        nanos => nanos as i128,
+      },
       phase: Phase::Headers,
     })
   }
@@ -908,16 +1021,21 @@ impl Muxer {
       .place(&packet)
       .map_err(|refusal| MuxRefusal::Packet { track, refusal })?;
     let len = packet.data().len();
-    let page_start = if stream.pages.begins_page(len, placed.placement) {
+    let page_start = if placed.placement == Placement::WithPrevious {
+      // The page begins with the packet before it.
+      stream.last_start
+    } else if stream.pages.begins_page(len, placed.placement) {
       placed.start
     } else {
       stream.page_start
     };
-    let placement = if placed.placement == Placement::Shared
-      && page_nanos > 0
-      && stream.rate.spans(page_start, placed.end, page_nanos)
-    {
-      Placement::Closing
+    // A packet that brings its page to the page duration ends it.
+    let placement = if page_nanos > 0 && stream.rate.spans(page_start, placed.end, page_nanos) {
+      match placed.placement {
+        Placement::Shared => Placement::Closing,
+        Placement::Opening => Placement::Alone,
+        placement => placement,
+      }
     } else {
       placed.placement
     };
@@ -927,12 +1045,21 @@ impl Muxer {
       .map_err(|refusal| MuxRefusal::Page { track, refusal })?;
     // Admitted: only now is anything changed.
     let passed_over = !stream.times_reported && stream.timeline.passes_over_times(&packet);
+    let drops_duration = !stream.durations_reported && stream.timeline.drops_duration(&packet);
     stream.timeline = timeline;
     stream.page_start = page_start;
+    stream.previous_start = stream.end.map(|_| stream.last_start);
+    stream.last_start = placed.start;
     stream.end = Some(placed.end);
+    stream.cut = placed.ends;
+    let at = stream.rate.nanos(placed.start);
     if passed_over {
       stream.times_reported = true;
       self.note(Uncarried::InvisibleFrameTimes { track });
+    }
+    if drops_duration {
+      self.streams[track].durations_reported = true;
+      self.note(Uncarried::FrameDurations { track });
     }
     Ok(Pages::over(
       self,
@@ -940,33 +1067,86 @@ impl Muxer {
         track,
         data: packet.data(),
         laying,
+        step: PacketStep::Release(0),
+        at,
+        ends: placed.ends,
       },
       Phase::Packets,
     ))
   }
 
-  /// Ends `track`, and answers its last page, marked so: the page of its
-  /// last packet, or a page of no segments where that one has left.
+  /// Ends `track`, and answers its last pages: the page held, and a last
+  /// page of no segments after it, where the track's mapping has its last
+  /// packet leave so (see [the module](self), on the end); or else the
+  /// page of its last packet, marked last; or a page of no segments
+  /// where that one has left. A track that a packet cut short ended has
+  /// no page left, and its end answers none.
   ///
   /// An end the track's mapping rules out is refused by name
   /// ([`MuxRefusal::TrackEnd`]) — an Opus stream shorter than its
-  /// pre-skip — and the track stays open. A track that ends with no
-  /// packet is ended, and reported ([`Uncarried::NoPackets`]).
-  pub fn end_track(&mut self, track: usize) -> Result<Page<'_>, MuxRefusal> {
+  /// pre-skip, or the file's first Opus stream with no packet and a
+  /// pre-skip ([`EndRefusal::OpusEmpty`]) — and the track stays open; so
+  /// is the end of the last track open where no track has a packet
+  /// ([`MuxRefusal::NothingWritten`]), judged first. A track that ends
+  /// with no packet among others that have one is ended, and reported
+  /// ([`Uncarried::NoPackets`]).
+  pub fn end_track(&mut self, track: usize) -> Result<Pages<'_, 'static>, MuxRefusal> {
     self.takes_packets()?;
-    let stream = self.stream(track)?;
+    let tracks = self.streams.len();
+    let stream = self
+      .streams
+      .get(track)
+      .ok_or(MuxRefusal::UnknownTrack { track, tracks })?;
+    if stream.cut && stream.pages.is_ended() {
+      return Ok(Pages::over(
+        self,
+        Work::End {
+          track,
+          stage: EndStage::Done,
+        },
+        Phase::Packets,
+      ));
+    }
+    self.stream(track)?;
+    if self.leaves_nothing(track) {
+      return Err(MuxRefusal::NothingWritten);
+    }
+    let read = self.first_opus() == Some(track);
+    let stream = &self.streams[track];
     stream
       .timeline
-      .end()
+      .end(read)
       .map_err(|refusal| MuxRefusal::TrackEnd { track, refusal })?;
     stream
       .pages
-      .seal_last()
+      .judge_end(stream.last_pages())
       .map_err(|refusal| MuxRefusal::Page { track, refusal })?;
-    if stream.end.is_none() {
-      self.note(Uncarried::NoPackets { track });
-    }
-    Ok(self.streams[track].pages.held())
+    Ok(Pages::over(
+      self,
+      Work::End {
+        track,
+        stage: EndStage::Start,
+      },
+      Phase::Packets,
+    ))
+  }
+
+  /// Whether ending `track` leaves every track ended and none with a
+  /// packet.
+  fn leaves_nothing(&self, track: usize) -> bool {
+    self
+      .streams
+      .iter()
+      .enumerate()
+      .all(|(nth, stream)| stream.end.is_none() && (nth == track || stream.pages.is_ended()))
+  }
+
+  /// The file's first Opus track, by the order of the first pages: the
+  /// stream opusfile reads ([`EndRefusal::OpusEmpty`]).
+  fn first_opus(&self) -> Option<usize> {
+    (0..self.streams.len())
+      .map(|nth| self.track_at(nth))
+      .find(|&track| matches!(self.streams[track].timeline, Timeline::Opus(_)))
   }
 
   /// Ends every track still open, and answers their last pages, in the
@@ -978,15 +1158,23 @@ impl Muxer {
   /// ended: see [`Self::end_track`].
   pub fn finish(&mut self) -> Result<Pages<'_, 'static>, MuxRefusal> {
     self.takes_packets()?;
+    if self.streams.iter().all(|stream| stream.end.is_none()) {
+      return Err(MuxRefusal::NothingWritten);
+    }
+    let read = self.first_opus();
     for (track, stream) in self.streams.iter().enumerate() {
       if !stream.pages.is_ended() {
         stream
           .timeline
-          .end()
+          .end(read == Some(track))
           .map_err(|refusal| MuxRefusal::TrackEnd { track, refusal })?;
+        stream
+          .pages
+          .judge_end(stream.last_pages())
+          .map_err(|refusal| MuxRefusal::Page { track, refusal })?;
       }
     }
-    Ok(Pages::over(self, Work::Finish, Phase::Finished))
+    Ok(Pages::over(self, Work::Finish(None), Phase::Finished))
   }
 
   /// Adds an entry to the report, within the capacity [`Self::open`]
@@ -1038,7 +1226,7 @@ impl Muxer {
         };
         continue;
       }
-      let track = cursor.nth;
+      let track = self.track_at(cursor.nth);
       let stream = &mut self.streams[track];
       match &mut cursor.stage {
         Stage::Begin => {
@@ -1079,6 +1267,7 @@ impl Muxer {
             // The track's header pages have left: a data page no packet
             // ends on states no position.
             stream.pages.set_unended_position(None);
+            stream.data_from = stream.pages.counts().pages;
           }
           cursor.nth += 1;
           cursor.packet = usize::from(cursor.rest);
@@ -1088,27 +1277,173 @@ impl Muxer {
     }
   }
 
-  /// Ends the open track whose last packet ended first, and answers it,
-  /// or `None` once every track has ended.
-  fn next_last(&mut self) -> Result<Option<(usize, Handed)>, Cut> {
-    let mut next: Option<usize> = None;
-    for (track, stream) in self.streams.iter().enumerate() {
-      if stream.pages.is_ended() {
-        continue;
-      }
-      if next.is_none_or(|first| stream.ended_before(&self.streams[first])) {
-        next = Some(track);
+  /// The next page of a packet's call: another track's page held too
+  /// long, the packet's own, or the track's last.
+  fn next_of_packet(
+    &mut self,
+    track: usize,
+    data: &[u8],
+    laying: &mut Laying,
+    step: &mut PacketStep,
+    at: i128,
+    ends: bool,
+  ) -> Result<Option<(usize, Handed)>, Cut> {
+    loop {
+      match step {
+        PacketStep::Release(other) => {
+          let nth = *other;
+          if nth == self.streams.len() {
+            *step = PacketStep::Lay;
+            continue;
+          }
+          *other += 1;
+          if nth != track && self.stalls(nth, at) && self.release(nth)? {
+            return Ok(Some((nth, Handed::Held)));
+          }
+        }
+        PacketStep::Lay => {
+          if let Some(handed) = self.streams[track].pages.lay(laying, data) {
+            return Ok(Some((track, handed)));
+          }
+          if !ends {
+            return Ok(None);
+          }
+          // A packet cut short ends its track, on its own page.
+          *step = PacketStep::Ended;
+          self.streams[track].pages.seal_last().map_err(|_| Cut)?;
+          return Ok(Some((track, Handed::Held)));
+        }
+        PacketStep::Ended => return Ok(None),
       }
     }
-    let Some(track) = next else {
-      return Ok(None);
-    };
-    self.streams[track].pages.seal_last().map_err(|_| Cut)?;
-    if self.streams[track].end.is_none() {
-      self.note(Uncarried::NoPackets { track });
-    }
-    Ok(Some((track, Handed::Held)))
   }
+
+  /// Ends the open track whose last packet ended first, a page at a
+  /// time, and answers each page's track, or `None` once every track has
+  /// ended.
+  fn next_last(
+    &mut self,
+    ending: &mut Option<(usize, EndStage)>,
+  ) -> Result<Option<(usize, Handed)>, Cut> {
+    loop {
+      if let Some((track, stage)) = ending {
+        if let Some(handed) = self.next_end(*track, stage)? {
+          return Ok(Some((*track, handed)));
+        }
+        *ending = None;
+      }
+      let mut next: Option<usize> = None;
+      for (track, stream) in self.streams.iter().enumerate() {
+        if stream.pages.is_ended() {
+          continue;
+        }
+        if next.is_none_or(|first| stream.ended_before(&self.streams[first])) {
+          next = Some(track);
+        }
+      }
+      let Some(track) = next else {
+        return Ok(None);
+      };
+      *ending = Some((track, EndStage::Start));
+    }
+  }
+
+  /// Ends `track` a page at a time: the page held, where its last packet
+  /// leaves apart from the last page, then the last page.
+  fn next_end(&mut self, track: usize, stage: &mut EndStage) -> Result<Option<Handed>, Cut> {
+    loop {
+      let stream = &mut self.streams[track];
+      match stage {
+        EndStage::Start => {
+          *stage = EndStage::Last;
+          if stream.last_pages() == 2 {
+            stream.pages.seal_held().map_err(|_| Cut)?;
+            return Ok(Some(Handed::Held));
+          }
+        }
+        EndStage::Last => {
+          *stage = EndStage::Done;
+          stream.pages.seal_last().map_err(|_| Cut)?;
+          if stream.end.is_none() {
+            self.note(Uncarried::NoPackets { track });
+          }
+          return Ok(Some(Handed::Held));
+        }
+        EndStage::Done => return Ok(None),
+      }
+    }
+  }
+
+  /// Whether `track`'s page held has gone without a packet after it for
+  /// as long as a page spans, by a packet that begins `at` nanoseconds
+  /// into the stream: since its last packet's end — or of video, whose
+  /// last frame stays, since the frame before it began, no later than the
+  /// end of what leaves.
+  fn stalls(&self, track: usize, at: i128) -> bool {
+    let stream = &self.streams[track];
+    let since = if stream.timeline.is_video() {
+      stream.previous_start
+    } else {
+      stream.end
+    };
+    !stream.pages.is_ended()
+      && stream.pages.holds()
+      && since.is_some_and(|time| stream.rate.nanos(time).saturating_add(self.hold_nanos) <= at)
+  }
+
+  /// Hands out what `track`'s page held may leave without the packets
+  /// after it: all of it, or — of video, whose frame after a gap shares a
+  /// page with the frame before it — all but its last packet. Answers
+  /// whether a page was.
+  fn release(&mut self, track: usize) -> Result<bool, Cut> {
+    let stream = &mut self.streams[track];
+    if stream.timeline.is_video() {
+      let released = stream.pages.seal_before_last().map_err(|_| Cut)?;
+      if released {
+        stream.page_start = stream.last_start;
+      }
+      Ok(released)
+    } else {
+      stream.pages.seal_held().map_err(|_| Cut)
+    }
+  }
+
+  /// The track the `nth` first page is of: every Theora track's, in the
+  /// table's order, and then every other track's (see [the module](self),
+  /// on the order of the pages).
+  fn track_at(&self, nth: usize) -> usize {
+    let theora = |stream: &Stream| matches!(stream.timeline, Timeline::Theora(_));
+    let first = self
+      .streams
+      .iter()
+      .enumerate()
+      .filter(|(_, stream)| theora(stream));
+    let rest = self
+      .streams
+      .iter()
+      .enumerate()
+      .filter(|(_, stream)| !theora(stream));
+    first.chain(rest).nth(nth).map_or(nth, |(track, _)| track)
+  }
+
+  /// The stream a reader reads `track` as: the place of its first page
+  /// among the streams' first pages, which is the table's place but
+  /// where a Theora track's first page is put first (see [the
+  /// module](self), on the order of the pages).
+  pub fn reader_index(&self, track: usize) -> Option<usize> {
+    (0..self.streams.len()).find(|&nth| self.track_at(nth) == track)
+  }
+}
+
+/// How far a track's end has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndStage {
+  /// The page held is to leave, where the last packet leaves apart.
+  Start,
+  /// The last page is to leave.
+  Last,
+  /// The track has ended.
+  Done,
 }
 
 /// The framing refused in the middle of a call's pages: the stream is cut
@@ -1237,11 +1572,30 @@ enum Work<'p> {
     track: usize,
     data: &'p [u8],
     laying: Laying,
+    step: PacketStep,
+    /// Where the packet begins, in nanoseconds.
+    at: i128,
+    /// Whether the track ends with it.
+    ends: bool,
   },
-  /// The tracks' last pages.
-  Finish,
+  /// One track's last pages.
+  End { track: usize, stage: EndStage },
+  /// The open tracks' last pages, and the track being ended.
+  Finish(Option<(usize, EndStage)>),
   /// Nothing more.
   Done,
+}
+
+/// How far a packet's call has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PacketStep {
+  /// The other tracks' pages held too long, from this track on, leave
+  /// first ([`Muxer::stalls`]).
+  Release(usize),
+  /// The packet is laid.
+  Lay,
+  /// The track's last page has left after it.
+  Ended,
 }
 
 /// The pages a call finished, handed out one at a time
@@ -1280,7 +1634,7 @@ impl Pages<'_, '_> {
     let packet: &[u8] = match &self.work {
       Work::Packet { data, .. } => data,
       Work::Headers(cursor) => &self.muxer.header_bytes[cursor.range.0..cursor.range.1],
-      Work::Finish | Work::Done => &[],
+      Work::End { .. } | Work::Finish(_) | Work::Done => &[],
     };
     Some(self.muxer.streams[track].pages.view(handed, packet))
   }
@@ -1294,13 +1648,14 @@ impl Pages<'_, '_> {
         track,
         data,
         laying,
-      } => Ok(
-        muxer.streams[*track]
-          .pages
-          .lay(laying, data)
-          .map(|handed| (*track, handed)),
-      ),
-      Work::Finish => muxer.next_last(),
+        step,
+        at,
+        ends,
+      } => muxer.next_of_packet(*track, data, laying, step, *at, *ends),
+      Work::End { track, stage } => muxer
+        .next_end(*track, stage)
+        .map(|handed| handed.map(|handed| (*track, handed))),
+      Work::Finish(ending) => muxer.next_last(ending),
       Work::Done => return None,
     };
     match handed {
@@ -1320,7 +1675,8 @@ impl fmt::Debug for Pages<'_, '_> {
     let work = match &self.work {
       Work::Headers(_) => "headers",
       Work::Packet { .. } => "packet",
-      Work::Finish => "finish",
+      Work::End { .. } => "end",
+      Work::Finish(_) => "finish",
       Work::Done => "done",
     };
     f.debug_struct("Pages")

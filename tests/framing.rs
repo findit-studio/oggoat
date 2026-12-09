@@ -6,15 +6,19 @@ mod support;
 
 use oggoat::page::{
   BODY_BYTES_MAX, BUFFER_BYTES_MIN, Counts, GranulePosition, HEADER_BYTES, LogicalStream,
-  PAGE_BYTES_MAX, Page, PageRefusal, Pages, Placement, SEGMENTS_MAX, SINGLE_PAGE_PACKET_BYTES_MAX,
-  Serial,
+  PAGE_BYTES_MAX, Page, PageBuffer, PageRefusal, Pages, Placement, SEGMENTS_MAX,
+  SINGLE_PAGE_PACKET_BYTES_MAX, Serial,
 };
 use proptest::prelude::*;
 use support::{NO_POSITION, RawStream, noise, read_with_ogg_crate};
 
 const SERIAL: Serial = Serial::new(0x0660_A751);
 
-type Stream = LogicalStream<Vec<u8>>;
+/// A stream over a whole page's buffer, an array: a stream's buffer is
+/// an array, a slice, or — with `alloc` — a boxed slice or a vector
+/// ([`PageBuffer`]), and these laws hold of the framing without `alloc`
+/// too.
+type Stream = LogicalStream<[u8; BODY_BYTES_MAX]>;
 
 fn position(value: u64) -> GranulePosition {
   GranulePosition::new(value).expect("a position")
@@ -29,7 +33,7 @@ fn take(page: Page<'_>, out: &mut Vec<u8>) {
 }
 
 /// Writes every page `pages` hands out, and answers how many they were.
-fn drain<B: AsRef<[u8]> + AsMut<[u8]>>(mut pages: Pages<'_, '_, B>, out: &mut Vec<u8>) -> usize {
+fn drain<B: PageBuffer>(mut pages: Pages<'_, '_, B>, out: &mut Vec<u8>) -> usize {
   let mut count = 0;
   while let Some(page) = pages.next() {
     take(page, out);
@@ -39,8 +43,8 @@ fn drain<B: AsRef<[u8]> + AsMut<[u8]>>(mut pages: Pages<'_, '_, B>, out: &mut Ve
 }
 
 /// Lays `packet`, and answers the pages that left.
-fn push(
-  stream: &mut Stream,
+fn push<B: PageBuffer>(
+  stream: &mut LogicalStream<B>,
   packet: &[u8],
   at: u64,
   placement: Placement,
@@ -53,7 +57,7 @@ fn push(
 }
 
 /// Hands out the page held, and answers whether one was.
-fn flush(stream: &mut Stream, out: &mut Vec<u8>) -> bool {
+fn flush<B: PageBuffer>(stream: &mut LogicalStream<B>, out: &mut Vec<u8>) -> bool {
   match stream.flush().expect("a live stream") {
     Some(page) => {
       take(page, out);
@@ -63,20 +67,20 @@ fn flush(stream: &mut Stream, out: &mut Vec<u8>) -> bool {
   }
 }
 
-fn finish(stream: &mut Stream, out: &mut Vec<u8>) {
+fn finish<B: PageBuffer>(stream: &mut LogicalStream<B>, out: &mut Vec<u8>) {
   take(stream.finish().expect("a live stream"), out);
 }
 
-/// A stream over a buffer of `bytes`, its first packet laid.
-fn opened_over(bytes: usize, out: &mut Vec<u8>) -> Stream {
-  let mut stream = LogicalStream::new(SERIAL, vec![0; bytes]).expect("a buffer");
+/// A stream over `buffer`, its first packet laid.
+fn opened_over<B: PageBuffer>(buffer: B, out: &mut Vec<u8>) -> LogicalStream<B> {
+  let mut stream = LogicalStream::new(SERIAL, buffer).expect("a buffer");
   assert_eq!(push(&mut stream, b"first", 0, Placement::Shared, out), 0);
   stream
 }
 
 /// A stream over a whole page's buffer, its first packet laid.
 fn opened(out: &mut Vec<u8>) -> Stream {
-  opened_over(BODY_BYTES_MAX, out)
+  opened_over([0; BODY_BYTES_MAX], out)
 }
 
 /// The one stream of `bytes`, by both readers.
@@ -172,7 +176,7 @@ fn the_first_packet_stands_alone_on_the_first_page() {
   assert_eq!(read.pages[0].granule, 0);
   assert_eq!(read.pages[1].segments, [6, 5]);
 
-  let mut fresh = LogicalStream::new(SERIAL, vec![0; BODY_BYTES_MAX]).expect("a buffer");
+  let mut fresh = LogicalStream::new(SERIAL, [0u8; BODY_BYTES_MAX]).expect("a buffer");
   // Refused before a byte of it is read.
   let too_large = vec![0u8; SINGLE_PAGE_PACKET_BYTES_MAX + 1];
   assert_eq!(
@@ -203,7 +207,7 @@ fn the_first_packet_stands_alone_on_the_first_page() {
   }
 
   // Over a smaller buffer the first page holds what the buffer does.
-  let mut small = LogicalStream::new(SERIAL, vec![0; 300]).expect("a buffer");
+  let mut small = LogicalStream::new(SERIAL, [0u8; 300]).expect("a buffer");
   assert_eq!(
     small
       .push(&too_large[..301], GranulePosition::ZERO, Placement::Shared)
@@ -316,7 +320,8 @@ fn a_whole_page_of_a_packet_is_the_packets_own_bytes() {
   let packet = noise(3 * BODY_BYTES_MAX + 100, 9);
   for buffer in [BUFFER_BYTES_MIN, 1000, BODY_BYTES_MAX] {
     let mut out = Vec::new();
-    let mut stream = opened_over(buffer, &mut out);
+    let mut bytes = vec![0; buffer];
+    let mut stream = opened_over(&mut bytes[..], &mut out);
     let mut pages = stream
       .push(&packet, position(1), Placement::Shared)
       .expect("a packet");
@@ -457,7 +462,7 @@ fn pages_left_unread_fail_the_stream() {
   // Over a buffer of one segment, three segments are three pages.
   let packet = noise(3 * BUFFER_BYTES_MIN, 4);
   let mut out = Vec::new();
-  let mut stream = opened_over(BUFFER_BYTES_MIN, &mut out);
+  let mut stream = opened_over([0u8; BUFFER_BYTES_MIN], &mut out);
   let mut pages = stream
     .push(&packet, position(1), Placement::Shared)
     .expect("a packet");
@@ -480,7 +485,7 @@ fn pages_left_unread_fail_the_stream() {
   // Forgotten, where no destructor runs, they fail it all the same: the
   // stream is failed from the moment a packet is taken, and mended by
   // the reading of its last page.
-  let mut stream = opened_over(BUFFER_BYTES_MIN, &mut out);
+  let mut stream = opened_over([0u8; BUFFER_BYTES_MIN], &mut out);
   let mut pages = stream
     .push(&packet, position(1), Placement::Shared)
     .expect("a packet");
@@ -498,7 +503,7 @@ fn pages_left_unread_fail_the_stream() {
   std::mem::forget(stream.push(b"unread", position(1), Placement::Shared));
   assert_eq!(stream.finish().map(|_| ()), Err(PageRefusal::Failed));
   // Read to the last and then forgotten, they leave it live.
-  let mut stream = opened_over(BUFFER_BYTES_MIN, &mut out);
+  let mut stream = opened_over([0u8; BUFFER_BYTES_MIN], &mut out);
   let mut pages = stream
     .push(&packet, position(1), Placement::Shared)
     .expect("a packet");
@@ -521,6 +526,38 @@ fn pages_left_unread_fail_the_stream() {
   );
   assert_eq!(stream.flush().map(|_| ()), Err(PageRefusal::Ended));
   assert_eq!(stream.finish().map(|_| ()), Err(PageRefusal::Ended));
+}
+
+/// **Every kind of page buffer lays the same pages**: an array, a mutable
+/// slice, a boxed slice and a vector of the same length, each its bytes
+/// in one place — the only buffers the stream takes ([`PageBuffer`]: a
+/// type of the caller's own, whose two views of its bytes could differ,
+/// does not compile, as its documentation shows).
+#[test]
+fn every_kind_of_page_buffer_lays_the_same_pages() {
+  const BYTES: usize = 1000;
+  fn laid<B: PageBuffer>(buffer: B) -> Vec<u8> {
+    let mut stream = LogicalStream::new(SERIAL, buffer).expect("a buffer");
+    let mut out = Vec::new();
+    for (index, len) in [5usize, 700, 2000, 254, 0].into_iter().enumerate() {
+      let packet = noise(len, index as u64);
+      let pages = stream
+        .push(&packet, position(index as u64), Placement::Shared)
+        .expect("a packet");
+      drain(pages, &mut out);
+    }
+    take(stream.finish().expect("an end"), &mut out);
+    out
+  }
+  let array = laid([0u8; BYTES]);
+  let mut slice = [0u8; BYTES];
+  assert_eq!(laid(&mut slice[..]), array);
+  #[cfg(feature = "alloc")]
+  {
+    assert_eq!(laid(vec![0u8; BYTES].into_boxed_slice()), array);
+    assert_eq!(laid(vec![0u8; BYTES]), array);
+  }
+  assert_eq!(read_back(&array).packets.len(), 5);
 }
 
 /// **A smaller buffer makes smaller pages, and the same stream**: the
@@ -598,11 +635,111 @@ fn a_packets_placement_is_kept() {
   assert_eq!(on_pages, [1, 3, 1, 1, 2]);
 }
 
+/// **A packet placed with the one before it shares that one's page**: the
+/// page held is ended before the packet before it, which begins the next
+/// page beside it — whole where the two fit a page, or else by its last
+/// lacing value, the page before ending inside it — and above the
+/// placement and the target that would have closed the page after it.
+/// Where nothing is held to join, or the two cannot share a page, it is
+/// refused by name and nothing is written.
+#[test]
+fn a_packet_placed_with_the_one_before_shares_its_page() {
+  let mut out = Vec::new();
+  let mut stream = LogicalStream::new(SERIAL, [0u8; BODY_BYTES_MAX])
+    .expect("a buffer")
+    .with_page_target(1);
+  // The first packet has its page to itself.
+  push(&mut stream, b"first", 0, Placement::Shared, &mut out);
+  assert_eq!(
+    stream
+      .push(b"x", position(1), Placement::WithPrevious)
+      .map(|_| ()),
+    Err(PageRefusal::NoPacketToJoin)
+  );
+  // A target of a byte closes every page after its packet, and a packet
+  // alone closes its own; the packet after it joins it all the same.
+  push(&mut stream, b"a", 1, Placement::Alone, &mut out);
+  push(&mut stream, b"b", 2, Placement::WithPrevious, &mut out);
+  push(&mut stream, b"c", 3, Placement::Shared, &mut out);
+  assert!(flush(&mut stream, &mut out));
+  assert_eq!(
+    stream
+      .push(b"x", position(4), Placement::WithPrevious)
+      .map(|_| ()),
+    Err(PageRefusal::NoPacketToJoin)
+  );
+  finish(&mut stream, &mut out);
+  let read = read_back(&out);
+  assert_eq!(read.data(), [&b"first"[..], b"a", b"b", b"c"]);
+  let segments: Vec<usize> = read.pages.iter().map(|page| page.segments.len()).collect();
+  assert_eq!(segments, [1, 2, 1, 0]);
+
+  let mut out = Vec::new();
+  let mut stream = opened(&mut out);
+  // Two packets share a page; the second is carried to the next with
+  // the packet that joins it, and the page before states the first.
+  push(&mut stream, b"d", 10, Placement::Opening, &mut out);
+  push(&mut stream, b"e", 11, Placement::Shared, &mut out);
+  assert_eq!(
+    push(&mut stream, b"f", 12, Placement::WithPrevious, &mut out),
+    1
+  );
+  assert_eq!(
+    stream
+      .push(b"x", position(12), Placement::WithPrevious)
+      .map(|_| ()),
+    Err(PageRefusal::JoinAfterJoin)
+  );
+  // One that does not fit beside the whole of the packet before it
+  // takes that one's last lacing value with it, and the page before
+  // ends inside that packet.
+  let long = noise(254 * 255 + 7, 1);
+  push(&mut stream, &long, 13, Placement::Shared, &mut out);
+  // One that does not fit beside that lacing value is refused: it would
+  // need every lacing value of the page.
+  let too_long = noise(254 * 255, 3);
+  let before = out.len();
+  assert_eq!(
+    stream
+      .push(&too_long, position(14), Placement::WithPrevious)
+      .map(|_| ()),
+    Err(PageRefusal::JoinTooLarge {
+      bytes: 254 * 255,
+      most: 253 * 255 + 254
+    })
+  );
+  assert_eq!(out.len(), before);
+  let joining = noise(200 * 255, 2);
+  assert_eq!(
+    push(&mut stream, &joining, 14, Placement::WithPrevious, &mut out),
+    1
+  );
+  finish(&mut stream, &mut out);
+  let read = read_back(&out);
+  assert_eq!(
+    read.data(),
+    [&b"first"[..], b"d", b"e", b"f", &long, &joining]
+  );
+  let segments: Vec<usize> = read.pages.iter().map(|page| page.segments.len()).collect();
+  let granules: Vec<u64> = read.pages.iter().map(|page| page.granule).collect();
+  // The first page; "d", the page split before "e"; "e" and "f"; the
+  // long packet but its last lacing value, which no packet ends on; that
+  // value and the packet that joined it, the last page.
+  assert_eq!(segments, [1, 1, 2, 254, 1 + 201]);
+  assert_eq!(granules, [0, 10, 12, NO_POSITION, 14]);
+  assert!(read.pages[4].is_continued() && read.pages[4].is_last());
+  assert_eq!(
+    (read.packets[4].first_page, read.packets[4].last_page),
+    (3, 4)
+  );
+  assert_eq!(read.packets[5].first_page, 4);
+}
+
 /// **A page target closes a page after the packet that reaches it**, and
 /// never inside one.
 #[test]
 fn a_page_target_closes_the_page_after_the_packet_that_reaches_it() {
-  let mut stream = LogicalStream::new(SERIAL, vec![0; BODY_BYTES_MAX])
+  let mut stream = LogicalStream::new(SERIAL, [0u8; BODY_BYTES_MAX])
     .expect("a buffer")
     .with_page_target(1000);
   let mut out = Vec::new();
@@ -667,7 +804,11 @@ fn a_page_no_packet_ends_on_states_what_it_is_set_to() {
     granules,
     [0, 0, 0, 0, NO_POSITION, NO_POSITION, 7],
     "{:?}",
-    read.pages.iter().map(|page| page.completed()).collect::<Vec<_>>()
+    read
+      .pages
+      .iter()
+      .map(|page| page.completed())
+      .collect::<Vec<_>>()
   );
 }
 
@@ -703,6 +844,8 @@ fn placement() -> impl Strategy<Value = Placement> {
     6 => Just(Placement::Shared),
     1 => Just(Placement::Closing),
     1 => Just(Placement::Alone),
+    1 => Just(Placement::Opening),
+    2 => Just(Placement::WithPrevious),
   ]
 }
 
@@ -724,6 +867,33 @@ struct Written {
   after_flush: bool,
 }
 
+/// The refusal a packet of `len` bytes placed with the one before it
+/// (`previous`) meets, if any: none is held to join where that one is
+/// the stream's first or a flush handed it out, it was itself placed
+/// with the one before it, or the two do not fit a page with it reduced
+/// to its last lacing value.
+fn join_refusal(
+  previous: &Written,
+  first: bool,
+  flushed: bool,
+  len: usize,
+  capacity: usize,
+) -> Option<PageRefusal> {
+  if first || flushed {
+    return Some(PageRefusal::NoPacketToJoin);
+  }
+  if previous.placement == Placement::WithPrevious {
+    return Some(PageRefusal::JoinAfterJoin);
+  }
+  let previous_len = previous.data.len();
+  let last = previous_len % 255;
+  let fits = len / 255 < SEGMENTS_MAX - 1 && len <= capacity - last;
+  (!fits).then(|| PageRefusal::JoinTooLarge {
+    bytes: len,
+    most: ((SEGMENTS_MAX - 2) * 255 + 254).min(capacity - last),
+  })
+}
+
 proptest! {
   #![proptest_config(ProptestConfig::with_cases(if cfg!(miri) { 2 } else { 96 }))]
 
@@ -732,7 +902,10 @@ proptest! {
   /// refused packets among them — the bytes, the order, and each page's
   /// position, by both readers; and the pages keep every rule of the
   /// module: no packet continued that a page could hold, placements
-  /// kept, the target kept, the counts true, the end marked.
+  /// kept, the target kept, the counts true, the end marked. A packet
+  /// placed with the one before it shares a page with that one's end,
+  /// which begins the page, above every other rule; where it cannot, it
+  /// is refused by name and nothing is written.
   #[test]
   #[cfg_attr(miri, ignore = "the lengths this draws take Miri hours")]
   fn whatever_is_written_reads_back_as_written(
@@ -742,7 +915,8 @@ proptest! {
     target in prop_oneof![Just(usize::MAX), Just(1usize), Just(300), Just(5000)],
   ) {
     let first = first.min(buffer);
-    let mut stream = LogicalStream::new(SERIAL, vec![0; buffer])
+    let mut bytes = vec![0; buffer];
+    let mut stream = LogicalStream::new(SERIAL, &mut bytes[..])
       .expect("a buffer")
       .with_page_target(target);
     let mut out = Vec::new();
@@ -758,8 +932,19 @@ proptest! {
     for (index, op) in ops.into_iter().enumerate() {
       match op {
         Op::Push { len, step, placement } => {
-          last += step;
+          let at = last + step;
           let data = noise(len, index as u64 + 1);
+          if placement == Placement::WithPrevious {
+            let previous = written.len() - 1;
+            let capacity = buffer.min(BODY_BYTES_MAX);
+            if let Some(refusal) = join_refusal(&written[previous], previous == 0, flushed, len, capacity) {
+              let before = out.len();
+              prop_assert_eq!(stream.push(&data, position(at), placement).map(|_| ()), Err(refusal));
+              prop_assert_eq!(out.len(), before);
+              continue;
+            }
+          }
+          last = at;
           push(&mut stream, &data, last, placement, &mut out);
           written.push(Written { data, position: last, placement, after_flush: flushed });
           flushed = false;
@@ -804,21 +989,45 @@ proptest! {
         .rfind(|(other, _)| other.last_page == read_packet.last_page)
         .map(|(_, written)| written.position);
       prop_assert_eq!(Some(read_packet.granule), last_on_page, "packet {}", index);
-      // A packet is continued only where a page could not hold it.
-      if read_packet.first_page != read_packet.last_page {
+      // The packet after this one is placed with it, above its own
+      // placement.
+      let joined = written.get(index + 1).is_some_and(|next| next.placement == Placement::WithPrevious);
+      // A packet is continued only where a page could not hold it, or
+      // where the packet after it joins its end.
+      if read_packet.first_page != read_packet.last_page && !joined {
         prop_assert!(read_packet.begins_page, "packet {} continued from a shared page", index);
       }
       match packet.placement {
         Placement::Shared => {}
-        Placement::Closing => prop_assert!(read_packet.ends_page, "packet {}", index),
-        Placement::Alone => prop_assert!(read_packet.begins_page && read_packet.ends_page, "packet {}", index),
+        Placement::Closing => prop_assert!(read_packet.ends_page || joined, "packet {}", index),
+        Placement::Alone => {
+          prop_assert!(read_packet.begins_page && (read_packet.ends_page || joined), "packet {}", index);
+        }
+        Placement::Opening => prop_assert!(read_packet.begins_page, "packet {}", index),
+        Placement::WithPrevious => {
+          let previous = &read.packets[index - 1];
+          prop_assert_eq!(previous.last_page, read_packet.first_page, "packet {}", index);
+          prop_assert_eq!(read_packet.first_page, read_packet.last_page, "packet {}", index);
+          prop_assert!(previous.first_page != previous.last_page || previous.begins_page, "packet {}", index);
+        }
       }
       if packet.after_flush {
         prop_assert!(read_packet.begins_page, "packet {} after a flush", index);
       }
     }
-    // The target: no packet lies after one that brought its page to it.
-    for page in &read.pages {
+    // The target: no packet lies after one that brought its page to it,
+    // but one placed with the packet before it.
+    let joined_pages: Vec<usize> = read
+      .packets
+      .iter()
+      .zip(&written)
+      .filter(|(_, packet)| packet.placement == Placement::WithPrevious)
+      .map(|(packet, _)| packet.first_page)
+      .collect();
+    for (number, page) in read.pages.iter().enumerate() {
+      if joined_pages.contains(&number) {
+        continue;
+      }
       let mut body = 0usize;
       for (segment, &value) in page.segments.iter().enumerate() {
         body += usize::from(value);
@@ -841,7 +1050,7 @@ proptest! {
     ends in prop::collection::vec(0usize..4, 0..4),
   ) {
     let mut streams: Vec<Stream> = (0..count)
-      .map(|index| LogicalStream::new(Serial::new(1000 + index as u32), vec![0; BODY_BYTES_MAX]).expect("a buffer"))
+      .map(|index| LogicalStream::new(Serial::new(1000 + index as u32), [0u8; BODY_BYTES_MAX]).expect("a buffer"))
       .collect();
     let mut written: Vec<Vec<(Vec<u8>, u64)>> = vec![Vec::new(); count];
     let mut out = Vec::new();
@@ -859,7 +1068,15 @@ proptest! {
       }
       let at = written[index].len() as u64 * 100;
       let data = noise(len, 100 + seed as u64);
-      push(&mut streams[index], &data, at, placement, &mut out);
+      match streams[index].push(&data, position(at), placement) {
+        Ok(pages) => {
+          drain(pages, &mut out);
+        }
+        // Where the packet before it was the first, placed with the one
+        // before it, or too long to share a page with it.
+        Err(PageRefusal::NoPacketToJoin | PageRefusal::JoinAfterJoin | PageRefusal::JoinTooLarge { .. }) => continue,
+        Err(refusal) => panic!("{refusal}"),
+      }
       written[index].push((data, at));
       // Some streams end before the others.
       if ends.contains(&index) && written[index].len() == 4 {

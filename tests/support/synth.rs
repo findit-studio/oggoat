@@ -1,14 +1,15 @@
 //! Headers and packets made by hand, each field from its specification:
 //! what the multiplexer's laws write where no encoder is at hand.
 
-/// An `OpusHead` of mapping family 0 (RFC 7845, section 5.1).
+/// An `OpusHead` of mapping family 0 (RFC 7845, section 5.1), its
+/// output gain −5.5 dB: no field is zero for a writer to leave so.
 pub fn opus_head(channels: u8, pre_skip: u16) -> Vec<u8> {
   let mut head = b"OpusHead".to_vec();
   head.push(1);
   head.push(channels);
   head.extend_from_slice(&pre_skip.to_le_bytes());
   head.extend_from_slice(&48_000u32.to_le_bytes());
-  head.extend_from_slice(&0i16.to_le_bytes());
+  head.extend_from_slice(&(-1408i16).to_le_bytes());
   head.push(0);
   head
 }
@@ -205,7 +206,9 @@ pub fn flac_streaminfo(channels: u8, sample_rate: u32, bits: u8) -> Vec<u8> {
   let packed =
     u64::from(sample_rate) << 44 | u64::from(channels - 1) << 41 | u64::from(bits - 1) << 36;
   block.extend_from_slice(&packed.to_be_bytes());
-  block.extend_from_slice(&[0; 16]);
+  // The digest of the samples (section 8.2): set, as an encoder that
+  // knew them sets it, so that a writer that cleared it shows.
+  block.extend((1..=16u8).map(|byte| byte.wrapping_mul(37)));
   assert_eq!(block.len(), 34);
   block
 }

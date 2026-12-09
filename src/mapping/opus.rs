@@ -56,6 +56,13 @@
 //! and the end of a stream that has not reached it
 //! ([`Timeline::end`], [`EndRefusal::OpusBelowPreSkip`]).
 //!
+//! A stream of no packet holds no sample, and its end is refused where
+//! its header states a pre-skip ([`EndRefusal::OpusEmpty`]): opusfile
+//! refuses a file whose first Opus stream ends so (`opusfile.c` 851–858),
+//! though it takes one whose pre-skip is zero, as a stream of no sample.
+//! A muxer refuses that end for the file's first Opus stream alone, the
+//! one opusfile reads (see [`EndRefusal::OpusEmpty`]).
+//!
 //! A reader takes a first page whose position is below the samples it
 //! holds for a stream that begins at zero and is cut at its end (section
 //! 4.5), so a stream that begins later cannot state a cut on that page:
@@ -302,22 +309,26 @@ impl Timeline {
         },
         start: packet.pts(),
         end: end_of(packet.pts(), duration).ok_or(unrepresentable)?,
+        ends: cut,
       },
     ))
   }
 
   /// Whether the stream may end where it stands: it holds its pre-skip
-  /// of samples at least, or no packet at all (see [the module](self)).
+  /// of samples at least (see [the module](self)).
   pub const fn end(&self) -> Result<(), EndRefusal> {
-    if let Some((start, last)) = self.span
-      && last - start < self.pre_skip as u64
-    {
-      return Err(EndRefusal::OpusBelowPreSkip {
-        samples: last - start,
+    match self.span {
+      Some((start, last)) if last - start < self.pre_skip as u64 => {
+        Err(EndRefusal::OpusBelowPreSkip {
+          samples: last - start,
+          pre_skip: self.pre_skip,
+        })
+      }
+      None if self.pre_skip > 0 => Err(EndRefusal::OpusEmpty {
         pre_skip: self.pre_skip,
-      });
+      }),
+      _ => Ok(()),
     }
-    Ok(())
   }
 }
 
@@ -598,13 +609,14 @@ mod tests {
   /// **A stream does not end below its pre-skip** (RFC 7845, section
   /// 4.5): a first packet cut below it is refused by name, and so is a
   /// later one, and the end of a stream of whole packets that has not
-  /// reached it — at the pre-skip exactly each is taken, and a stream of
-  /// no packet ends as it is.
+  /// reached it, or of no packet — at the pre-skip exactly each is
+  /// taken, and a stream of no packet whose pre-skip is zero ends as it
+  /// is.
   #[test]
   fn a_stream_does_not_end_below_its_pre_skip() {
     let bytes = head(1, 0, 312);
     let fresh = Head::parse(&bytes).expect("a head").timeline();
-    assert_eq!(fresh.end(), Ok(()));
+    assert_eq!(fresh.end(), Err(EndRefusal::OpusEmpty { pre_skip: 312 }));
     assert_eq!(
       fresh.place(&Packet::new(FRAME_20, -312, 100)),
       Err(PacketRefusal::OpusBelowPreSkip {
@@ -628,6 +640,14 @@ mod tests {
     // Whole packets, and a pre-skip that spans four of them.
     let bytes = head(1, 0, 3840);
     let mut timeline = Head::parse(&bytes).expect("a head").timeline();
+    // No packet: more to skip than the stream holds, but for a pre-skip
+    // of zero.
+    assert_eq!(
+      timeline.end(),
+      Err(EndRefusal::OpusEmpty { pre_skip: 3840 })
+    );
+    let none = head(1, 0, 0);
+    assert_eq!(Head::parse(&none).expect("a head").timeline().end(), Ok(()));
     for index in 0..3i64 {
       timeline = timeline
         .place(&Packet::new(FRAME_20, -3840 + 960 * index, 960))

@@ -249,15 +249,21 @@ impl Timeline {
     {
       return Err(PacketRefusal::DurationDisagrees { stated, samples });
     }
-    if let Some(last) = self.last {
-      follows(last, packet.pts())?;
+    match self.last {
+      Some(last) => follows(last, packet.pts())?,
+      // FFmpeg's reader times a FLAC stream's first frame at zero, and
+      // the frames after it on its page one after the other from there,
+      // whatever the page states: a stream that begins elsewhere is read
+      // as one that begins at zero.
+      None if packet.pts() != 0 => {
+        return Err(PacketRefusal::FlacStartsElsewhere { pts: packet.pts() });
+      }
+      None => {}
     }
     let unrepresentable = PacketRefusal::Unrepresentable {
       pts: packet.pts(),
       duration: samples,
     };
-    // A frame's first sample is no earlier than the stream's first.
-    position_of(packet.pts(), 0).ok_or(unrepresentable)?;
     let end = end_of(packet.pts(), samples).ok_or(unrepresentable)?;
     let position = position_of(end, 0).ok_or(unrepresentable)?;
     Ok((
@@ -267,6 +273,7 @@ impl Timeline {
         placement: Placement::Shared,
         start: packet.pts(),
         end,
+        ends: false,
       },
     ))
   }
@@ -583,8 +590,10 @@ pub(crate) mod tests {
 
   /// **Times a frame's header contradicts are refused by name**: a
   /// duration that is not its block size — one of zero among them, which
-  /// states a frame of no sample — a frame presented after the last one's
-  /// end or before it, and one before the stream's zero.
+  /// states a frame of no sample — a first frame presented anywhere but
+  /// the stream's zero, which FFmpeg's reader would time at zero, a
+  /// frame presented after the last one's end or before it, and one
+  /// that would end past the clock's end.
   #[test]
   fn times_a_frames_header_contradicts_are_refused() {
     let fresh = StreamInfo::from_extradata(&streaminfo(2, 44_100))
@@ -600,46 +609,51 @@ pub(crate) mod tests {
         })
       );
     }
+    for pts in [-1, 1000, i64::MAX - 4608] {
+      assert_eq!(
+        fresh.place(&Packet::without_duration(&frame, pts)),
+        Err(PacketRefusal::FlacStartsElsewhere { pts })
+      );
+    }
+    let far = Timeline {
+      last: Some(i64::MAX - 4607),
+    };
     assert_eq!(
-      fresh.place(&Packet::without_duration(&frame, -1)),
-      Err(PacketRefusal::Unrepresentable {
-        pts: -1,
-        duration: 4608
-      })
-    );
-    assert_eq!(
-      fresh.place(&Packet::without_duration(&frame, i64::MAX - 4607)),
+      far.place(&Packet::without_duration(&frame, i64::MAX - 4607)),
       Err(PacketRefusal::Unrepresentable {
         pts: i64::MAX - 4607,
         duration: 4608
       })
     );
+    let far = Timeline {
+      last: Some(i64::MAX - 4608),
+    };
     assert_eq!(
-      fresh
+      far
         .place(&Packet::without_duration(&frame, i64::MAX - 4608))
         .map(|(_, placed)| placed.position.get()),
       Ok(i64::MAX as u64)
     );
     let (timeline, _) = fresh
-      .place(&Packet::new(&frame, 1000, 4608))
-      .expect("a late start");
+      .place(&Packet::new(&frame, 0, 4608))
+      .expect("the first");
     assert_eq!(
-      timeline.place(&Packet::new(&frame, 5609, 4608)),
+      timeline.place(&Packet::new(&frame, 4609, 4608)),
       Err(PacketRefusal::Gap {
-        expected: 5608,
-        offered: 5609
+        expected: 4608,
+        offered: 4609
       })
     );
     assert_eq!(
-      timeline.place(&Packet::without_duration(&frame, 5607)),
+      timeline.place(&Packet::without_duration(&frame, 4607)),
       Err(PacketRefusal::Overlap {
-        expected: 5608,
-        offered: 5607
+        expected: 4608,
+        offered: 4607
       })
     );
     assert!(
       timeline
-        .place(&Packet::without_duration(&frame, 5608))
+        .place(&Packet::without_duration(&frame, 4608))
         .is_ok()
     );
   }

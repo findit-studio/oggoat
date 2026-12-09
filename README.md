@@ -24,7 +24,7 @@ A pure-Rust Ogg container writer: sans-I/O, constant memory, fallible allocation
 | module | what it is | it needs |
 |---|---|---|
 | `crc` | the page checksum, by carry-less multiplication where the processor has it | `core` |
-| `page` | the framing: one logical stream's packets laid into pages, in a buffer the caller gives | `core` |
+| `page` | the framing: one logical stream's packets laid into pages, in a buffer the caller gives (an array, a slice, a boxed slice or a vector: `page::PageBuffer`) | `core` |
 | `comment` | the comment header, metadata and chapters, encoded into a buffer the caller gives | `core` |
 | `mapping` | each codec's header packets and granule position rule: Opus, Vorbis, FLAC, Theora, VP8 | `core` |
 | `mux` | the multiplexer: several streams, each packet placed by its mapping; allocates once, at open | `alloc` |
@@ -87,14 +87,15 @@ while let Some(page) = pages.next() {
 - **Constant memory.** A muxer allocates a page buffer a track, one buffer for the header packets, its table and its report, at open, sized once. A packet allocates nothing, whatever its size: a page's worth of a large packet is handed out as the packet's own bytes, uncopied.
 - **Fallible allocation.** Each allocation is asked for with `try_reserve_exact`, and its failure is `MuxOpenError::OutOfMemory`, not a panic and not an abort.
 - **Positions made of the packets.** A granule position is what a reader seeks and trims by, so it is made of what the packet's own bytes say: an Opus packet's samples from its first byte, a FLAC frame's from its header, a Vorbis packet's from its mode and the setup header's block sizes, a video frame's kind from its first byte. A duration the caller states is held to them; a packet that states none (`Packet::without_duration`) lasts what it holds.
-- **Refusals by name.** What a stream cannot state (times that disagree with a packet's samples, a gap in a sound stream's times, an Opus stream shorter than its pre-skip, a video stream that opens on a frame that is not a key frame) is refused before anything is changed, by a variant that names it, and the same packet, corrected, is taken.
-- **Nothing left out in silence.** What a muxer was handed and its pages do not hold (the comment header in an encoder's extradata, a FLAC stream's other metadata blocks, the times of a VP8 frame that is not shown, a track that ended with no packet) is in its report, `Muxer::report`.
+- **Refusals by name.** What a stream cannot state, or FFmpeg's reader would not read back as stated (times that disagree with a packet's samples, a gap in a sound stream's times, an Opus stream shorter than its pre-skip, a video stream that opens on a frame that is not a key frame, a video frame after a gap that no layout has read at its time, a file with no packet to play, a first Opus stream with no packet and a pre-skip, which opusfile refuses) is refused before anything is changed, by a variant that names it, and the same packet, corrected, is taken.
+- **Nothing left out in silence.** What a muxer was handed and its pages do not hold (the comment header in an encoder's extradata, a FLAC stream's other metadata blocks, the times of a VP8 frame that is not shown, a video frame's duration other than a tick, a track that ended with no packet) is in its report, `Muxer::report`.
 - **The sink is the caller's.** `io::Writer` takes its sink by value and hands it back whatever happens: with the report at a good end, and with the error where the table is refused, a track may not end, or the sink fails.
 
 ## What the caller owes it
 
-- **Times in the stream's own clock.** A packet's time and duration count the track's ticks (`Codec::tick_rate`): samples for Vorbis and FLAC, frames for Theora and VP8, and **1/48000 of a second for Opus, whatever rate the encoder was fed**. An encoder that states another clock has its times converted by the caller; times left unconverted disagree with the packets' samples and are refused by name.
-- **The table in the order of the streams.** The streams' first pages are written in the order of the table a muxer is opened with, and it is not reordered: a caller that muxes video with sound puts the video track first, as Ogg's readers expect.
+- **Times in the stream's own clock.** A packet's time and duration count the track's ticks (`Codec::tick_rate`): samples for Vorbis and FLAC, frames for Theora and VP8, and **1/48000 of a second for Opus, whatever rate the encoder was fed**. An encoder that states another clock has its times converted by the caller — mediaio's clocks (`mediaio::time::Timebase::checked_rescale_with`) convert them exactly, each end of a packet on its own, as `tests/clock.rs` holds; times left unconverted disagree with the packets' samples and are refused by name.
+- **A reader's stream numbers.** The streams' first pages are written in the order of the table a muxer is opened with, but a Theora track's come first, as the Theora specification has them (Appendix A.3.2): `Muxer::reader_index` names the stream a reader reads each track as.
+- **Packets in the order of their times, and a video track ended when its frames end.** A page held leaves once the other tracks' packets are a page's span past it, so pages lie in the order of their times; a video track's last frame stays until the track has another or ends.
 
 ## Features
 
@@ -103,11 +104,11 @@ while let Some(page) = pages.next() {
 
 ## The checksum
 
-A page's CRC-32 (polynomial `0x04C11DB7`, not reflected) is folded by carry-less multiplication on x86 and x86_64 (`PCLMULQDQ`) and aarch64 (`PMULL`) from 64 bytes up, and by table below that and wherever the processor has neither. `crc::Road::taken` says which. `cargo bench --bench crc` measures the two beside each other, and `cargo test --release --lib crc::` holds both to the checksum's definition at every length a page has.
+A page's CRC-32 (polynomial `0x04C11DB7`, not reflected) is folded by carry-less multiplication on x86 and x86_64 (`PCLMULQDQ`) and aarch64 (`PMULL`) from 64 bytes up, and by table below that and wherever the processor has neither. `crc::Road::taken` says which, and is the one asking that chooses it. `cargo bench --bench crc` measures the two beside each other, and `cargo test --release --lib crc::` holds both to the checksum's definition at every length a page has; a test build counts the runs folded, so that on a processor that has the multiply the laws fail where `crc::update` passes over it.
 
 ## Tests
 
-The laws in `tests/` read what was written back through FFmpeg's Ogg demuxer, [symphonia] and the [`ogg`] crate, none of them a dependency of the library. Those that need FFmpeg look for `ffmpeg` and `ffprobe` on the `PATH`, or where `OGGOAT_FFMPEG` and `OGGOAT_FFPROBE` point, and one that finds no program, or a build without the encoder it needs, is skipped and says why. With `OGGOAT_READERS=required` a law that does not run fails: CI's `readers` lane sets it, over a pinned FFmpeg with every encoder the laws are about.
+The laws in `tests/` read what was written back through FFmpeg's Ogg demuxer, [symphonia] and the [`ogg`] crate, none of them a dependency of the library. Those that need FFmpeg look for `ffmpeg` and `ffprobe` on the `PATH`, or where `OGGOAT_FFMPEG` and `OGGOAT_FFPROBE` point, and one that finds no program, or a build without the encoder it needs, is skipped and says why. With `OGGOAT_READERS=required` a law that does not run fails: CI's `readers` lane sets it, over a pinned FFmpeg with every encoder the laws are about. Which reader checks what, of which codec, is tabled at the head of `tests/readers.rs`.
 
 #### License
 

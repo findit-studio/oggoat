@@ -28,6 +28,30 @@
 //! the bytes it took ([`Writer::written`] counts the pages that went in
 //! whole): after a failure that is a stream cut short, which the caller
 //! may remove, truncate, or report with the sink's own means.
+//!
+//! A sink that panics is a sink that failed: the writer is marked failed
+//! before each call into the sink, and the mark is lifted only when the
+//! sink returns, so that a panic caught by the caller leaves the writer
+//! refusing every later call by name ([`MuxRefusal::Failed`]) — no later
+//! call ends, or certifies, a stream the panic cut.
+//!
+//! # Finishing, and a caller's own errors
+//!
+//! [`Writer::finish_into_sink`] hands back the sink and the report, as
+//! mediaio's muxers answer a finish with theirs: it is the one a caller
+//! that keeps the report calls, since the report is whole only once every
+//! track has ended — a track that ends with no packet is learned at the
+//! end ([`crate::mux::Uncarried::NoPackets`]). [`Writer::finish`] is the
+//! same, the report let go. Both take the writer by value, as mediaio's
+//! finish does, and a refused end is the writer's last call:
+//! [`Writer::end_track`] judges a track's end and leaves the writer the
+//! caller's, so that a stream a refusal names is mended first.
+//!
+//! Each call answers its own error, so a caller that turns them into its
+//! own keeps which call failed — the open, a packet, a track's end, the
+//! finish — as mediaio keeps a fault's stage. A caller that needs the
+//! sink takes it out of a [`SinkError`] ([`SinkError::into_parts`])
+//! before it lets the error become a [`WriteError`], which holds no sink.
 
 use std::{fmt, io};
 
@@ -166,17 +190,14 @@ impl<W: io::Write> Writer<W> {
     self.drain(|muxer| muxer.write(track, packet))
   }
 
-  /// Ends `track`, and writes its last page.
+  /// Ends `track`, and writes its last pages ([`Muxer::end_track`]).
   ///
   /// An end the track's mapping rules out is refused by name, with no
   /// byte written and the track open ([`Muxer::end_track`]): a caller
   /// that would mend a stream [`Self::finish`] refuses ends its tracks
   /// here first, where the writer is not given up.
   pub fn end_track(&mut self, track: usize) -> Result<(), WriteError> {
-    self.live()?;
-    let page = self.muxer.end_track(track)?;
-    let wrote = put(&mut self.sink, &mut self.written, &page);
-    self.wrote(wrote)
+    self.drain(|muxer| muxer.end_track(track))
   }
 
   /// Ends every track still open, writes their last pages, flushes the
@@ -195,6 +216,7 @@ impl<W: io::Write> Writer<W> {
   /// track has ended ([`MuxReport`]).
   pub fn finish_into_sink(mut self) -> Result<(W, MuxReport), SinkError<W>> {
     let finished = self.drain(|muxer| muxer.finish()).and_then(|()| {
+      self.failed = true;
       let flushed = self.sink.flush();
       self.wrote(flushed)
     });
@@ -254,21 +276,21 @@ impl<W: io::Write> Writer<W> {
   ) -> Result<(), WriteError> {
     self.live()?;
     let mut pages = call(&mut self.muxer)?;
+    // Failed until the last page is in the sink: a sink that fails, or
+    // that unwinds and is caught, leaves the writer failed, and the
+    // stream it holds cut there — the muxer too, for its pages unread,
+    // and the writer's own flag does not lean on that.
+    self.failed = true;
     while let Some(page) = pages.next() {
-      if let Err(error) = put(&mut self.sink, &mut self.written, &page) {
-        // The muxer has failed too, for the pages left unread: the
-        // writer's own flag does not lean on that.
-        self.failed = true;
-        return Err(WriteError::Io(error));
-      }
+      put(&mut self.sink, &mut self.written, &page).map_err(WriteError::Io)?;
     }
     // Every page was read, so the muxer has not failed for one unread:
     // this holds an end the muxer could not make to an error, and not to
     // a stream that stops short and says nothing.
     if self.muxer.is_failed() {
-      self.failed = true;
       return Err(WriteError::Refused(MuxRefusal::Failed));
     }
+    self.failed = false;
     Ok(())
   }
 
@@ -279,11 +301,12 @@ impl<W: io::Write> Writer<W> {
     Ok(())
   }
 
+  /// The sink's answer: a failure leaves the writer failed, as it was
+  /// while the sink was called.
   fn wrote(&mut self, wrote: io::Result<()>) -> Result<(), WriteError> {
-    wrote.map_err(|error| {
-      self.failed = true;
-      WriteError::Io(error)
-    })
+    wrote.map_err(WriteError::Io)?;
+    self.failed = false;
+    Ok(())
   }
 }
 
