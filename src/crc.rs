@@ -25,7 +25,12 @@
 //! Each road answers the same register for the same bytes — the law
 //! `every_road_answers_the_scalar_checksum` holds it over every length up
 //! to several folds and every alignment of the run in memory — and the
-//! benchmark `crc` measures what the carry-less road gains.
+//! benchmark `crc` measures what the carry-less road gains. One asking
+//! of the processor ([`Road::taken`]) both names the road and chooses
+//! it, and a test build counts the runs folded: where the processor has
+//! the multiply, the laws hold that [`update`] folded the runs they
+//! compared, so that a fold passed over fails them rather than leaving
+//! them to hold of the tables alone.
 //!
 //! # The folding
 //!
@@ -191,28 +196,36 @@ impl Road {
   }
 }
 
-/// The register after `bytes` by carry-less folding, or `None` where this
-/// processor has no such road. `bytes` holds [`FOLD_BYTES_MIN`] or more.
+/// The runs folded since the program began, by every thread: the
+/// dispatch's own trace, which only a fold adds to. The laws read it to
+/// hold that [`update`] takes the road [`Road::taken`] names — so that a
+/// fold compiled in and found, but passed over, fails them.
+#[cfg(test)]
+static FOLDS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// The register after `bytes` by carry-less folding, on the road
+/// [`Road::taken`] names — the one asking of the processor, so that the
+/// road named is the road run — or `None` where that is the scalar road.
+/// `bytes` holds [`FOLD_BYTES_MIN`] or more.
 #[inline]
-#[allow(unreachable_code, unused_variables)]
+#[allow(unreachable_code, unused_variables, unsafe_code)]
 fn folded(crc: u32, bytes: &[u8]) -> Option<u32> {
-  #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), not(miri)))]
-  if x86::found() {
-    // SAFETY: `found` answered that this processor has PCLMULQDQ, SSSE3
-    // and SSE2, the features `fold` is compiled for.
-    #[allow(unsafe_code)]
-    let lane = unsafe { x86::fold(crc, bytes) };
-    return Some(finish(lane, bytes));
-  }
-  #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
-  if aarch64::found() {
-    // SAFETY: `found` answered that this processor has NEON and PMULL
-    // (`aes`), the features `fold` is compiled for.
-    #[allow(unsafe_code)]
-    let lane = unsafe { aarch64::fold(crc, bytes) };
-    return Some(finish(lane, bytes));
-  }
-  None
+  let lane = match Road::taken() {
+    // SAFETY: the road is taken where `x86::found` answered that this
+    // processor has PCLMULQDQ, SSSE3 and SSE2, the features `fold` is
+    // compiled for.
+    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), not(miri)))]
+    Road::Pclmulqdq => unsafe { x86::fold(crc, bytes) },
+    // SAFETY: the road is taken where `aarch64::found` answered that this
+    // processor has NEON and PMULL (`aes`), the features `fold` is
+    // compiled for.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
+    Road::Pmull => unsafe { aarch64::fold(crc, bytes) },
+    _ => return None,
+  };
+  #[cfg(test)]
+  FOLDS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+  Some(finish(lane, bytes))
 }
 
 /// The register after a folded run: the 16 bytes the folding left, which
@@ -500,6 +513,7 @@ mod tests {
   fn every_road_answers_the_scalar_checksum() {
     let (lens, aligns) = if cfg!(miri) { (80, 2) } else { (1100, 16) };
     let bytes = noise(lens + 16, 2);
+    let before = folds();
     for align in 0..aligns {
       for len in 0..=lens {
         let run = &bytes[align..align + len];
@@ -520,6 +534,50 @@ mod tests {
           assert_eq!(update(0, run), scalar(0, run), "length {len} at {align}");
         }
       }
+    }
+    // The runs compared were folded, where the processor folds: each of
+    // `FOLD_BYTES_MIN` bytes or more, twice an alignment.
+    let long = 2 * aligns * (lens + 1 - FOLD_BYTES_MIN.min(lens + 1));
+    held_folded(before, long);
+  }
+
+  /// The runs folded so far, by every thread.
+  fn folds() -> usize {
+    FOLDS.load(core::sync::atomic::Ordering::Relaxed)
+  }
+
+  /// That `update` folded `runs` runs at least since the trace read
+  /// `before`, where this processor folds; and that nothing has folded,
+  /// where it does not. Other threads only add to the trace.
+  fn held_folded(before: usize, runs: usize) {
+    if the_processors_road() == Road::Scalar {
+      assert_eq!(folds(), 0, "a fold where the processor has none");
+    } else {
+      assert!(
+        folds() - before >= runs,
+        "{} runs folded of {runs}: the road named is {:?}, and update did not take it",
+        folds() - before,
+        Road::taken()
+      );
+    }
+  }
+
+  /// **`update` takes the fold where the processor has the multiply**: a
+  /// run of [`FOLD_BYTES_MIN`] bytes or more is folded — the dispatch's
+  /// trace grows — and answers the scalar checksum; a shorter one takes
+  /// the tables. On a processor without the multiply, and under Miri,
+  /// nothing folds.
+  #[test]
+  fn update_takes_the_fold_where_the_processor_has_it() {
+    let bytes = noise(FOLD_BYTES_MIN + 37, 6);
+    for len in [FOLD_BYTES_MIN, FOLD_BYTES_MIN + 37] {
+      let before = folds();
+      assert_eq!(update(7, &bytes[..len]), scalar(7, &bytes[..len]));
+      held_folded(before, 1);
+    }
+    if the_processors_road() == Road::Scalar {
+      update(0, &bytes[..FOLD_BYTES_MIN - 1]);
+      assert_eq!(folds(), 0);
     }
   }
 
