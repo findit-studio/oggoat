@@ -390,6 +390,8 @@ pub struct LogicalStream<B> {
   filled: usize,
   /// The position of the last packet the open page completes.
   position: Option<GranulePosition>,
+  /// The position a page states where no packet ends on it.
+  unended: u64,
   /// Whether the open page begins inside a packet.
   continued: bool,
   /// Whether the open page is closed: nothing more is laid into it.
@@ -421,6 +423,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> LogicalStream<B> {
       segments: 0,
       filled: 0,
       position: None,
+      unended: NO_POSITION,
       continued: false,
       closed: false,
       handed: false,
@@ -453,6 +456,22 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> LogicalStream<B> {
   /// The position of the last packet laid: zero before any.
   pub const fn last_position(&self) -> GranulePosition {
     self.last
+  }
+
+  /// Has the pages no packet ends on state `position` from now on, or no
+  /// position where it is `None`, as RFC 3533 has them (section 6), and
+  /// as every stream's do until this is called.
+  ///
+  /// A mapping that has every header page state zero has a header page
+  /// that a long comment is continued across state zero too: Theora's
+  /// (Appendix A.2.1), Vorbis's (Appendix A.2) and FLAC's (RFC 9639,
+  /// section 10.1). Its headers are laid so, and then this is called
+  /// with `None` before the first data packet.
+  pub const fn set_unended_position(&mut self, position: Option<GranulePosition>) {
+    self.unended = match position {
+      Some(position) => position.get(),
+      None => NO_POSITION,
+    };
   }
 
   /// Whether the page held open is fresh: the next packet begins it.
@@ -724,7 +743,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> LogicalStream<B> {
     }
     Mark {
       flags,
-      position: self.position.map_or(NO_POSITION, GranulePosition::get),
+      position: self.position.map_or(self.unended, GranulePosition::get),
       serial: self.serial.0,
       // `push` and `finish` keep the number within 32 bits.
       sequence: self.sequence as u32,

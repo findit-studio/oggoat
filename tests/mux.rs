@@ -348,22 +348,26 @@ fn a_comment_past_a_page_is_continued_across_pages() {
     let headers = material.headers(kind, &expected);
     assert_eq!(streams[0].data(), headers, "{kind:?}");
     assert!(streams[0].pages.len() >= 4, "{kind:?}");
-    // A header's page states zero where a packet ends on it, and no
-    // position where none does (RFC 3533, section 6): FFmpeg's writer and
-    // libogg's lay the same pages, RFC 9639's "MUST be 0" of every header
-    // page notwithstanding.
+    // Every header page of Theora (Appendix A.2.1), Vorbis (Appendix A.2)
+    // and FLAC (RFC 9639, section 10.1) states zero. Opus has only those
+    // a header packet ends on state zero (RFC 7845, section 4), and VP8,
+    // of which its mapping says nothing, RFC 3533's rule: no position
+    // where no packet ends (section 6).
+    let unended = match kind {
+      Kind::Theora | Kind::Vorbis | Kind::Flac => 0,
+      Kind::Opus | Kind::Vp8 => u64::MAX,
+    };
+    let mut continued = 0;
     for page in &streams[0].pages {
       let expected = if page.completed() == 0 && !page.segments.is_empty() {
-        u64::MAX
+        continued += 1;
+        unended
       } else {
         0
       };
       assert_eq!(page.granule, expected, "{kind:?} page {}", page.sequence);
     }
-    assert!(
-      streams[0].pages.iter().any(|page| page.granule == u64::MAX),
-      "{kind:?}"
-    );
+    assert!(continued > 0, "{kind:?}");
     // No packet followed: the stream ends on a page of no segments.
     let last = streams[0].pages.last().expect("a page");
     assert!(last.is_last() && last.segments.is_empty(), "{kind:?}");

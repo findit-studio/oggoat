@@ -12,11 +12,10 @@
 //! STREAMINFO block as its extradata ([`StreamInfo::from_extradata`]).
 //!
 //! A comment longer than a page — one with a picture in it — is continued
-//! across pages, and the pages it does not end on state no position, as
-//! RFC 3533 has every page no packet ends on (section 6). RFC 9639 says
-//! of the header pages that their position "MUST be 0", which those
-//! pages cannot also be; FFmpeg's writer and libogg's settle it the same
-//! way, and their readers read it.
+//! across pages, and every one of them states zero: RFC 9639 has the
+//! header pages' position "MUST be 0", which is more particular than
+//! RFC 3533's no position on a page no packet ends on (section 6).
+//! FFmpeg's reader and symphonia's read it so.
 //!
 //! # The position
 //!

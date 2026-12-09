@@ -234,8 +234,11 @@ fn stream(serial: u32, pages: Vec<RawPage>) -> RawStream {
       "{serial:#x}: continued mark at {at}"
     );
     if page.completed() == 0 && !page.segments.is_empty() {
-      assert_eq!(
-        page.granule, NO_POSITION,
+      // No position (RFC 3533, section 6), or zero on a header page of a
+      // mapping that has every header page state it: Theora's, Vorbis's
+      // and FLAC's.
+      assert!(
+        page.granule == NO_POSITION || (page.granule == 0 && last_granule == 0),
         "{serial:#x}: a position on a page at {at} that completes no packet"
       );
     } else {

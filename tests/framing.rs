@@ -646,6 +646,31 @@ fn a_flush_hands_out_the_open_page() {
   assert!(read.pages[2].is_last() && !read.pages[1].is_last());
 }
 
+/// **A page no packet ends on states what it is set to**: no position by
+/// default (RFC 3533, section 6), zero once set so — as a mapping whose
+/// every header page states zero has a long header's pages state — and no
+/// position again once set back, the pages a packet ends on stating its
+/// own throughout.
+#[test]
+fn a_page_no_packet_ends_on_states_what_it_is_set_to() {
+  let mut out = Vec::new();
+  let mut stream = opened(&mut out);
+  let long = noise(2 * BODY_BYTES_MAX + 9, 5);
+  stream.set_unended_position(Some(GranulePosition::ZERO));
+  push(&mut stream, &long, 0, Placement::Closing, &mut out);
+  stream.set_unended_position(None);
+  push(&mut stream, &long, 7, Placement::Closing, &mut out);
+  finish(&mut stream, &mut out);
+  let read = read_back(&out);
+  let granules: Vec<u64> = read.pages.iter().map(|page| page.granule).collect();
+  assert_eq!(
+    granules,
+    [0, 0, 0, 0, NO_POSITION, NO_POSITION, 7],
+    "{:?}",
+    read.pages.iter().map(|page| page.completed()).collect::<Vec<_>>()
+  );
+}
+
 /// What a property does to a stream.
 #[derive(Debug, Clone)]
 enum Op {

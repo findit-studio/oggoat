@@ -230,6 +230,16 @@ impl Codec<'_> {
     }
   }
 
+  /// Whether the mapping has every header page state zero, a page a
+  /// long comment is continued across among them: Theora's (Appendix
+  /// A.2.1), Vorbis's (Appendix A.2) and FLAC's (RFC 9639, section 10.1).
+  /// Opus has only the pages a header packet ends on state zero (RFC
+  /// 7845, section 4), and the VP8 mapping says nothing of it, which
+  /// leaves RFC 3533's rule.
+  const fn header_pages_state_zero(&self) -> bool {
+    matches!(self, Self::Vorbis(_) | Self::Flac(_) | Self::Theora(_))
+  }
+
   fn timeline(&self) -> Timeline {
     match self {
       Self::Opus(head) => Timeline::Opus(head.timeline()),
@@ -756,12 +766,15 @@ impl Muxer {
       let (headers, header_count) = out
         .headers(&entry.codec, &entry.comment)
         .map_err(|refusal| MuxOpenError::Comment { track, refusal })?;
-      let pages = LogicalStream::new(entry.serial, zeroed(BODY_BYTES_MAX)?)
+      let mut pages = LogicalStream::new(entry.serial, zeroed(BODY_BYTES_MAX)?)
         // The buffer is a whole page's.
         .map_err(|_| MuxOpenError::OutOfMemory {
           bytes: BODY_BYTES_MAX,
         })?
         .with_page_target(options.page_bytes);
+      if entry.codec.header_pages_state_zero() {
+        pages.set_unended_position(Some(GranulePosition::ZERO));
+      }
       // Within the capacity reserved above: no allocation.
       streams.push(Stream {
         pages,
@@ -1062,6 +1075,11 @@ impl Muxer {
           }
         }
         Stage::Flushed => {
+          if cursor.rest {
+            // The track's header pages have left: a data page no packet
+            // ends on states no position.
+            stream.pages.set_unended_position(None);
+          }
           cursor.nth += 1;
           cursor.packet = usize::from(cursor.rest);
           cursor.stage = Stage::Begin;

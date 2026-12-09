@@ -861,6 +861,58 @@ fn a_theora_header_is_as_long_as_ffmpegs_reader_keeps() {
   );
 }
 
+/// **A comment past a page decodes as a short one does**: a Vorbis or a
+/// FLAC comment of 131 000 bytes is continued across pages that
+/// state zero, as their mappings have every header page do (Vorbis I,
+/// Appendix A.2; RFC 9639, section 10.1), and FFmpeg decodes every frame
+/// to what it does beside a short comment, with nothing said of it, and
+/// symphonia reads the sound as written.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn a_comment_past_a_page_decodes_as_a_short_one_does() {
+  let law = "a_comment_past_a_page_decodes_as_a_short_one_does";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["libvorbis", "flac"]) {
+    return;
+  }
+  let picture = "p".repeat(131_000);
+  for arguments in [&["-c:a", "libvorbis", "-q:a", "3"][..], &["-c:a", "flac"]] {
+    let encoded = tools.encode(&[SOUND_44K], arguments);
+    let decoded = |value: &str, name: &str| {
+      let fields = [("LYRICS", value)];
+      let ours = mux(
+        &encoded,
+        Comment::new().with_fields(&fields),
+        Options::default(),
+      );
+      let path = encoded.dir.path().join(name);
+      std::fs::write(&path, &ours).expect("the file");
+      (ours, tools.decode(&path))
+    };
+    let (_, short) = decoded("p", "short.ogg");
+    let (ours, (frames, complaints)) = decoded(&picture, "long.ogg");
+    let pages = support::pages(&ours);
+    let headers = headers(&encoded.streams[0]);
+    let mut header_pages = 0;
+    for page in pages
+      .iter()
+      .take_while(|page| page.completed() == 0 || page.granule == 0)
+    {
+      if page.completed() == 0 {
+        assert_eq!(page.granule, 0, "{arguments:?} page {}", page.sequence);
+        header_pages += 1;
+      }
+    }
+    assert!(header_pages >= 2, "{arguments:?}: {headers} headers");
+    assert_eq!(
+      (frames, complaints.as_str()),
+      (short.0, ""),
+      "{arguments:?}"
+    );
+    symphonia_reads_the_audio(&encoded, &ours);
+  }
+}
+
 /// **VP8, as libvpx encodes it in one pass, reads back by every reader**,
 /// its headers made of the stream's own parameters. One pass makes no
 /// frame that is not shown, and the law says so of its corpus: the frames
