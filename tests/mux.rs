@@ -458,6 +458,109 @@ fn a_key_frame_stands_alone_on_its_page() {
   }
 }
 
+/// **A run of invisible VP8 frames is refused by name, wherever it
+/// falls**: the second invisible frame in a row — after frames shown,
+/// after an invisible key frame that opens the stream, after one in its
+/// middle, at the stream's end; a key frame itself or not — and the
+/// muxer writes, byte for byte, the stream it writes where none was
+/// offered.
+///
+/// In that stream FFmpeg's reader finds every frame that opens a page at
+/// its own time. It gives a page's first packet the position of the page
+/// before (`ogg_calc_pts`, `oggdec.c`), a tick less where the bits at 30
+/// are zero (`vp8_gptopts`, `oggparsevp8.c`): the first invisible frame
+/// of a run, and no second — the frame shown after a second would open
+/// a page a tick late.
+#[test]
+fn a_run_of_invisible_vp8_frames_is_refused_wherever_it_falls() {
+  let material = Material::new();
+  // Whether a frame is a key frame, and whether it is shown: an
+  // invisible frame opens the stream, follows frames shown, stands as a
+  // key frame in the middle, follows a key frame, and ends the stream.
+  let frames = [
+    (true, false),
+    (false, true),
+    (false, true),
+    (false, false),
+    (false, true),
+    (false, true),
+    (false, true),
+    (true, false),
+    (false, true),
+    (true, true),
+    (false, false),
+    (false, true),
+    (false, true),
+    (false, false),
+  ];
+  let run = PacketRefusal::Vp8InvisibleRun;
+  assert_eq!(
+    run.to_string(),
+    "a second invisible VP8 frame in a row: a reader would take the frame after them late"
+  );
+  for options in [
+    Options::default(),
+    Options::new().with_page_duration(Duration::ZERO),
+    Options::new().with_page_duration(Duration::from_millis(80)),
+    Options::new().with_page_bytes(120),
+  ] {
+    let write_all = |with_runs: bool| {
+      let mut out = Vec::new();
+      let mut muxer = opened(&material, &[Kind::Vp8], options, &mut out);
+      let mut shown_before = 0;
+      for (index, (key, shown)) in frames.into_iter().enumerate() {
+        let data = synth::vp8_frame(key, shown, index as u64, 50);
+        write(&mut muxer, 0, &data, shown_before, 1, &mut out);
+        shown_before += i64::from(shown);
+        if with_runs && !shown {
+          for second_is_key in [false, true] {
+            let second = synth::vp8_frame(second_is_key, false, 99, 50);
+            assert_eq!(
+              muxer
+                .write(0, Packet::new(&second, shown_before, 1))
+                .map(|_| ())
+                .expect_err("a second invisible frame in a row"),
+              MuxRefusal::Packet {
+                track: 0,
+                refusal: run
+              },
+              "after frame {index}"
+            );
+          }
+        }
+      }
+      drain(muxer.finish().expect("an end"), &mut out);
+      out
+    };
+    let out = write_all(true);
+    assert_eq!(out, write_all(false), "{options:?}");
+
+    let streams = read_back(&out);
+    let stream = &streams[0];
+    let packets = &stream.packets[2..];
+    assert_eq!(packets.len(), frames.len());
+    let mut shown_before = 0;
+    let mut opened_a_page = 0;
+    for (index, (packet, (_, shown))) in packets.iter().zip(frames).enumerate() {
+      // The stream's first frame is timed from its own page.
+      if packet.begins_page && index > 0 {
+        let before = stream.pages[packet.first_page - 1].granule;
+        let read = (before >> 32) as i64 - i64::from(before >> 30 & 3 == 0);
+        assert_eq!(read, shown_before, "{options:?}, frame {index}");
+        opened_a_page += 1;
+      }
+      if !shown {
+        assert!(packet.ends_page, "{options:?}, frame {index}");
+        assert_eq!(packet.granule >> 30 & 3, 0, "{options:?}, frame {index}");
+      }
+      shown_before += i64::from(shown);
+    }
+    // Every invisible frame but the stream's last has a frame after it,
+    // on the next page.
+    assert!(opened_a_page >= 4, "{options:?}: {opened_a_page}");
+  }
+}
+
 /// **A refused call changes nothing, and is named**: before the headers,
 /// after them, of a track the table lacks, of a packet its mapping or the
 /// framing cannot place, of a track that has ended, after the end — and

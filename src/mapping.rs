@@ -59,7 +59,7 @@
 //! | [`vorbis`] | the identification header alone on the first page; the comment and setup headers from the second, the setup ending its page (the Vorbis I specification, appendix A.2) | the samples through its end: the position before it and a quarter of its block and of the block before it, the first packet's as stated, a last packet's cut short as stated | shared |
 //! | [`flac`] | `0x7F FLAC`, the mapping's version, the count of the headers after it, `fLaC` and the STREAMINFO block, alone on the first page; the comment block from the second, the last block, ending its page (RFC 9639, section 10.1) | the samples through its end: the position before it and the block size its frame header states | shared |
 //! | [`theora`] | the identification header alone on the first page; the comment and setup headers from the second, the setup ending its page (the Theora specification, appendix A.2) | its key frame's count above the stream's shift, the frames since below it (appendix A.2.3) | a key frame, and a frame after a gap, alone |
-//! | [`vp8`] | `OVP80` and the stream's dimensions and rates alone on the first page; the comment from the second, ending its page | the frames through its end above bit 32 — an invisible frame's those through the end of the frame shown after it — a count of invisible frames at bit 30, the frames since the key frame at bit 3 | a key frame, and a frame after a gap, alone |
+//! | [`vp8`] | `OVP80` and the stream's dimensions and rates alone on the first page; the comment from the second, ending its page | the frames through its end above bit 32 — an invisible frame's those through the end of the frame shown after it — at bit 30 three on a frame shown and zero on an invisible one, the frames since the key frame at bit 3 | a key frame, and a frame after a gap, alone |
 //!
 //! The comment header is this crate's own in every mapping, made of the
 //! caller's [`Comment`](crate::comment::Comment) behind the mapping's
@@ -481,9 +481,10 @@ pub enum PacketRefusal {
   /// frame and whether it is shown.
   #[error("the VP8 packet is empty")]
   Vp8Empty,
-  /// VP8: a fourth invisible frame in a row. The position counts them in
-  /// two bits, whose last value says a frame is shown.
-  #[error("a fourth invisible VP8 frame in a row: the position counts three")]
+  /// VP8: a second invisible frame in a row. FFmpeg's reader would take
+  /// the frame shown after the two a tick late, wherever in the stream
+  /// they lay ([`vp8`]); no encoder is known to make such a run.
+  #[error("a second invisible VP8 frame in a row: a reader would take the frame after them late")]
   Vp8InvisibleRun,
   /// VP8: the frame ends past the 32 bits the position counts frames in.
   #[error("a VP8 frame ends at {end} ticks, past the position's 32 bits")]
