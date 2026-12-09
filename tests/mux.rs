@@ -2378,12 +2378,15 @@ fn pages_lie_in_the_order_of_their_times_whichever_tracks_stop() {
   }
 }
 
-/// A sink that unwinds at its `nth` write.
+/// A sink that unwinds at its `nth` write — having taken one byte of it
+/// first, where `partly` — or at its flush, where `nth` is past every
+/// write.
 #[cfg(feature = "std")]
 #[derive(Debug)]
 struct Unwinding {
   taken: Vec<u8>,
   nth: usize,
+  partly: bool,
 }
 
 #[cfg(feature = "std")]
@@ -2393,20 +2396,29 @@ impl std::io::Write for Unwinding {
       panic!("the sink unwinds");
     }
     self.nth -= 1;
+    if self.nth == 0 && self.partly {
+      self.taken.push(bytes[0]);
+      return Ok(1);
+    }
     self.taken.extend_from_slice(bytes);
     Ok(bytes.len())
   }
 
   fn flush(&mut self) -> std::io::Result<()> {
+    if self.nth > 1000 {
+      panic!("the sink unwinds at its flush");
+    }
     Ok(())
   }
 }
 
 /// **A sink that unwinds leaves the writer failed**: caught, a panic in
-/// the sink while a packet's pages, a track's end or the file's end are
-/// written leaves the output cut there, and every later call of the
-/// writer is refused by name ([`MuxRefusal::Failed`]) — no end is made
-/// of a stream cut short.
+/// the sink while a packet's pages or a track's end are written — at a
+/// page's header, between its header and its body, or after taking one
+/// byte of a page — leaves the output cut there, and every later call of
+/// the writer is refused by name ([`MuxRefusal::Failed`]): no end is made
+/// of a stream cut short. A panic in the flush of the file's end leaves
+/// no writer to call, and no `Ok`.
 #[cfg(feature = "std")]
 #[test]
 fn a_sink_that_unwinds_leaves_the_writer_failed() {
@@ -2422,15 +2434,19 @@ fn a_sink_that_unwinds_leaves_the_writer_failed() {
   // each of the two pages of each track. The first packet of each is held
   // on its first page of data; a track's end hands that page out with a
   // page of no packet after it, four writes.
-  for (call, nth) in [
-    ("a packet", 8),
-    ("a track's end", 8),
-    ("a second track's end", 12),
+  for (call, nth, partly) in [
+    ("a packet", 8, false),
+    ("a packet's page, between its header and its body", 9, false),
+    ("a packet's page, a byte into its header", 9, true),
+    ("a track's end", 8, false),
+    ("a track's end, a byte into its body", 10, true),
+    ("a second track's end", 12, false),
   ] {
     let mut writer = Writer::open(
       Unwinding {
         taken: Vec::new(),
         nth,
+        partly,
       },
       &tracks,
       Options::default(),
@@ -2443,7 +2459,7 @@ fn a_sink_that_unwinds_leaves_the_writer_failed() {
       .write(1, Packet::new(&packet, at, 960))
       .expect("a packet");
     let unwound = catch_unwind(AssertUnwindSafe(|| match call {
-      "a packet" => {
+      _ if call.starts_with("a packet") => {
         let big = synth::opus_packet(2, 1200);
         for index in 1..100 {
           writer
@@ -2451,7 +2467,7 @@ fn a_sink_that_unwinds_leaves_the_writer_failed() {
             .expect("a packet");
         }
       }
-      "a track's end" => writer.end_track(0).expect("an end"),
+      _ if call.starts_with("a track's end") => writer.end_track(0).expect("an end"),
       _ => {
         writer.end_track(1).expect("an end");
         writer.end_track(0).expect("an end");
@@ -2479,4 +2495,23 @@ fn a_sink_that_unwinds_leaves_the_writer_failed() {
       "{call}: {error}"
     );
   }
+  // At the flush of the file's end, every page in: the writer is spent,
+  // and no `Ok` is made.
+  let mut writer = Writer::open(
+    Unwinding {
+      taken: Vec::new(),
+      nth: usize::MAX,
+      partly: false,
+    },
+    &tracks,
+    Options::default(),
+  )
+  .expect("a table");
+  for track in 0..2 {
+    writer
+      .write(track, Packet::new(&packet, at, 960))
+      .expect("a packet");
+  }
+  let finished = catch_unwind(AssertUnwindSafe(|| writer.finish_into_sink().is_ok()));
+  assert!(finished.is_err(), "the flush unwound");
 }
