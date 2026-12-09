@@ -161,6 +161,16 @@ jobs:
       run: rustup update stable && rustup default stable && rustup target add i686-unknown-linux-gnu
     - name: Install the 32-bit C library
       run: sudo apt-get update -y && sudo apt-get install -y gcc-multilib
+    # The law of the road taken holds of whatever road the processor has: on
+    # one without the multiply it would hold of the tables, and the fold
+    # would not have run. Such a runner fails the lane here.
+    - name: Name the processor, which must have the carry-less multiply
+      run: |
+        grep -m1 'model name' /proc/cpuinfo
+        grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(pclmulqdq|ssse3)$' | tr '\n' ' '
+        echo
+        grep -m1 '^flags' /proc/cpuinfo | grep -qw pclmulqdq
+        grep -m1 '^flags' /proc/cpuinfo | grep -qw ssse3
     - name: Run test
       run: cargo test --target i686-unknown-linux-gnu
     - name: Hold the page checksum to its definition at every length of a page
