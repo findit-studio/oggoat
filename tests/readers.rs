@@ -155,7 +155,7 @@ fn read_back(bytes: &[u8]) -> Vec<RawStream> {
 
 /// Whether `packet` is the one of no bytes FFmpeg's FLAC encoder ends
 /// with, which FFmpeg's own Ogg writer leaves out too
-/// (`ogg_write_packet`, `oggenc.c` 736–745 in FFmpeg 9.0.1).
+/// (`ogg_write_packet`, `oggenc.c` 767–772 in FFmpeg 9.0.1).
 fn is_flac_trailer(encoded: &Encoded, packet: &EncodedPacket) -> bool {
   packet.data.is_empty() && encoded.streams[packet.stream].codec == "flac"
 }
@@ -373,7 +373,7 @@ fn read_with_symphonia(bytes: &[u8]) -> Vec<SymphoniaTrack> {
 ///
 /// In a file of several streams symphonia 0.5 scans the last pages for
 /// every stream with one state between them (`scan_stream_end`,
-/// `physical.rs` 143–182 in symphonia-format-ogg 0.5.5), so that what it
+/// `physical.rs` 144–184 in symphonia-format-ogg 0.5.5), so that what it
 /// trims of a stream's end depends on the other streams' pages: there the
 /// law holds it to the packets' bytes, and to decoding each.
 fn symphonia_reads_the_audio(encoded: &Encoded, ours: &[u8]) {

@@ -6,7 +6,7 @@
 //! the granule position of each packet after them. This crate writes five
 //! — [`opus`], [`vorbis`], [`flac`], [`theora`] and [`vp8`] — the five
 //! FFmpeg's Ogg writer carries beside Speex (`ogg_init`, `oggenc.c`
-//! 505–513 in FFmpeg 9.0.1), which the family has dropped.
+//! 509–514 in FFmpeg 9.0.1), which the family has dropped.
 //!
 //! Each mapping is two types. Its **headers** are made of what an encoder
 //! hands a muxer — FFmpeg's codec extradata, or for VP8, which has none,
@@ -41,7 +41,7 @@
 //! caller's [`Comment`](crate::comment::Comment) behind the mapping's
 //! prefix: the comment an encoder left in its extradata, Vorbis's and
 //! Theora's, is not written, as FFmpeg's writer does not write it
-//! (`ogg_init`, `oggenc.c` 581–596).
+//! (`ogg_init`, `oggenc.c` 582–604).
 
 use crate::page::{GranulePosition, Placement};
 
@@ -353,7 +353,7 @@ pub(crate) fn position(
 
 /// The three packets Xiph's lacing holds in one buffer, as FFmpeg's
 /// encoders hand over Vorbis's and Theora's headers
-/// (`avpriv_split_xiph_headers`, `libavcodec/xiph.c` 26–63 in
+/// (`avpriv_split_xiph_headers`, `libavcodec/xiph.c` 26–65 in
 /// FFmpeg 9.0.1): a byte of two, the first two lengths, each the sum of
 /// bytes of 255 and one below it, then the packets back to back — or,
 /// where the first two bytes are `first` as a 16-bit length, each packet

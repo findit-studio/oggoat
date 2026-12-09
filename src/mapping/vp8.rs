@@ -1,6 +1,6 @@
 //! VP8 in Ogg (the Ogg VP8 mapping, as libogg's and FFmpeg's readers and
 //! writers have it: `oggparsevp8.c`, and `ogg_build_vp8_headers`,
-//! `oggenc.c` 415–462 in FFmpeg 9.0.1).
+//! `oggenc.c` 416–465 in FFmpeg 9.0.1).
 //!
 //! # The headers
 //!
@@ -234,7 +234,7 @@ mod tests {
   }
 
   /// **The first packet states the stream's parameters**, each where
-  /// FFmpeg's reader takes it (`vp8_header`, `oggparsevp8.c` 54–62).
+  /// FFmpeg's reader takes it (`vp8_header`, `oggparsevp8.c` 54–61).
   #[test]
   fn the_first_packet_states_the_parameters() {
     let header = Header::new(0x0102, 0x0304, (30_000, 1001))
@@ -282,7 +282,7 @@ mod tests {
 
   /// **A position is the frames, the invisible count and the distance**,
   /// as FFmpeg's writer makes it of the same packets
-  /// (`ogg_write_packet_internal`, `oggenc.c` 714–726): a key frame alone
+  /// (`ogg_write_packet_internal`, `oggenc.c` 738–748): a key frame alone
   /// on its page at a distance of zero, an invisible frame counted from
   /// zero at the time of the frame shown after it.
   #[test]

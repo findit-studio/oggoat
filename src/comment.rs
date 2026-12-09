@@ -14,7 +14,7 @@
 //! start as `HH:MM:SS.mmm`, and `CHAPTERnnnNAME`, its title, `nnn` a
 //! number from 000 to 999. They follow the comment's own fields, as
 //! FFmpeg's writer lays them (`ff_vorbiscomment_write`, `vorbiscomment.c`
-//! 63–125 in FFmpeg 9.0.1), and FFmpeg's reader makes each a chapter of
+//! 62–125 in FFmpeg 9.0.1), and FFmpeg's reader makes each a chapter of
 //! the file, its id the number (`ogm_chapter`, `oggparsevorbis.c` 43–72).
 //!
 //! # What a comment cannot say

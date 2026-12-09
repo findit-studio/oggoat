@@ -18,7 +18,7 @@
 //! (appendix A.2.3). The stream's clock is its frame rate, and a frame
 //! that ends at `t` ticks is the `t`-th frame — from a stream of version
 //! 3.2.1 on; before it the counts are of the frame's start, as FFmpeg's
-//! writer has them (`ogg_write_packet_internal`, `oggenc.c` 696–708 in
+//! writer has them (`ogg_write_packet_internal`, `oggenc.c` 721–732 in
 //! FFmpeg 9.0.1).
 //!
 //! Whether a frame is a key frame is the packet's own word: its second
@@ -36,7 +36,7 @@
 //! than a tick after the one before it: a page states the position of
 //! its last packet alone, and a reader finds a key frame, or the time
 //! after a gap, by a page that states it (`ogg_buffer_data`, `oggenc.c`
-//! 242–256).
+//! 224–236).
 
 use super::{HeaderRefusal, Packet, PacketRefusal, Placed, TickRate, position, split_xiph};
 use crate::page::{GranulePosition, Placement};

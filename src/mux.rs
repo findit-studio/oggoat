@@ -50,7 +50,7 @@
 //! caller's packets: packets written in the order of their times give
 //! pages in that order, as far as one page's span. A page spans the
 //! duration [`Options::with_page_duration`] sets, a second by default as
-//! in FFmpeg's writer (`oggenc.c` 91–92), and holds
+//! in FFmpeg's writer (`oggenc.c` 93–94), and holds
 //! [`Options::with_page_bytes`] at most where that is set.
 //!
 //! Each stream's last closed page is held until the stream has something
@@ -75,7 +75,7 @@
 //! - **An encoder's own comment header.** Vorbis's and Theora's extradata
 //!   hold one; the comment written is the track's [`Comment`], behind the
 //!   mapping's prefix, as in FFmpeg's writer (`ogg_init`, `oggenc.c`
-//!   581–596). The encoder's is kept where a caller can read it, to carry
+//!   582–604). The encoder's is kept where a caller can read it, to carry
 //!   over what it wants of it ([`vorbis::Headers::encoder_comment`],
 //!   [`theora::Headers::encoder_comment`]).
 //! - **FLAC metadata blocks past STREAMINFO.** A seek table, a picture or

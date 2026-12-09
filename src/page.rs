@@ -29,7 +29,7 @@
 //! - when its segment table is full;
 //! - before a packet that does not fit in what is left of it, so that a
 //!   packet starts a page wherever it must be continued at all — as
-//!   FFmpeg's writer lays them (`ogg_buffer_data`, `oggenc.c` 258–262 in
+//!   FFmpeg's writer lays them (`ogg_buffer_data`, `oggenc.c` 238–242 in
 //!   FFmpeg 9.0.1);
 //! - after the stream's first packet, which stands alone on the first
 //!   page;
