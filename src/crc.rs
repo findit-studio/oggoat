@@ -1,0 +1,548 @@
+//! The page checksum: a 32-bit CRC over a page's header, its checksum
+//! field read as zero, and its body.
+//!
+//! The generator polynomial is `0x04C11DB7`, the bits taken most
+//! significant first, from a register of zero, the remainder written as it
+//! is: no reflection, no initial value, no final inversion (RFC 3533,
+//! section 6, field 7; libogg's `ogg_page_checksum_set`). Its check value —
+//! the checksum of the nine bytes `123456789` — is `0x89A1897F`.
+//!
+//! # The roads
+//!
+//! | road | where | how |
+//! |---|---|---|
+//! | [`scalar`] | every target | eight tables, eight bytes a step |
+//! | carry-less multiply, x86 and x86-64 | PCLMULQDQ and SSSE3 | four 128-bit lanes folded 64 bytes a step |
+//! | carry-less multiply, AArch64 | PMULL (`aes`), little-endian | the same folding |
+//!
+//! [`update`] takes the carry-less road where the processor has it and the
+//! run is long enough to pay for it ([`FOLD_BYTES_MIN`]), and the scalar
+//! road otherwise. With `std` the processor is asked at run time; without
+//! it, only a feature the build itself enables is used. Under Miri the
+//! scalar road is the only one: the interpreter does not model every
+//! instruction the others use.
+//!
+//! Each road answers the same register for the same bytes — the law
+//! `every_road_answers_the_scalar_checksum` holds it over every length up
+//! to several folds and every alignment of the run in memory — and the
+//! benchmark `crc` measures what the carry-less road gains.
+//!
+//! # The folding
+//!
+//! A run of bytes is a polynomial over GF(2), its first byte the highest
+//! terms. Folding moves a 128-bit lane `A = hi·x⁶⁴ + lo` forward over `D`
+//! bits without reducing it: `A·x^D ≡ hi·(x^(D+64) mod P) + lo·(x^D mod P)`
+//! (mod `P`), two carry-less multiplies of 64 bits by 32, each product
+//! within 128 bits. Four lanes are folded over 512 bits a step, joined
+//! into one over 384, 256 and 128, and the last whole 16-byte blocks
+//! folded in one at a time. What is left is 16 bytes congruent to
+//! everything folded, and the checksum of those 16 bytes and of the run's
+//! tail, taken on the scalar road, is the checksum of the run. The
+//! register a run starts from enters as the scalar road has it: added to
+//! the run's first four bytes. Every constant is computed at compile time
+//! from the polynomial ([`x_pow_mod`]).
+//!
+//! # The `unsafe` here
+//!
+//! This module holds the crate's only `unsafe`: the call of a function
+//! compiled for a processor feature, made after that feature is found, and
+//! the unaligned load and store of 16 bytes through a pointer to an array
+//! of exactly 16.
+
+/// The generator polynomial, less its leading term `x³²`.
+pub const POLYNOMIAL: u32 = 0x04C1_1DB7;
+
+/// The shortest run the carry-less road is taken for: four lanes of 16
+/// bytes. Below it the scalar road is at least as fast, and the folding
+/// has nothing to fold.
+pub const FOLD_BYTES_MIN: usize = 64;
+
+/// The scalar road's tables: `TABLES[k][b]` is the register after the byte
+/// `b` and `k` bytes of zeros.
+static TABLES: [[u32; 256]; 8] = tables();
+
+const fn tables() -> [[u32; 256]; 8] {
+  let mut tables = [[0u32; 256]; 8];
+  let mut byte = 0;
+  while byte < 256 {
+    let mut register = (byte as u32) << 24;
+    let mut bit = 0;
+    while bit < 8 {
+      register = if register & 0x8000_0000 != 0 {
+        (register << 1) ^ POLYNOMIAL
+      } else {
+        register << 1
+      };
+      bit += 1;
+    }
+    tables[0][byte] = register;
+    byte += 1;
+  }
+  let mut table = 1;
+  while table < 8 {
+    let mut byte = 0;
+    while byte < 256 {
+      let before = tables[table - 1][byte];
+      tables[table][byte] = (before << 8) ^ tables[0][(before >> 24) as usize];
+      byte += 1;
+    }
+    table += 1;
+  }
+  tables
+}
+
+/// `xⁿ mod P`, the constant a fold over `n` bits multiplies by.
+const fn x_pow_mod(n: u32) -> u64 {
+  let mut register: u32 = 1;
+  let mut step = 0;
+  while step < n {
+    register = if register & 0x8000_0000 != 0 {
+      (register << 1) ^ POLYNOMIAL
+    } else {
+      register << 1
+    };
+    step += 1;
+  }
+  register as u64
+}
+
+/// The two constants of a fold over `bits`: for the lane's high half and
+/// for its low half.
+// Only the carry-less roads read them, and not every target has one.
+#[allow(dead_code)]
+const fn fold_constants(bits: u32) -> (u64, u64) {
+  (x_pow_mod(bits + 64), x_pow_mod(bits))
+}
+
+#[allow(dead_code)]
+const FOLD_512: (u64, u64) = fold_constants(512);
+#[allow(dead_code)]
+const FOLD_384: (u64, u64) = fold_constants(384);
+#[allow(dead_code)]
+const FOLD_256: (u64, u64) = fold_constants(256);
+#[allow(dead_code)]
+const FOLD_128: (u64, u64) = fold_constants(128);
+
+/// The checksum register after `bytes`, from the register `crc`, on the
+/// scalar road: the reference every other road is held to.
+///
+/// A page's checksum is the register after its header and body, from
+/// zero.
+pub fn scalar(mut crc: u32, bytes: &[u8]) -> u32 {
+  let mut steps = bytes.chunks_exact(8);
+  for step in &mut steps {
+    let high = crc ^ u32::from_be_bytes([step[0], step[1], step[2], step[3]]);
+    let low = u32::from_be_bytes([step[4], step[5], step[6], step[7]]);
+    crc = TABLES[7][(high >> 24) as usize]
+      ^ TABLES[6][(high >> 16) as usize & 0xFF]
+      ^ TABLES[5][(high >> 8) as usize & 0xFF]
+      ^ TABLES[4][high as usize & 0xFF]
+      ^ TABLES[3][(low >> 24) as usize]
+      ^ TABLES[2][(low >> 16) as usize & 0xFF]
+      ^ TABLES[1][(low >> 8) as usize & 0xFF]
+      ^ TABLES[0][low as usize & 0xFF];
+  }
+  for &byte in steps.remainder() {
+    crc = (crc << 8) ^ TABLES[0][((crc >> 24) as u8 ^ byte) as usize];
+  }
+  crc
+}
+
+/// The checksum register after `bytes`, from the register `crc`, on the
+/// fastest road this processor has (see [the module](self)).
+///
+/// Runs join: `update(update(0, a), b)` is the register after `a` and then
+/// `b`, which is how a page's header and body are summed where they lie.
+#[inline]
+pub fn update(crc: u32, bytes: &[u8]) -> u32 {
+  if bytes.len() >= FOLD_BYTES_MIN
+    && let Some(folded) = folded(crc, bytes)
+  {
+    return folded;
+  }
+  scalar(crc, bytes)
+}
+
+/// Which road [`update`] takes for a run long enough to fold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Road {
+  /// The tables.
+  Scalar,
+  /// PCLMULQDQ, on x86 and x86-64.
+  Pclmulqdq,
+  /// PMULL, on AArch64.
+  Pmull,
+}
+
+impl Road {
+  /// The road [`update`] takes on this processor for a run of
+  /// [`FOLD_BYTES_MIN`] bytes or more.
+  pub fn taken() -> Self {
+    #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), not(miri)))]
+    if x86::found() {
+      return Self::Pclmulqdq;
+    }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
+    if aarch64::found() {
+      return Self::Pmull;
+    }
+    Self::Scalar
+  }
+}
+
+/// The register after `bytes` by carry-less folding, or `None` where this
+/// processor has no such road. `bytes` holds [`FOLD_BYTES_MIN`] or more.
+#[inline]
+#[allow(unreachable_code, unused_variables)]
+fn folded(crc: u32, bytes: &[u8]) -> Option<u32> {
+  #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), not(miri)))]
+  if x86::found() {
+    // SAFETY: `found` answered that this processor has PCLMULQDQ, SSSE3
+    // and SSE2, the features `fold` is compiled for.
+    #[allow(unsafe_code)]
+    let lane = unsafe { x86::fold(crc, bytes) };
+    return Some(finish(lane, bytes));
+  }
+  #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
+  if aarch64::found() {
+    // SAFETY: `found` answered that this processor has NEON and PMULL
+    // (`aes`), the features `fold` is compiled for.
+    #[allow(unsafe_code)]
+    let lane = unsafe { aarch64::fold(crc, bytes) };
+    return Some(finish(lane, bytes));
+  }
+  None
+}
+
+/// The register after a folded run: the 16 bytes the folding left, which
+/// stand for every whole 16-byte block of `bytes`, and then the tail past
+/// those blocks, both on the scalar road.
+#[inline]
+#[allow(dead_code)]
+fn finish(lane: [u8; 16], bytes: &[u8]) -> u32 {
+  let tail = &bytes[bytes.len() & !15..];
+  scalar(scalar(0, &lane), tail)
+}
+
+/// Carry-less folding by PCLMULQDQ.
+#[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), not(miri)))]
+#[allow(unsafe_code)]
+mod x86 {
+  #[cfg(target_arch = "x86")]
+  use core::arch::x86::*;
+  #[cfg(target_arch = "x86_64")]
+  use core::arch::x86_64::*;
+
+  use super::{FOLD_128, FOLD_256, FOLD_384, FOLD_512};
+
+  /// Whether this processor has what [`fold`] is compiled for.
+  #[inline]
+  pub(super) fn found() -> bool {
+    #[cfg(feature = "std")]
+    {
+      std::is_x86_feature_detected!("pclmulqdq")
+        && std::is_x86_feature_detected!("ssse3")
+        && std::is_x86_feature_detected!("sse2")
+    }
+    #[cfg(not(feature = "std"))]
+    {
+      cfg!(all(
+        target_feature = "pclmulqdq",
+        target_feature = "ssse3",
+        target_feature = "sse2"
+      ))
+    }
+  }
+
+  /// A fold's two constants in one register: the high half's above the
+  /// low half's.
+  #[inline]
+  #[target_feature(enable = "sse2")]
+  fn constants((high, low): (u64, u64)) -> __m128i {
+    _mm_set_epi64x(high as i64, low as i64)
+  }
+
+  /// 16 bytes of the run as a lane: the first byte the highest terms.
+  #[inline]
+  #[target_feature(enable = "sse2,ssse3")]
+  fn load(block: &[u8; 16]) -> __m128i {
+    let reversed = _mm_set_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    // SAFETY: `block` is 16 readable bytes, and the load is unaligned.
+    let bytes = unsafe { _mm_loadu_si128(block.as_ptr().cast()) };
+    _mm_shuffle_epi8(bytes, reversed)
+  }
+
+  /// `lane` moved forward over a fold's distance.
+  #[inline]
+  #[target_feature(enable = "sse2,pclmulqdq")]
+  fn forward(lane: __m128i, by: __m128i) -> __m128i {
+    _mm_xor_si128(
+      _mm_clmulepi64_si128(lane, by, 0x11),
+      _mm_clmulepi64_si128(lane, by, 0x00),
+    )
+  }
+
+  /// The 16 bytes congruent to every whole 16-byte block of `bytes`, the
+  /// register `crc` before them. `bytes` holds 64 or more.
+  #[target_feature(enable = "sse2,ssse3,pclmulqdq")]
+  pub(super) fn fold(crc: u32, bytes: &[u8]) -> [u8; 16] {
+    let (blocks, _) = bytes.as_chunks::<16>();
+    let (first, mut rest) = blocks.split_at(4);
+    // The register enters above the run's first four bytes.
+    let mut lanes = [
+      _mm_xor_si128(load(&first[0]), _mm_set_epi32(crc as i32, 0, 0, 0)),
+      load(&first[1]),
+      load(&first[2]),
+      load(&first[3]),
+    ];
+    let by = constants(FOLD_512);
+    while let Some((step, after)) = rest.split_first_chunk::<4>() {
+      lanes[0] = _mm_xor_si128(forward(lanes[0], by), load(&step[0]));
+      lanes[1] = _mm_xor_si128(forward(lanes[1], by), load(&step[1]));
+      lanes[2] = _mm_xor_si128(forward(lanes[2], by), load(&step[2]));
+      lanes[3] = _mm_xor_si128(forward(lanes[3], by), load(&step[3]));
+      rest = after;
+    }
+    let mut lane = _mm_xor_si128(
+      _mm_xor_si128(
+        forward(lanes[0], constants(FOLD_384)),
+        forward(lanes[1], constants(FOLD_256)),
+      ),
+      _mm_xor_si128(forward(lanes[2], constants(FOLD_128)), lanes[3]),
+    );
+    let by = constants(FOLD_128);
+    for block in rest {
+      lane = _mm_xor_si128(forward(lane, by), load(block));
+    }
+    let reversed = _mm_set_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    let mut out = [0u8; 16];
+    // SAFETY: `out` is 16 writable bytes, and the store is unaligned.
+    unsafe { _mm_storeu_si128(out.as_mut_ptr().cast(), _mm_shuffle_epi8(lane, reversed)) };
+    out
+  }
+}
+
+/// Carry-less folding by PMULL.
+#[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
+#[allow(unsafe_code)]
+mod aarch64 {
+  use core::arch::aarch64::*;
+
+  use super::{FOLD_128, FOLD_256, FOLD_384, FOLD_512};
+
+  /// Whether this processor has what [`fold`] is compiled for.
+  #[inline]
+  pub(super) fn found() -> bool {
+    #[cfg(feature = "std")]
+    {
+      std::arch::is_aarch64_feature_detected!("aes")
+        && std::arch::is_aarch64_feature_detected!("neon")
+    }
+    #[cfg(not(feature = "std"))]
+    {
+      cfg!(all(target_feature = "aes", target_feature = "neon"))
+    }
+  }
+
+  /// 16 bytes of the run as a lane, the first byte the highest terms: the
+  /// high half and the low half.
+  #[inline]
+  #[target_feature(enable = "neon")]
+  fn load(block: &[u8; 16]) -> (u64, u64) {
+    // SAFETY: `block` is 16 readable bytes.
+    let bytes = unsafe { vld1q_u8(block.as_ptr()) };
+    // Each half's bytes reversed: its first byte becomes its highest.
+    let halves = vreinterpretq_u64_u8(vrev64q_u8(bytes));
+    (vgetq_lane_u64::<0>(halves), vgetq_lane_u64::<1>(halves))
+  }
+
+  /// `lane` moved forward over a fold's distance, and `next` added.
+  #[inline]
+  #[target_feature(enable = "neon,aes")]
+  fn forward((high, low): (u64, u64), by: (u64, u64), next: (u64, u64)) -> (u64, u64) {
+    let product = vmull_p64(high, by.0) ^ vmull_p64(low, by.1);
+    ((product >> 64) as u64 ^ next.0, product as u64 ^ next.1)
+  }
+
+  /// The 16 bytes congruent to every whole 16-byte block of `bytes`, the
+  /// register `crc` before them. `bytes` holds 64 or more.
+  #[target_feature(enable = "neon,aes")]
+  pub(super) fn fold(crc: u32, bytes: &[u8]) -> [u8; 16] {
+    let (blocks, _) = bytes.as_chunks::<16>();
+    let (first, mut rest) = blocks.split_at(4);
+    // The register enters above the run's first four bytes.
+    let entry = load(&first[0]);
+    let mut lanes = [
+      (entry.0 ^ (u64::from(crc) << 32), entry.1),
+      load(&first[1]),
+      load(&first[2]),
+      load(&first[3]),
+    ];
+    while let Some((step, after)) = rest.split_first_chunk::<4>() {
+      lanes[0] = forward(lanes[0], FOLD_512, load(&step[0]));
+      lanes[1] = forward(lanes[1], FOLD_512, load(&step[1]));
+      lanes[2] = forward(lanes[2], FOLD_512, load(&step[2]));
+      lanes[3] = forward(lanes[3], FOLD_512, load(&step[3]));
+      rest = after;
+    }
+    let mut lane = forward(lanes[0], FOLD_384, lanes[3]);
+    lane = forward(lanes[1], FOLD_256, lane);
+    lane = forward(lanes[2], FOLD_128, lane);
+    for block in rest {
+      lane = forward(lane, FOLD_128, load(block));
+    }
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&lane.0.to_be_bytes());
+    out[8..].copy_from_slice(&lane.1.to_be_bytes());
+    out
+  }
+}
+
+#[cfg(all(test, feature = "alloc"))]
+mod tests {
+  use std::{vec, vec::Vec};
+
+  use super::*;
+
+  /// The register after `bytes`, a bit at a time: the definition, which
+  /// the tables are held to.
+  fn bitwise(mut crc: u32, bytes: &[u8]) -> u32 {
+    for &byte in bytes {
+      crc ^= u32::from(byte) << 24;
+      for _ in 0..8 {
+        crc = if crc & 0x8000_0000 != 0 {
+          (crc << 1) ^ POLYNOMIAL
+        } else {
+          crc << 1
+        };
+      }
+    }
+    crc
+  }
+
+  /// Bytes no polynomial arithmetic favours: a multiplicative congruential
+  /// stream, the same on every run.
+  fn noise(len: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..len)
+      .map(|_| {
+        state = state
+          .wrapping_mul(6_364_136_223_846_793_005)
+          .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 56) as u8
+      })
+      .collect()
+  }
+
+  /// **The checksum is the one RFC 3533 names**: the polynomial
+  /// `0x04C11DB7`, most significant bit first, from zero, the remainder as
+  /// it is — `0x89A1897F` over `123456789`, and zero over nothing.
+  #[test]
+  fn the_check_value_is_the_unreflected_polynomials() {
+    assert_eq!(scalar(0, b"123456789"), 0x89A1_897F);
+    assert_eq!(update(0, b"123456789"), 0x89A1_897F);
+    assert_eq!(scalar(0, b""), 0);
+    assert_eq!(update(0x1234_5678, b""), 0x1234_5678);
+  }
+
+  /// **The tables answer the definition**: every length up to several
+  /// steps of eight, from zero and from a register of no particular
+  /// value.
+  #[test]
+  fn the_tables_answer_the_definition() {
+    let bytes = noise(300, 1);
+    for len in 0..bytes.len() {
+      for crc in [0, 0xFFFF_FFFF, 0x89A1_897F] {
+        assert_eq!(
+          scalar(crc, &bytes[..len]),
+          bitwise(crc, &bytes[..len]),
+          "{len}"
+        );
+      }
+    }
+  }
+
+  /// **Every road answers the scalar checksum**: every length from
+  /// nothing up past several folds of 64 bytes and a page's largest, at
+  /// every alignment of the run in memory, from zero and from a register
+  /// of no particular value. On a processor with no carry-less multiply,
+  /// and under Miri, the roads are one, and the law holds of it.
+  #[test]
+  fn every_road_answers_the_scalar_checksum() {
+    let lens = if cfg!(miri) { 200 } else { 1100 };
+    let bytes = noise(lens + 16, 2);
+    for align in 0..16 {
+      for len in 0..=lens {
+        let run = &bytes[align..align + len];
+        for crc in [0, 0xDEAD_BEEF] {
+          assert_eq!(
+            update(crc, run),
+            scalar(crc, run),
+            "length {len} at {align}"
+          );
+        }
+      }
+    }
+    if !cfg!(miri) {
+      let bytes = noise(65_307 + 16, 3);
+      for align in 0..16 {
+        for len in [4096, 65_024, 65_025, 65_052, 65_307] {
+          let run = &bytes[align..align + len];
+          assert_eq!(update(0, run), scalar(0, run), "length {len} at {align}");
+        }
+      }
+    }
+  }
+
+  /// **Runs join on every road**: the register after two runs is the
+  /// register after their bytes in one, wherever the cut falls — the way a
+  /// page's header and body are summed.
+  #[test]
+  fn runs_join_wherever_they_are_cut() {
+    let len = if cfg!(miri) { 150 } else { 700 };
+    let bytes = noise(len, 4);
+    let whole = scalar(0, &bytes);
+    for cut in 0..=len {
+      let (head, tail) = bytes.split_at(cut);
+      assert_eq!(update(update(0, head), tail), whole, "cut at {cut}");
+    }
+  }
+
+  /// **The folding's constants are powers of `x` modulo the polynomial**:
+  /// `x³²` reduces to the polynomial's low terms, and a power below 32 is
+  /// itself.
+  #[test]
+  fn the_fold_constants_are_powers_of_x() {
+    assert_eq!(x_pow_mod(0), 1);
+    assert_eq!(x_pow_mod(31), 0x8000_0000);
+    assert_eq!(x_pow_mod(32), u64::from(POLYNOMIAL));
+    // xⁿ mod P is the register after a one and n − 32 bits of zeros, which
+    // the definition computes a byte at a time.
+    for bytes in 0..40usize {
+      let mut run = vec![0u8; bytes + 4];
+      run[3] = 1;
+      let expected = bitwise(0, &run);
+      assert_eq!(
+        x_pow_mod(32 + 8 * bytes as u32),
+        u64::from(expected),
+        "{bytes}"
+      );
+    }
+  }
+
+  /// **The road taken is one this build can take.**
+  #[test]
+  fn the_road_taken_is_this_targets() {
+    let roads: &[Road] = if cfg!(miri) {
+      &[Road::Scalar]
+    } else if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
+      &[Road::Scalar, Road::Pclmulqdq]
+    } else if cfg!(all(target_arch = "aarch64", target_endian = "little")) {
+      &[Road::Scalar, Road::Pmull]
+    } else {
+      &[Road::Scalar]
+    };
+    assert!(roads.contains(&Road::taken()), "{:?}", Road::taken());
+  }
+}

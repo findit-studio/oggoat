@@ -1,0 +1,394 @@
+//! Theora in Ogg (the Theora specification, appendix A.2).
+//!
+//! # The headers
+//!
+//! Three, handed over in one buffer as Vorbis's are
+//! ([`Headers::from_extradata`]): the identification header, a comment
+//! header and the setup header. The identification header is written
+//! alone on the stream's first page; the comment header — `\x81theora`
+//! and this crate's comment, with no framing bit, in the place of the
+//! encoder's — and the setup header follow from the second page, the
+//! setup ending its page.
+//!
+//! # The position
+//!
+//! A position is two counts in one field, split at the shift the
+//! identification header states (`KFGSHIFT`): above it, the count of
+//! frames through the last key frame; below it, the frames since
+//! (appendix A.2.3). The stream's clock is its frame rate, and a frame
+//! that ends at `t` ticks is the `t`-th frame — from a stream of version
+//! 3.2.1 on; before it the counts are of the frame's start, as FFmpeg's
+//! writer has them (`ogg_write_packet_internal`, `oggenc.c` 696–708 in
+//! FFmpeg 9.0.1).
+//!
+//! Whether a frame is a key frame is the packet's own word: its second
+//! bit clear, of a packet that holds a frame at all (section 7.1). A
+//! packet of no bytes repeats the frame before it, and is no key frame.
+//! What the field cannot state is refused by name: a stream that opens on
+//! a frame that is not a key frame ([`PacketRefusal::StartsOnInterFrame`]),
+//! a frame further from its key frame than the shift counts
+//! ([`PacketRefusal::KeyFrameDistance`]), a frame that ends where the one
+//! before it did ([`PacketRefusal::FrameRepeated`]).
+//!
+//! # The page
+//!
+//! A key frame has its page to itself, and so has a frame that ends more
+//! than a tick after the one before it: a page states the position of
+//! its last packet alone, and a reader finds a key frame, or the time
+//! after a gap, by a page that states it (`ogg_buffer_data`, `oggenc.c`
+//! 242–256).
+
+use super::{HeaderRefusal, Packet, PacketRefusal, Placed, TickRate, position, split_xiph};
+use crate::page::{GranulePosition, Placement};
+
+/// The comment header's prefix: its packet type, and the codec's name.
+pub const COMMENT_PREFIX: &[u8; 7] = b"\x81theora";
+
+/// The bytes of an identification header.
+const IDENTIFICATION_BYTES: usize = 42;
+
+/// A stream's identification and setup headers, judged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Headers<'a> {
+  identification: &'a [u8],
+  setup: &'a [u8],
+}
+
+impl<'a> Headers<'a> {
+  /// The headers in an encoder's extradata, as FFmpeg's hand them: three
+  /// packets in Xiph's lacing, or behind 16-bit lengths. The comment
+  /// header among them is not kept.
+  pub fn from_extradata(extradata: &'a [u8]) -> Result<Self, HeaderRefusal> {
+    let [identification, _, setup] =
+      split_xiph(extradata, IDENTIFICATION_BYTES).ok_or(HeaderRefusal::XiphHeaders)?;
+    Self::new(identification, setup)
+  }
+
+  /// The identification header and the setup header, each a packet.
+  pub fn new(identification: &'a [u8], setup: &'a [u8]) -> Result<Self, HeaderRefusal> {
+    let opens = identification.len() == IDENTIFICATION_BYTES
+      && &identification[..7] == b"\x80theora"
+      // Version 3.2, and a frame rate of two terms.
+      && identification[7..9] == [3, 2]
+      && identification[22..26] != [0; 4]
+      && identification[26..30] != [0; 4];
+    if !opens {
+      return Err(HeaderRefusal::TheoraIdentification);
+    }
+    if !setup.starts_with(b"\x82theora") {
+      return Err(HeaderRefusal::TheoraSetup);
+    }
+    Ok(Self {
+      identification,
+      setup,
+    })
+  }
+
+  /// The identification header packet.
+  pub const fn identification(&self) -> &'a [u8] {
+    self.identification
+  }
+
+  /// The setup header packet.
+  pub const fn setup(&self) -> &'a [u8] {
+    self.setup
+  }
+
+  /// The stream's clock: its frame rate, `FRN` frames every `FRD`
+  /// seconds.
+  pub const fn tick_rate(&self) -> TickRate {
+    let id = self.identification;
+    TickRate::new(
+      u32::from_be_bytes([id[22], id[23], id[24], id[25]]),
+      u32::from_be_bytes([id[26], id[27], id[28], id[29]]),
+    )
+  }
+
+  /// The shift: the bits of a position that count the frames since a key
+  /// frame.
+  pub const fn key_frame_shift(&self) -> u8 {
+    (self.identification[40] & 3) << 3 | self.identification[41] >> 5
+  }
+
+  /// Whether a position counts a frame at its end: a stream of version
+  /// 3.2.1 or later.
+  pub const fn counts_frame_ends(&self) -> bool {
+    self.identification[9] >= 1
+  }
+
+  /// The timeline of the stream these headers open.
+  pub const fn timeline(&self) -> Timeline {
+    Timeline {
+      shift: self.key_frame_shift(),
+      ends: self.counts_frame_ends(),
+      key: None,
+      last: None,
+    }
+  }
+}
+
+/// Whether a data packet holds a key frame, by its own first byte: `None`
+/// where that byte says it is a header.
+pub const fn is_key_frame(packet: &[u8]) -> Option<bool> {
+  match packet {
+    // A packet of no bytes repeats the frame before it.
+    [] => Some(false),
+    [first, ..] if *first & 0x80 != 0 => None,
+    [first, ..] => Some(*first & 0x40 == 0),
+  }
+}
+
+/// The position rule: see [the module](self).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timeline {
+  shift: u8,
+  /// Whether a position counts a frame at its end.
+  ends: bool,
+  /// The count of the last key frame.
+  key: Option<u64>,
+  /// The count of the last frame.
+  last: Option<u64>,
+}
+
+impl Timeline {
+  /// Where `packet` lies, and the timeline after it.
+  pub fn place(&self, packet: &Packet<'_>) -> Result<(Self, Placed), PacketRefusal> {
+    let key = is_key_frame(packet.data()).ok_or(PacketRefusal::TheoraNotAFrame)?;
+    let unrepresentable = PacketRefusal::Unrepresentable {
+      pts: packet.pts(),
+      duration: packet.duration(),
+    };
+    let (ended, end) = position(packet, 0)?;
+    let count = if self.ends {
+      ended.get()
+    } else {
+      u64::try_from(packet.pts()).map_err(|_| unrepresentable)?
+    };
+    if let Some(last) = self.last {
+      if count == last {
+        return Err(PacketRefusal::FrameRepeated { end });
+      }
+      if count < last {
+        return Err(PacketRefusal::TimeWentBack {
+          last: end + (last - count) as i64,
+          offered: end,
+        });
+      }
+    }
+    let from = if key {
+      count
+    } else {
+      self.key.ok_or(PacketRefusal::StartsOnInterFrame)?
+    };
+    let since = count - from;
+    let most = (1u64 << self.shift) - 1;
+    if since > most {
+      return Err(PacketRefusal::KeyFrameDistance {
+        frames: since,
+        most,
+      });
+    }
+    // The key frame's count has the bits above the shift, less the sign.
+    if from > GranulePosition::MAX.get() >> self.shift {
+      return Err(unrepresentable);
+    }
+    let position = GranulePosition::new(from << self.shift | since).ok_or(unrepresentable)?;
+    let alone = key || self.last.is_none_or(|last| count > last + 1);
+    Ok((
+      Self {
+        key: Some(from),
+        last: Some(count),
+        ..*self
+      },
+      Placed {
+        position,
+        placement: if alone {
+          Placement::Alone
+        } else {
+          Placement::Shared
+        },
+        end,
+      },
+    ))
+  }
+}
+
+#[cfg(all(test, feature = "alloc"))]
+pub(crate) mod tests {
+  use std::{vec, vec::Vec};
+
+  use super::*;
+
+  /// An identification header of version 3.2.`revision`, `rate` frames a
+  /// second, the key frame shift `shift`.
+  pub(crate) fn identification(revision: u8, rate: (u32, u32), shift: u8) -> Vec<u8> {
+    let mut header = vec![0; IDENTIFICATION_BYTES];
+    header[..7].copy_from_slice(b"\x80theora");
+    header[7..10].copy_from_slice(&[3, 2, revision]);
+    header[22..26].copy_from_slice(&rate.0.to_be_bytes());
+    header[26..30].copy_from_slice(&rate.1.to_be_bytes());
+    header[40] = shift >> 3;
+    header[41] = shift << 5;
+    header
+  }
+
+  const KEY: &[u8] = &[0x00, 1, 2];
+  const INTER: &[u8] = &[0x40, 1, 2];
+
+  fn timeline(revision: u8, shift: u8) -> Timeline {
+    let header = identification(revision, (30, 1), shift);
+    Headers::new(&header, b"\x82theora")
+      .expect("headers")
+      .timeline()
+  }
+
+  /// **The identification header states the clock and the shift**, each
+  /// where the format packs it.
+  #[test]
+  fn the_identification_header_states_the_clock_and_the_shift() {
+    for shift in [0u8, 1, 6, 31] {
+      let header = identification(1, (30_000, 1001), shift);
+      let headers = Headers::new(&header, b"\x82theora").expect("headers");
+      assert_eq!(headers.key_frame_shift(), shift);
+      assert_eq!(headers.tick_rate(), TickRate::new(30_000, 1001));
+      assert!(headers.counts_frame_ends());
+    }
+    let old = identification(0, (25, 1), 6);
+    assert!(
+      !Headers::new(&old, b"\x82theora")
+        .expect("headers")
+        .counts_frame_ends()
+    );
+  }
+
+  /// **Headers a reader would not open are refused by name**: an
+  /// identification header of another length, another signature or version, a frame rate of
+  /// a zero term, and a setup header of another type.
+  #[test]
+  fn headers_a_reader_would_not_open_are_refused() {
+    let good = identification(1, (25, 1), 6);
+    let setup = b"\x82theora";
+    assert!(Headers::new(&good, setup).is_ok());
+    let spoil = |at: usize, byte: u8| {
+      let mut header = good.clone();
+      header[at] = byte;
+      Headers::new(&header, setup).map(|_| ())
+    };
+    for (at, byte) in [(0, 0x81), (3, b'x'), (7, 4), (8, 1), (25, 0), (29, 0)] {
+      assert_eq!(
+        spoil(at, byte),
+        Err(HeaderRefusal::TheoraIdentification),
+        "{at}"
+      );
+    }
+    assert_eq!(
+      Headers::new(&good[..41], setup),
+      Err(HeaderRefusal::TheoraIdentification)
+    );
+    assert_eq!(
+      Headers::new(&good, b"\x81theora"),
+      Err(HeaderRefusal::TheoraSetup)
+    );
+    assert_eq!(
+      Headers::from_extradata(&[2, 200, 1]),
+      Err(HeaderRefusal::XiphHeaders)
+    );
+  }
+
+  /// **A position is the key frame's count above the shift and the
+  /// frames since below it**, a key frame alone on its page and the
+  /// frames after it sharing theirs.
+  #[test]
+  fn a_position_splits_at_the_shift() {
+    let mut timeline = timeline(1, 6);
+    let frames = [
+      (KEY, 1 << 6, Placement::Alone),
+      (INTER, 1 << 6 | 1, Placement::Shared),
+      (&[][..], 1 << 6 | 2, Placement::Shared),
+      (KEY, 4 << 6, Placement::Alone),
+      (INTER, 4 << 6 | 1, Placement::Shared),
+    ];
+    for (index, (data, position, placement)) in frames.into_iter().enumerate() {
+      let (next, placed) = timeline
+        .place(&Packet::new(data, index as i64, 1))
+        .expect("a frame in order");
+      assert_eq!(placed.position.get(), position, "frame {index}");
+      assert_eq!(placed.placement, placement, "frame {index}");
+      assert_eq!(placed.end, index as i64 + 1);
+      timeline = next;
+    }
+  }
+
+  /// **Before version 3.2.1 a position counts a frame at its start**: the
+  /// first frame is frame zero.
+  #[test]
+  fn an_old_stream_counts_a_frame_at_its_start() {
+    let timeline = timeline(0, 6);
+    let (timeline, placed) = timeline.place(&Packet::new(KEY, 0, 1)).expect("the first");
+    assert_eq!(placed.position.get(), 0);
+    let (_, placed) = timeline
+      .place(&Packet::new(INTER, 1, 1))
+      .expect("the second");
+    assert_eq!(placed.position.get(), 1);
+  }
+
+  /// **A frame after a gap has its page to itself**, so that a page
+  /// states its time.
+  #[test]
+  fn a_frame_after_a_gap_lies_alone() {
+    let timeline = timeline(1, 6);
+    let (timeline, _) = timeline.place(&Packet::new(KEY, 0, 1)).expect("the first");
+    let (timeline, placed) = timeline
+      .place(&Packet::new(INTER, 5, 1))
+      .expect("after a gap");
+    assert_eq!(placed.position.get(), 1 << 6 | 5);
+    assert_eq!(placed.placement, Placement::Alone);
+    let (_, placed) = timeline.place(&Packet::new(INTER, 6, 1)).expect("in step");
+    assert_eq!(placed.placement, Placement::Shared);
+  }
+
+  /// **What the field cannot state is refused by name**: a header among
+  /// the frames, a stream opening on a frame that is not a key frame, a
+  /// frame past the shift's count, a frame that ends where the last did
+  /// or before it — each leaving the timeline as it was.
+  #[test]
+  fn what_the_field_cannot_state_is_refused() {
+    let fresh = timeline(1, 2);
+    assert_eq!(
+      fresh.place(&Packet::new(&[0x80], 0, 1)),
+      Err(PacketRefusal::TheoraNotAFrame)
+    );
+    assert_eq!(
+      fresh.place(&Packet::new(INTER, 0, 1)),
+      Err(PacketRefusal::StartsOnInterFrame)
+    );
+    assert_eq!(
+      fresh.place(&Packet::new(&[], 0, 1)),
+      Err(PacketRefusal::StartsOnInterFrame)
+    );
+    let mut timeline = fresh;
+    for index in 0..4 {
+      let data = if index == 0 { KEY } else { INTER };
+      timeline = timeline
+        .place(&Packet::new(data, index, 1))
+        .expect("within the shift")
+        .0;
+    }
+    assert_eq!(
+      timeline.place(&Packet::new(INTER, 4, 1)),
+      Err(PacketRefusal::KeyFrameDistance { frames: 4, most: 3 })
+    );
+    assert_eq!(
+      timeline.place(&Packet::new(INTER, 3, 1)),
+      Err(PacketRefusal::FrameRepeated { end: 4 })
+    );
+    assert_eq!(
+      timeline.place(&Packet::new(INTER, 1, 1)),
+      Err(PacketRefusal::TimeWentBack {
+        last: 4,
+        offered: 2
+      })
+    );
+    assert!(timeline.place(&Packet::new(KEY, 4, 1)).is_ok());
+  }
+}
