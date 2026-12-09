@@ -185,16 +185,15 @@ impl TickRate {
   /// longer: whether a page that opens at one and ends at the other spans
   /// a page duration.
   pub const fn spans(&self, start: i64, end: i64, nanos: u128) -> bool {
-    // (end − start) · seconds / ticks ≥ nanos / 10⁹, the rate positive:
-    // the left is below 2⁶⁴ · 2³² · 2³⁰, and a `Duration`'s nanoseconds
-    // below 2⁹⁴, so that each product is within 127 bits.
-    let nanos = if nanos > i128::MAX as u128 >> 32 {
-      i128::MAX >> 32
-    } else {
-      nanos as i128
-    };
-    (end as i128 - start as i128) * (self.seconds as i128) * 1_000_000_000
-      >= nanos * (self.ticks as i128)
+    // (end − start) · seconds · 10⁹ ≥ nanos · ticks, exactly. The left is
+    // below 2⁶⁴ · 2³² · 2³⁰ in magnitude, within 127 bits; the right is
+    // whatever the product is, and where it passes what the left can be —
+    // 128 bits, or the 127 of the signed — the span falls short of it.
+    let span = (end as i128 - start as i128) * (self.seconds as i128) * 1_000_000_000;
+    match nanos.checked_mul(self.ticks as u128) {
+      Some(asked) if asked <= i128::MAX as u128 => span >= asked as i128,
+      _ => false,
+    }
   }
 
   /// Whether `left` ticks of this clock end before `right` ticks of
@@ -707,5 +706,37 @@ mod tests {
     assert!(!video.spans(0, 29, 1_000_000_000));
     assert!(!audio.spans(i64::MIN, i64::MAX, u128::MAX));
     assert!(audio.spans(i64::MIN, i64::MAX, 1 << 60));
+  }
+
+  /// **A span is compared exactly, at every clock**: at the widest span
+  /// 64 bits hold and the slowest clock 32 bits state, the answer is the
+  /// one the exact product gives, on either side of it — never one made
+  /// of a bound clamped before the product.
+  #[test]
+  fn a_span_is_compared_exactly_at_every_clock() {
+    let slowest = TickRate::new(1, u32::MAX);
+    // (2⁶⁴ − 1) · (2³² − 1) · 10⁹ nanoseconds.
+    let widest = (u64::MAX as u128) * (u32::MAX as u128) * 1_000_000_000;
+    assert!(widest < u128::MAX && widest > i128::MAX as u128 >> 32);
+    assert!(slowest.spans(i64::MIN, i64::MAX, widest));
+    assert!(!slowest.spans(i64::MIN, i64::MAX, widest + 1));
+    assert!(!slowest.spans(i64::MIN, i64::MAX, u128::MAX));
+    // A product past 128 bits is past any span.
+    let fastest = TickRate::new(u32::MAX, 1);
+    assert!(!fastest.spans(i64::MIN, i64::MAX, u128::MAX));
+    assert!(!fastest.spans(i64::MIN, i64::MAX, u128::MAX / 2));
+    // One tick of the fastest clock is 1/(2³² − 1) s: a nanosecond is
+    // spanned by five of them, and not by four.
+    assert!(fastest.spans(0, 5, 1));
+    assert!(!fastest.spans(0, 4, 1));
+    // No ticks span no time, and ticks that go back span none.
+    assert!(slowest.spans(5, 5, 0));
+    assert!(!slowest.spans(5, 5, 1));
+    assert!(!slowest.spans(5, 4, 0));
+    // Large terms on both sides: 90 ticks of 90 000 every 1001 seconds
+    // are 1.001 s exactly, and 89 fall short of it.
+    let ntsc = TickRate::new(90_000, 1001);
+    assert!(ntsc.spans(0, 90, 1_001_000_000));
+    assert!(!ntsc.spans(0, 89, 1_001_000_000));
   }
 }
