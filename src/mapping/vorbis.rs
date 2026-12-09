@@ -819,6 +819,19 @@ pub(crate) mod tests {
       Err(HeaderRefusal::XiphHeaders)
     );
     let good = identification(1, 8000);
+    // Behind 16-bit lengths: whole, the three; with bytes after the
+    // third, refused, not cut short of them.
+    let mut wide = Vec::new();
+    for packet in [&good[..], b"\x03vorbis", &setup] {
+      wide.extend_from_slice(&(packet.len() as u16).to_be_bytes());
+      wide.extend_from_slice(packet);
+    }
+    assert!(Headers::from_extradata(&wide).is_ok());
+    wide.extend_from_slice(b"eleven byte");
+    assert_eq!(
+      Headers::from_extradata(&wide),
+      Err(HeaderRefusal::XiphHeaders)
+    );
     assert!(Headers::new(&good, &setup).is_ok());
     let spoil = |at: usize, byte: u8| {
       let mut header = good.clone();

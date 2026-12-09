@@ -257,8 +257,8 @@ pub enum HeaderRefusal {
   OpusChannelMapping,
   /// Vorbis or Theora: the extradata is not three packets as Xiph laces
   /// them — a count of two, the first two lengths, the packets — nor
-  /// three behind 16-bit lengths.
-  #[error("the extradata does not hold three header packets")]
+  /// three behind 16-bit lengths and nothing after them.
+  #[error("the extradata is not three header packets")]
   XiphHeaders,
   /// Vorbis: the first packet is not an identification header — 30 bytes
   /// opening `\x01vorbis`, version 0, a channel, a sample rate, two block
@@ -547,7 +547,9 @@ pub(crate) fn position_of(ticks: i64, offset: u64) -> Option<GranulePosition> {
 /// FFmpeg 9.0.1): a byte of two, the first two lengths, each the sum of
 /// bytes of 255 and one below it, then the packets back to back — or,
 /// where the first two bytes are `first` as a 16-bit length, each packet
-/// behind its 16-bit length, most significant byte first.
+/// behind its 16-bit length, most significant byte first, and nothing
+/// after the third: bytes past it are no packet's, and a split that left
+/// them would drop them unsaid.
 pub(crate) fn split_xiph(extradata: &[u8], first: usize) -> Option<[&[u8]; 3]> {
   if extradata.len() >= 6 && usize::from(u16::from_be_bytes([extradata[0], extradata[1]])) == first
   {
@@ -558,7 +560,7 @@ pub(crate) fn split_xiph(extradata: &[u8], first: usize) -> Option<[&[u8]; 3]> {
       let len = usize::from(u16::from_be_bytes(*len));
       (*packet, rest) = tail.split_at_checked(len)?;
     }
-    return Some(packets);
+    return rest.is_empty().then_some(packets);
   }
   let (&count, mut rest) = extradata.split_first()?;
   if count != 2 {
@@ -630,6 +632,13 @@ mod tests {
       wide.extend_from_slice(packet);
     }
     assert_eq!(split_xiph(&wide, 30), Some(packets));
+    // Behind 16-bit lengths, a byte after the third packet is no
+    // packet's: the buffer is refused, not split short of it.
+    for tail in [&[0u8][..], b"identifiable"] {
+      let mut longer = wide.clone();
+      longer.extend_from_slice(tail);
+      assert_eq!(split_xiph(&longer, 30), None);
+    }
   }
 
   /// **Lacing that does not hold its packets is refused**: an empty

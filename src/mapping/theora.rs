@@ -342,6 +342,19 @@ pub(crate) mod tests {
       Headers::from_extradata(&[2, 200, 1]),
       Err(HeaderRefusal::XiphHeaders)
     );
+    // Behind 16-bit lengths, as FFmpeg's encoder hands them: whole, the
+    // three; with bytes after the third, refused, not cut short of them.
+    let mut wide = Vec::new();
+    for packet in [&good[..], b"\x81theora", setup] {
+      wide.extend_from_slice(&(packet.len() as u16).to_be_bytes());
+      wide.extend_from_slice(packet);
+    }
+    assert!(Headers::from_extradata(&wide).is_ok());
+    wide.extend_from_slice(b"eleven byte");
+    assert_eq!(
+      Headers::from_extradata(&wide),
+      Err(HeaderRefusal::XiphHeaders)
+    );
   }
 
   /// **A position is the key frame's count above the shift and the
