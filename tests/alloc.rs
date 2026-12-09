@@ -14,7 +14,6 @@ use std::{
 
 use oggoat::{
   comment::Comment,
-  io::Writer,
   mapping::{Packet, flac, opus, theora, vorbis, vp8},
   mux::{Codec, MuxOpenError, Muxer, Options, Pages, Track},
   page::{BODY_BYTES_MAX, GranulePosition, LogicalStream, Placement, Serial},
@@ -368,8 +367,11 @@ fn the_framing_allocates_nothing() {
 
 /// **The adapter adds no allocation of its own**: over a sink that makes
 /// none, a packet written allocates nothing.
+#[cfg(feature = "std")]
 #[test]
 fn the_adapter_adds_no_allocation() {
+  use oggoat::io::Writer;
+
   /// A sink that counts.
   struct Count(u64);
   impl std::io::Write for Count {

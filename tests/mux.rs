@@ -8,9 +8,10 @@ mod support;
 
 use std::time::Duration;
 
+#[cfg(feature = "std")]
+use oggoat::io::{WriteError, Writer};
 use oggoat::{
   comment::{Chapter, Comment, CommentRefusal, VENDOR},
-  io::{WriteError, Writer},
   mapping::{HeaderRefusal, Packet, PacketRefusal, flac, opus, theora, vorbis, vp8},
   mux::{Codec, MuxOpenError, MuxRefusal, Muxer, Options, Pages, Track},
   page::{BODY_BYTES_MAX, Serial},
@@ -740,11 +741,13 @@ fn a_table_a_muxer_cannot_open_is_refused_by_name() {
 }
 
 /// A sink that takes `room` bytes and then fails.
+#[cfg(feature = "std")]
 struct Failing {
   taken: Vec<u8>,
   room: usize,
 }
 
+#[cfg(feature = "std")]
 impl std::io::Write for Failing {
   fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
     if self.room == 0 {
@@ -764,6 +767,7 @@ impl std::io::Write for Failing {
 /// **The adapter writes the muxer's pages, and nothing else**: the same
 /// bytes as the pages read by hand, their count what each track's counts
 /// sum to — and a refusal writes no byte.
+#[cfg(feature = "std")]
 #[test]
 fn the_adapter_writes_the_muxers_pages_and_nothing_else() {
   let material = Material::new();
@@ -857,6 +861,7 @@ fn the_adapter_writes_the_muxers_pages_and_nothing_else() {
 /// **A sink that fails ends the output there**: the error is handed back,
 /// and every later call is refused by name — at the table, in the
 /// headers, in a packet's pages and at the end.
+#[cfg(feature = "std")]
 #[test]
 fn a_sink_that_fails_ends_the_output_there() {
   let material = Material::new();

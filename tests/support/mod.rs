@@ -305,13 +305,18 @@ pub fn noise(len: usize, seed: u64) -> Vec<u8> {
     .collect()
 }
 
+/// A packet as the `ogg` crate's reader hands it over: its bytes, the
+/// position of the page it completes on, and whether it is marked its
+/// stream's last.
+pub type OggCratePacket = (Vec<u8>, u64, bool);
+
 /// The packets the `ogg` crate's reader finds in `bytes`, stream by
 /// stream in the order of their first pages: each packet's bytes, the
 /// position of the page it completes on, and whether it is marked its
 /// stream's last. The reader checks every page's checksum.
-pub fn read_with_ogg_crate(bytes: &[u8]) -> Vec<(u32, Vec<(Vec<u8>, u64, bool)>)> {
+pub fn read_with_ogg_crate(bytes: &[u8]) -> Vec<(u32, Vec<OggCratePacket>)> {
   let mut reader = ogg::PacketReader::new(std::io::Cursor::new(bytes));
-  let mut streams: Vec<(u32, Vec<(Vec<u8>, u64, bool)>)> = Vec::new();
+  let mut streams: Vec<(u32, Vec<OggCratePacket>)> = Vec::new();
   while let Some(packet) = reader
     .read_packet()
     .expect("a stream the `ogg` crate reads")

@@ -36,6 +36,20 @@ serde_json = "1"
 tempfile = "3"
 criterion = "0.8"
 
+# The laws of the multiplexer need it, and those that read a whole stream
+# back through the readers write it with the adapter.
+[[test]]
+name = "mux"
+required-features = ["alloc"]
+
+[[test]]
+name = "alloc"
+required-features = ["alloc"]
+
+[[test]]
+name = "readers"
+required-features = ["std"]
+
 [[bench]]
 name = "crc"
 harness = false
@@ -43,6 +57,7 @@ harness = false
 [[bench]]
 name = "pages"
 harness = false
+required-features = ["alloc"]
 
 [profile.bench]
 opt-level = 3
