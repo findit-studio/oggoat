@@ -291,8 +291,12 @@ fn an_allocation_that_fails_is_an_error_the_caller_sees() {
   let material = Material::new();
   let tracks = material.tracks();
   let (_, asked) = watch(|| Muxer::open(&tracks, Options::default()).map(|_| ()));
-  let mut refused = Vec::with_capacity(asked.allocations);
-  for nth in 0..asked.allocations {
+  assert_eq!(asked.allocations, tracks.len() + 2);
+  // Miri zeroes a page buffer a byte at a time: there, the first of the
+  // page buffers stands for the rest, which the same line asks for.
+  let failed_in_turn = if cfg!(miri) { 3 } else { asked.allocations };
+  let mut refused = Vec::with_capacity(failed_in_turn);
+  for nth in 0..failed_in_turn {
     let (answer, failed) =
       watch(|| failing(nth, || Muxer::open(&tracks, Options::default()).map(|_| ())));
     assert_eq!(failed.held, 0, "allocation {nth}: nothing is held");
@@ -326,12 +330,13 @@ fn an_allocation_that_fails_is_an_error_the_caller_sees() {
 
   // A comment of any size is one more allocation of its size, or the
   // refusal of it.
-  let long = "x".repeat(1 << 20);
+  let long_bytes = if cfg!(miri) { 1 << 12 } else { 1 << 20 };
+  let long = "x".repeat(long_bytes);
   let fields = [("LYRICS", long.as_str())];
   let track = [tracks[0].with_comment(Comment::new().with_fields(&fields))];
   let answer = failing(0, || Muxer::open(&track, Options::default()).map(|_| ()));
   assert!(
-    matches!(answer, Err(MuxOpenError::OutOfMemory { bytes }) if bytes > 1 << 20),
+    matches!(answer, Err(MuxOpenError::OutOfMemory { bytes }) if bytes > long_bytes),
     "{answer:?}"
   );
 }
@@ -340,6 +345,8 @@ fn an_allocation_that_fails_is_an_error_the_caller_sees() {
 /// array, its packets and its end.
 #[test]
 fn the_framing_allocates_nothing() {
+  /// Miri sums every byte of every page in its interpreter.
+  const ROUNDS: u64 = if cfg!(miri) { 1 } else { 50 };
   let packets = [
     synth::opus_packet(1, 200),
     synth::opus_packet(2, 70_000),
@@ -348,7 +355,7 @@ fn the_framing_allocates_nothing() {
   let (taken, asked) = watch(|| {
     let mut taken = 0usize;
     let mut stream = LogicalStream::new(Serial::new(9), [0u8; 4096]).expect("a buffer");
-    for round in 0..50u64 {
+    for round in 0..ROUNDS {
       for packet in &packets {
         let position = GranulePosition::new(round).expect("a position");
         let mut pages = stream
@@ -362,7 +369,7 @@ fn the_framing_allocates_nothing() {
     taken + stream.finish().expect("an end").len()
   });
   assert_eq!(asked, NOTHING);
-  assert!(taken > 50 * 70_000);
+  assert!(taken > ROUNDS as usize * 70_000);
 }
 
 /// **The adapter adds no allocation of its own**: over a sink that makes
@@ -393,8 +400,9 @@ fn the_adapter_adds_no_allocation() {
     (opened.allocations, opened.reallocations),
     (tracks.len() + 2, 0)
   );
+  let rounds = if cfg!(miri) { 2 } else { 200 };
   let (sink, asked) = watch(|| {
-    for round in 0..200i64 {
+    for round in 0..rounds {
       writer
         .write(0, Packet::new(&feed.opus, round * 960 - 312, 960))
         .expect("a packet");
@@ -408,5 +416,5 @@ fn the_adapter_adds_no_allocation() {
     sink
   });
   assert_eq!((asked.allocations, asked.reallocations), (0, 0));
-  assert!(sink.0 > 200 * 2 * BODY_BYTES_MAX as u64);
+  assert!(sink.0 > rounds as u64 * 2 * BODY_BYTES_MAX as u64);
 }

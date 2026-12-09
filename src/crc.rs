@@ -40,7 +40,7 @@
 //! tail, taken on the scalar road, is the checksum of the run. The
 //! register a run starts from enters as the scalar road has it: added to
 //! the run's first four bytes. Every constant is computed at compile time
-//! from the polynomial ([`x_pow_mod`]).
+//! from the polynomial (`x_pow_mod`).
 //!
 //! # The `unsafe` here
 //!
