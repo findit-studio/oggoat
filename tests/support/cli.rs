@@ -216,6 +216,152 @@ impl Tools {
     }
   }
 
+  /// Encodes `input`, a `lavfi` source of pictures, with libvpx in two
+  /// passes — which is where its alternate reference frames come from:
+  /// packets a decoder takes and shows no picture for — and answers the
+  /// encoder's own packets and FFmpeg's own Ogg of them.
+  ///
+  /// NUT and `framecrc` keep no such run as the encoder made it: the
+  /// encoder states an invisible frame at the time of the frame shown
+  /// after it, and before a muxer that wants times to climb sees a
+  /// packet, the `ffmpeg` program moves a time that does not
+  /// (`mux_fixup_ts`, `fftools/ffmpeg_mux.c`: "Non-monotonic DTS …
+  /// changing to …") — as it does for `tee`, which the other runs here
+  /// write through. FFmpeg's Ogg writer wants no such thing
+  /// (`AVFMT_TS_NONSTRICT`, `oggenc.c`), and written to directly it is
+  /// handed the encoder's times. So the times here are the encoder's, as
+  /// `-debug_ts` prints them (`encoder ->`), and the bytes are the
+  /// packets of FFmpeg's Ogg, which the size the program printed of each
+  /// (`muxer <-`) is held to.
+  ///
+  /// FFmpeg's Ogg is written twice, by two runs of the second pass, which
+  /// make the same packets: `ffmpeg.ogg` with its muxer's own pages, and
+  /// `ffmpeg_each.ogg` with a page ended at every packet, so that every
+  /// packet's position can be read ([`Encoded::ffmpeg_each`]).
+  pub fn encode_two_pass(&self, input: &str, arguments: &[&str]) -> Encoded {
+    let dir = tempfile::tempdir().expect("a directory for the corpus");
+    let run = |pass: &str, rest: &[&str]| {
+      let output = Command::new(&self.ffmpeg)
+        .current_dir(dir.path())
+        .args([
+          "-hide_banner",
+          "-y",
+          "-debug_ts",
+          "-f",
+          "lavfi",
+          "-i",
+          input,
+        ])
+        .args(arguments)
+        .args(["-pass", pass, "-passlogfile", "passes", "-map", "0"])
+        .args(rest)
+        .output()
+        .expect("ffmpeg runs");
+      assert!(
+        output.status.success(),
+        "ffmpeg failed in pass {pass}: {}",
+        String::from_utf8_lossy(&output.stderr)
+      );
+      String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    run("1", &["-f", "null", "-"]);
+    let log = run("2", &["-f", "ogg", "ffmpeg.ogg"]);
+    run(
+      "2",
+      &["-page_duration", "1", "-f", "ogg", "ffmpeg_each.ogg"],
+    );
+    assert!(
+      !log.contains("Non-monotonic DTS"),
+      "the muxer was handed the encoder's times"
+    );
+
+    // `… encoder -> type:video pkt_pts:1 pkt_pts_time:0.04 pkt_dts:1
+    // pkt_dts_time:0.04 duration:1 duration_time:0.04`, and
+    // `… muxer <- pts:1 pts_time:0.04 dts:1 dts_time:0.04 duration:1
+    // duration_time:0.04 size:4181 …`.
+    let field = |line: &str, name: &str| -> i64 {
+      line
+        .split_whitespace()
+        .find_map(|token| token.strip_prefix(name))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| panic!("`{name}` in `{line}`"))
+    };
+    let stated: Vec<(i64, u64)> = log
+      .lines()
+      .filter(|line| line.contains("encoder -> type:video"))
+      .map(|line| (field(line, "pkt_pts:"), field(line, "duration:") as u64))
+      .collect();
+    let sizes: Vec<usize> = log
+      .lines()
+      .filter(|line| line.contains("muxer <- "))
+      .map(|line| field(line, "size:") as usize)
+      .collect();
+    // `… encoder <- type:video frame_pts:0 frame_pts_time:0 time_base:1/25`
+    let base = log
+      .lines()
+      .find(|line| line.contains("encoder <- type:video"))
+      .and_then(|line| {
+        line
+          .split_whitespace()
+          .find_map(|token| token.strip_prefix("time_base:"))
+      })
+      .and_then(|base| base.split_once('/'))
+      .expect("the encoder's time base");
+    let time_base = (
+      base.0.parse().expect("seconds"),
+      base.1.parse().expect("ticks"),
+    );
+
+    let ffmpeg_ogg = dir.path().join("ffmpeg.ogg");
+    let probed = self.probe(&ffmpeg_ogg);
+    let stream = &probed.streams()[0];
+    let streams = vec![EncodedStream {
+      codec: stream["codec_name"].as_str().expect("a codec").to_owned(),
+      extradata: Vec::new(),
+      time_base,
+      sample_rate: None,
+      channels: None,
+      width: number(stream.get("width")).map(|width| width as u16),
+      height: number(stream.get("height")).map(|height| height as u16),
+      aspect: stream
+        .get("sample_aspect_ratio")
+        .and_then(Value::as_str)
+        .and_then(|ratio| ratio.split_once(':'))
+        .and_then(|(numerator, denominator)| {
+          Some((numerator.parse().ok()?, denominator.parse().ok()?))
+        }),
+    }];
+    let bytes = std::fs::read(&ffmpeg_ogg).expect("FFmpeg's file");
+    let kept = super::streams(&super::pages(&bytes)).remove(0).packets;
+    // The stream's two header packets, then the encoder's.
+    let kept = &kept[2..];
+    assert_eq!(kept.len(), stated.len(), "a time for every packet");
+    assert_eq!(kept.len(), sizes.len(), "a size for every packet");
+    let packets = kept
+      .iter()
+      .zip(stated)
+      .zip(sizes)
+      .map(|((kept, (pts, duration)), size)| {
+        assert_eq!(kept.data.len(), size, "the packet kept is the one timed");
+        EncodedPacket {
+          stream: 0,
+          pts,
+          duration,
+          // RFC 6386, section 9.1: the first bit of a frame is zero in a
+          // key frame.
+          key: kept.data[0] & 1 == 0,
+          data: kept.data.clone(),
+        }
+      })
+      .collect();
+    Encoded {
+      streams,
+      packets,
+      ffmpeg_ogg,
+      dir,
+    }
+  }
+
   /// What `ffprobe` reads of `path`: its streams, packets with their
   /// bytes, chapters and tags.
   pub fn probe(&self, path: &Path) -> Probed {
@@ -274,6 +420,14 @@ pub struct Encoded {
   pub ffmpeg_ogg: PathBuf,
   /// Where the files are, until this is dropped.
   pub dir: tempfile::TempDir,
+}
+
+impl Encoded {
+  /// FFmpeg's own Ogg of the same packets with a page ended at every
+  /// packet, where the run wrote one ([`Tools::encode_two_pass`]).
+  pub fn ffmpeg_each(&self) -> PathBuf {
+    self.dir.path().join("ffmpeg_each.ogg")
+  }
 }
 
 /// A stream of an encoder run.
