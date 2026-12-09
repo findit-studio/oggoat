@@ -143,11 +143,13 @@ impl StreamInfo {
 /// header states it (RFC 9639, section 9.1), or `None` of a packet that
 /// does not open with a frame's header.
 ///
-/// The header is held to what a decoder holds it to: the sync code
-/// `0xFFF8` or `0xFFF9`; a block size, a sample rate, a channel
-/// assignment and a bit depth that are not reserved, and the reserved bit
-/// clear; a coded number of one to seven bytes; and the checksum of the
-/// header's own bytes, which ends it.
+/// The header is held to the sync code `0xFFF8` or `0xFFF9`; a block
+/// size, a sample rate, a channel assignment and a bit depth that are not
+/// reserved, and the reserved bit clear; a coded number of one to seven
+/// bytes; and the checksum of the header's own bytes, which ends it. RFC
+/// 9639 holds it to more, which is not held here: a frame number of six
+/// bytes at most where the blocks are of a fixed size (section 9.1.5), and
+/// no block of 65 536 samples (section 9.1.6).
 pub const fn frame_samples(packet: &[u8]) -> Option<u32> {
   let [0xFF, 0xF8 | 0xF9, sizes, layout, rest @ ..] = packet else {
     return None;
