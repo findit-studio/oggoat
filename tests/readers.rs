@@ -4,6 +4,11 @@
 //! symphonia and by the `ogg` crate, each of which must find what was
 //! written; and held beside FFmpeg's own Ogg of the same packets.
 //!
+//! Symphonia reads the sound alone: it has a mapping for Opus, Vorbis
+//! and FLAC, decodes the last two, and opens no file without one of them.
+//! A file of Theora or of VP8 alone is held to FFmpeg and to the `ogg`
+//! crate, and the pictures of a file with sound to those two as well.
+//!
 //! The encoders and FFmpeg's reader are the `ffmpeg` and `ffprobe`
 //! programs ([`support::cli`]): a law skips, saying so, where they are
 //! absent.
