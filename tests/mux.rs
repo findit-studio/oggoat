@@ -305,6 +305,10 @@ fn a_stream_opens_with_every_tracks_first_page() {
 /// **A comment past a page is continued across pages**, and reads back
 /// whole: a header packet has no bound a page sets.
 #[test]
+#[cfg_attr(
+  miri,
+  ignore = "sums whole pages, which Miri interprets a byte at a time"
+)]
 fn a_comment_past_a_page_is_continued_across_pages() {
   let material = Material::new();
   let picture = "x".repeat(3 * BODY_BYTES_MAX + 7);
@@ -710,24 +714,27 @@ fn a_table_a_muxer_cannot_open_is_refused_by_name() {
       refusal: CommentRefusal::FieldName { index: 1 }
     })
   );
-  // A FLAC metadata block states its length in 24 bits.
-  let long = "x".repeat(1 << 24);
-  let fields = [("LYRICS", long.as_str())];
-  let comment = Comment::new().with_fields(&fields);
-  let flac = Track::new(Serial::new(7), material.codec(Kind::Flac)).with_comment(comment);
-  let refused = open(&[opus, flac]);
-  assert!(
-    matches!(
-      refused,
-      Err(MuxOpenError::Header {
-        track: 1,
-        refusal: HeaderRefusal::FlacCommentTooLong { .. }
-      })
-    ),
-    "{refused:?}"
-  );
-  // The same comment is one Opus's header states.
-  assert_eq!(open(&[opus.with_comment(comment)]), Ok(()));
+  // A FLAC metadata block states its length in 24 bits. Miri is spared
+  // the sixteen megabytes it would walk a byte at a time.
+  if !cfg!(miri) {
+    let long = "x".repeat(1 << 24);
+    let fields = [("LYRICS", long.as_str())];
+    let comment = Comment::new().with_fields(&fields);
+    let flac = Track::new(Serial::new(7), material.codec(Kind::Flac)).with_comment(comment);
+    let refused = open(&[opus, flac]);
+    assert!(
+      matches!(
+        refused,
+        Err(MuxOpenError::Header {
+          track: 1,
+          refusal: HeaderRefusal::FlacCommentTooLong { .. }
+        })
+      ),
+      "{refused:?}"
+    );
+    // The same comment is one Opus's header states.
+    assert_eq!(open(&[opus.with_comment(comment)]), Ok(()));
+  }
   assert_eq!(
     format!(
       "{}",
@@ -773,10 +780,12 @@ impl std::io::Write for Failing {
 fn the_adapter_writes_the_muxers_pages_and_nothing_else() {
   let material = Material::new();
   let kinds = [Kind::Vp8, Kind::Vorbis];
-  let frames: Vec<Vec<u8>> = (0..40u64)
+  // Fewer under Miri, which sums every page a byte at a time.
+  let (frames, audio) = if cfg!(miri) { (6, 10) } else { (40, 70) };
+  let frames: Vec<Vec<u8>> = (0..frames)
     .map(|index| synth::vp8_frame(index % 12 == 0, true, index, 700))
     .collect();
-  let audio: Vec<Vec<u8>> = (0..70u64)
+  let audio: Vec<Vec<u8>> = (0..audio)
     .map(|index| synth::vorbis_packet(100 + index, 90))
     .collect();
 
@@ -855,7 +864,7 @@ fn the_adapter_writes_the_muxers_pages_and_nothing_else() {
   assert_eq!(muxer.counts(2), None);
   assert_eq!(
     muxer.last_position(1).map(|position| position.get()),
-    Some(70 * 1024)
+    Some(audio.len() as u64 * 1024)
   );
 }
 
@@ -864,6 +873,10 @@ fn the_adapter_writes_the_muxers_pages_and_nothing_else() {
 /// headers, in a packet's pages and at the end.
 #[cfg(feature = "std")]
 #[test]
+#[cfg_attr(
+  miri,
+  ignore = "sums whole pages, which Miri interprets a byte at a time"
+)]
 fn a_sink_that_fails_ends_the_output_there() {
   let material = Material::new();
   let tracks = [Track::new(Serial::new(1), material.codec(Kind::Vorbis))];

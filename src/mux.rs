@@ -470,12 +470,19 @@ pub struct Muxer {
 
 /// A buffer of `bytes` zero bytes, allocated once and fallibly.
 fn zeroed(bytes: usize) -> Result<Vec<u8>, MuxOpenError> {
+  /// The zeros are copied in a block at a time: `resize` writes them one
+  /// by one wherever it is not optimised, and an interpreter takes
+  /// seconds over a page of them.
+  const ZEROS: [u8; 256] = [0; 256];
   let mut buffer = Vec::new();
   buffer
     .try_reserve_exact(bytes)
     .map_err(|_| MuxOpenError::OutOfMemory { bytes })?;
   // Within the capacity just reserved: no allocation.
-  buffer.resize(bytes, 0);
+  while buffer.len() < bytes {
+    let block = (bytes - buffer.len()).min(ZEROS.len());
+    buffer.extend_from_slice(&ZEROS[..block]);
+  }
   Ok(buffer)
 }
 

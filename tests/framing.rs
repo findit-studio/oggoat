@@ -109,8 +109,11 @@ fn lacing(len: usize) -> Vec<u8> {
 /// written. Every page but the one it completes on states no position.
 #[test]
 fn a_packet_is_laced_in_segments_of_255_and_one_shorter() {
+  // Miri sums each page a byte at a time, three times over — the
+  // writer's checksum and both readers': it is given a segment's bounds,
+  // and the machine a page's.
   let lens: &[usize] = if cfg!(miri) {
-    &[0, 1, 254, 255, 256, 510, 65_024, 65_025, 65_026]
+    &[0, 1, 254, 255, 256, 510, 765]
   } else {
     &[
       0, 1, 254, 255, 256, 509, 510, 511, 64_769, 64_770, 65_023, 65_024, 65_025, 65_026, 65_279,
@@ -170,7 +173,8 @@ fn the_first_packet_stands_alone_on_the_first_page() {
   assert_eq!(read.pages[1].segments, [6, 5]);
 
   let mut fresh = LogicalStream::new(SERIAL, vec![0; BODY_BYTES_MAX]).expect("a buffer");
-  let too_large = noise(SINGLE_PAGE_PACKET_BYTES_MAX + 1, 1);
+  // Refused before a byte of it is read.
+  let too_large = vec![0u8; SINGLE_PAGE_PACKET_BYTES_MAX + 1];
   assert_eq!(
     fresh
       .push(&too_large, GranulePosition::ZERO, Placement::Shared)
@@ -181,19 +185,22 @@ fn the_first_packet_stands_alone_on_the_first_page() {
     })
   );
   // The largest that fits is taken, and fills the page to its last
-  // segment.
-  let mut out = Vec::new();
-  push(
-    &mut fresh,
-    &too_large[..SINGLE_PAGE_PACKET_BYTES_MAX],
-    0,
-    Placement::Shared,
-    &mut out,
-  );
-  finish(&mut fresh, &mut out);
-  let read = read_back(&out);
-  assert_eq!(read.pages.len(), 1);
-  assert_eq!(read.pages[0].segments.len(), SEGMENTS_MAX);
+  // segment. (Not under Miri, which would sum that page a byte at a
+  // time, three times over.)
+  if !cfg!(miri) {
+    let mut out = Vec::new();
+    push(
+      &mut fresh,
+      &too_large[..SINGLE_PAGE_PACKET_BYTES_MAX],
+      0,
+      Placement::Shared,
+      &mut out,
+    );
+    finish(&mut fresh, &mut out);
+    let read = read_back(&out);
+    assert_eq!(read.pages.len(), 1);
+    assert_eq!(read.pages[0].segments.len(), SEGMENTS_MAX);
+  }
 
   // Over a smaller buffer the first page holds what the buffer does.
   let mut small = LogicalStream::new(SERIAL, vec![0; 300]).expect("a buffer");
@@ -212,6 +219,10 @@ fn the_first_packet_stands_alone_on_the_first_page() {
 /// one**, by the bytes left or by the segments left: a packet is
 /// continued only where one page could not hold it.
 #[test]
+#[cfg_attr(
+  miri,
+  ignore = "sums whole pages, which Miri interprets a byte at a time"
+)]
 fn a_packet_that_does_not_fit_begins_a_fresh_page() {
   // By bytes: 40 000 laid, 30 000 offered.
   let (large, larger) = (noise(40_000, 1), noise(30_000, 2));
@@ -297,6 +308,10 @@ fn a_page_closes_when_its_segment_table_is_full() {
 /// worth is still to lay at the start of a page, the page's body is a
 /// slice of the packet, not a copy — over a buffer of any size.
 #[test]
+#[cfg_attr(
+  miri,
+  ignore = "sums whole pages, which Miri interprets a byte at a time"
+)]
 fn a_whole_page_of_a_packet_is_the_packets_own_bytes() {
   let packet = noise(3 * BODY_BYTES_MAX + 100, 9);
   for buffer in [BUFFER_BYTES_MIN, 1000, BODY_BYTES_MAX] {
@@ -435,9 +450,10 @@ fn a_refused_packet_changes_nothing() {
 /// A packet whose pages were never asked for was never laid.
 #[test]
 fn pages_left_unread_fail_the_stream() {
-  let packet = noise(2 * BODY_BYTES_MAX, 4);
+  // Over a buffer of one segment, three segments are three pages.
+  let packet = noise(3 * BUFFER_BYTES_MIN, 4);
   let mut out = Vec::new();
-  let mut stream = opened(&mut out);
+  let mut stream = opened_over(BUFFER_BYTES_MIN, &mut out);
   let mut pages = stream
     .push(&packet, position(1), Placement::Shared)
     .expect("a packet");
