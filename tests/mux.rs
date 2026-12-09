@@ -1561,6 +1561,95 @@ fn a_sink_that_fails_ends_the_output_there() {
   assert_eq!(writer.into_sink().len(), headers);
 }
 
+/// A sink that takes every byte and counts its flushes, each of which
+/// fails where `fails` says.
+#[cfg(feature = "std")]
+#[derive(Debug, Default)]
+struct Flushing {
+  taken: Vec<u8>,
+  flushes: usize,
+  fails: bool,
+}
+
+#[cfg(feature = "std")]
+impl std::io::Write for Flushing {
+  fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+    self.taken.extend_from_slice(bytes);
+    Ok(bytes.len())
+  }
+
+  fn flush(&mut self) -> std::io::Result<()> {
+    self.flushes += 1;
+    if self.fails {
+      return Err(std::io::Error::other("the flush failed"));
+    }
+    Ok(())
+  }
+}
+
+/// **The end flushes the sink, and a flush that fails is the end's
+/// error**: a good end flushes the sink once, after the last page, and
+/// hands it back; a flush that fails is [`WriteError::Io`] with the sink,
+/// every page in it — the caller is not told of a good end its sink did
+/// not take. A sink in a `BufWriter` takes its last bytes at that flush.
+#[cfg(feature = "std")]
+#[test]
+fn the_end_flushes_the_sink_and_a_flush_that_fails_is_its_error() {
+  let material = Material::new();
+  let tracks = [Track::new(Serial::new(1), material.codec(Kind::Vorbis))];
+  let packets: Vec<(Vec<u8>, i64, u64)> = [(0, 64), (64, 128), (192, 128)]
+    .into_iter()
+    .enumerate()
+    .map(|(seed, (pts, duration))| (synth::vorbis_packet(false, seed as u64, 40), pts, duration))
+    .collect();
+  fn begun<W: std::io::Write>(
+    sink: W,
+    tracks: &[Track<'_>],
+    packets: &[(Vec<u8>, i64, u64)],
+  ) -> Writer<W> {
+    let mut writer = Writer::open(sink, tracks, Options::default()).expect("a table");
+    for (data, pts, duration) in packets {
+      writer
+        .write(0, Packet::new(data, *pts, *duration))
+        .expect("a packet");
+    }
+    writer
+  }
+  let whole = begun(Vec::new(), &tracks, &packets)
+    .finish()
+    .expect("an end");
+  assert!(read_back(&whole)[0].ended);
+
+  let flushing = |fails| {
+    let sink = Flushing {
+      fails,
+      ..Flushing::default()
+    };
+    let writer = begun(sink, &tracks, &packets);
+    // The pages went in; the end has not come.
+    assert_eq!(writer.get_ref().flushes, 0);
+    writer
+  };
+  let sink = flushing(false).finish().expect("an end");
+  assert_eq!((sink.taken, sink.flushes), (whole.clone(), 1));
+  let (sink, report) = flushing(false).finish_into_sink().expect("an end");
+  assert_eq!((sink.taken, sink.flushes), (whole.clone(), 1));
+  assert!(report.is_empty());
+
+  let errors = [
+    flushing(true).finish().expect_err("a flush that fails"),
+    flushing(true)
+      .finish_into_sink()
+      .expect_err("a flush that fails"),
+  ];
+  for error in errors {
+    assert!(matches!(error.error(), WriteError::Io(_)), "{error}");
+    assert_eq!(error.to_string(), "the sink failed: the flush failed");
+    let sink = error.into_sink();
+    assert_eq!((sink.taken, sink.flushes), (whole.clone(), 1));
+  }
+}
+
 /// **The adapter hands back the sink, and the report with it**: at a
 /// good end, what the output does not hold; at an end that is refused,
 /// the sink as it stands, with the refusal's name — and an end asked of
