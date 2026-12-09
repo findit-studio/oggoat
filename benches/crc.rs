@@ -8,7 +8,7 @@
 
 use std::hint::black_box;
 
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group};
 use oggoat::crc;
 
 fn noise(len: usize) -> Vec<u8> {
@@ -42,7 +42,7 @@ fn checksum(c: &mut Criterion) {
 criterion_group!(benches, checksum);
 
 #[cfg(not(miri))]
-criterion_main!(benches);
+criterion::criterion_main!(benches);
 
 // Miri runs every target as a test, and a benchmark measures nothing there.
 #[cfg(miri)]
