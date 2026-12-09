@@ -89,18 +89,46 @@
 //!
 //! - **No I/O in the core.** Every call answers pages as bytes; the
 //!   caller writes them, to whatever it writes to.
-//! - **Constant memory.** A muxer allocates a page buffer a track and one
-//!   buffer for the header packets, at open, sized once. A packet
-//!   allocates nothing, whatever its size: a page's worth of a large
-//!   packet is handed out as the packet's own bytes, uncopied.
+//! - **Constant memory.** A muxer allocates a page buffer a track, one
+//!   buffer for the header packets, its table and its report, at open,
+//!   sized once. A packet allocates nothing, whatever its size: a page's
+//!   worth of a large packet is handed out as the packet's own bytes,
+//!   uncopied.
 //! - **Fallible allocation.** Each allocation is asked for with
 //!   `try_reserve_exact`, and its failure is
 //!   [`mux::MuxOpenError::OutOfMemory`], not a panic and not an abort.
-//! - **Refusals by name.** What a stream cannot state — a position that
-//!   goes back, a gap in an Opus stream's times, a video stream that
-//!   opens on a frame that is not a key frame — is refused before
-//!   anything is changed, by a variant that names it, and the same
-//!   packet, corrected, is taken.
+//! - **Positions made of the packets.** A granule position is what a
+//!   reader seeks and trims by, so it is made of what the packet's own
+//!   bytes say — its samples, or what kind of frame it is — and a
+//!   duration the caller states is held to them; a packet that states
+//!   none ([`mapping::Packet::without_duration`]) lasts what it holds
+//!   ([`mapping`]).
+//! - **Refusals by name.** What a stream cannot state — times that
+//!   disagree with a packet's samples, a gap in a sound stream's times,
+//!   an Opus stream shorter than its pre-skip, a video stream that opens
+//!   on a frame that is not a key frame — is refused before anything is
+//!   changed, by a variant that names it, and the same packet,
+//!   corrected, is taken.
+//! - **Nothing left out in silence.** What a muxer was handed and its
+//!   pages do not hold is in its report ([`mux::Muxer::report`],
+//!   [`mux::Uncarried`]).
+//! - **The sink is the caller's.** [`io::Writer`] hands its sink back
+//!   whatever happens: with the report at a good end, with the error at
+//!   a bad one ([`io::SinkError`]).
+//!
+//! # What the caller owes it
+//!
+//! - **Times in the stream's own clock.** A packet's time and duration
+//!   count the track's ticks ([`mux::Codec::tick_rate`]): samples for
+//!   Vorbis and FLAC, frames for Theora and VP8, and **1/48000 of a
+//!   second for Opus, whatever rate the encoder was fed**
+//!   ([`mapping::Packet`]). Times in another clock are the caller's to
+//!   convert: unconverted, they disagree with the packets' samples and
+//!   are refused by name.
+//! - **The table in the order of the streams.** The streams' first pages
+//!   are written in the order of the table a muxer is opened with, which
+//!   is not reordered: a caller that muxes video with sound puts the
+//!   video track first ([`mux::Muxer::open`]).
 //!
 //! # Features
 //!

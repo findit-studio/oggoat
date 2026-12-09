@@ -12,31 +12,62 @@
 //!
 //! A page's position counts samples at 48 kHz through the end of the last
 //! packet it completes, the samples a player skips at the start among
-//! them — the header's pre-skip (sections 4 and 4.2). So a packet that
-//! ends at `t` ticks of the stream's clock, which is 48 kHz and starts at
-//! the first sample played, ends at the position `t` and the pre-skip:
-//! an encoder's first packet, presented at the negative of the pre-skip,
-//! ends at the samples it holds.
+//! them — the header's pre-skip (sections 4 and 4.2). So a packet's times
+//! count 1/48000 of a second, whatever rate its encoder was fed
+//! ([`TICK_RATE`]), from the first sample played: a packet presented at
+//! `t` ticks begins at the position `t` and the pre-skip, and an
+//! encoder's first packet, presented at the negative of the pre-skip,
+//! begins at zero.
 //!
-//! The standard leaves a muxer no freedom over the positions after the
-//! first: each grows by the samples of the packets completed, which a
-//! packet's own first bytes state, and by nothing else (section 4). So
-//! the [`Timeline`] reads each packet's duration from the packet
-//! ([`packet_samples`]) and holds the caller's times to it:
+//! The standard leaves a muxer no freedom over the positions: each grows
+//! by the samples of the packets completed, which a packet's own first
+//! bytes state, and by nothing else (section 4). So the [`Timeline`]
+//! reads each packet's samples from the packet ([`packet_samples`]) and
+//! holds the caller's times to them:
 //!
-//! - the **first** packet ends where its times say, at the samples it
-//!   holds or later (section 4.5: a stream cropped at its start, or
-//!   joined late);
-//! - a **later** packet ends at the position before it and its samples;
-//!   times that end later than that are a gap, refused by name
-//!   ([`PacketRefusal::OpusGap`]);
-//! - a packet whose times end **earlier** than its samples do is one cut
-//!   short: its position is the one its times state, and the stream ends
-//!   with it (section 4.4) — a packet after it is refused by name
-//!   ([`PacketRefusal::OpusAfterCut`]).
+//! - the **first** packet begins where its time says — at zero, or
+//!   later: a stream cropped at its start, or joined late (section 4.5);
+//! - a **later** packet begins where the one before it ended, and a time
+//!   on either side of that is refused by name ([`PacketRefusal::Gap`],
+//!   [`PacketRefusal::Overlap`]);
+//! - a packet ends at its samples after it begins. One that states a
+//!   duration states the samples it holds, or, the stream's **last**,
+//!   fewer: it is cut short, its position the one its times state
+//!   (section 4.4), and a packet after it is refused by name
+//!   ([`PacketRefusal::AfterCut`]). More ticks than samples are refused
+//!   by name ([`PacketRefusal::DurationDisagrees`]). A packet that
+//!   states no duration lasts its samples.
+//!
+//! Times in another clock than 48 kHz show at the first packet that
+//! states its duration: more ticks than samples
+//! ([`PacketRefusal::DurationDisagrees`]), or fewer, of a packet that
+//! does not begin at zero ([`PacketRefusal::OpusLateCut`]). Where no
+//! duration is stated they show at the second, which does not begin
+//! where the first ended.
+//!
+//! # Where a stream may end
+//!
+//! A player drops the pre-skip from the start of what it decodes, so a
+//! stream holds that many samples at least: a reader must treat as
+//! invalid a stream whose first page of audio is its last and states a
+//! position below the pre-skip (section 4.5), and opusfile refuses one
+//! that ends so on any page. Such an end is refused by name — a packet
+//! cut short that would make it ([`PacketRefusal::OpusBelowPreSkip`]),
+//! and the end of a stream that has not reached it
+//! ([`Timeline::end`], [`EndRefusal::OpusBelowPreSkip`]).
+//!
+//! A reader takes a first page whose position is below the samples it
+//! holds for a stream that begins at zero and is cut at its end (section
+//! 4.5), so a stream that begins later cannot state a cut on that page:
+//! its one packet cut short is refused by name
+//! ([`PacketRefusal::OpusLateCut`]), and its last of several, cut short,
+//! has its page to itself, the pages before it stating where the stream
+//! began.
 
-use super::{HeaderRefusal, Packet, PacketRefusal, Placed, TickRate, position};
-use crate::page::Placement;
+use super::{
+  EndRefusal, HeaderRefusal, Packet, PacketRefusal, Placed, TickRate, end_of, follows, position_of,
+};
+use crate::page::{GranulePosition, Placement};
 
 /// The comment header's prefix.
 pub const TAGS_PREFIX: &[u8; 8] = b"OpusTags";
@@ -127,8 +158,8 @@ impl<'a> Head<'a> {
   pub const fn timeline(&self) -> Timeline {
     Timeline {
       pre_skip: self.pre_skip(),
-      last: None,
-      cut: false,
+      span: None,
+      cut: None,
     }
   }
 }
@@ -173,52 +204,98 @@ pub const fn packet_samples(packet: &[u8]) -> Option<u32> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timeline {
   pre_skip: u16,
-  /// The position the last packet ended at.
-  last: Option<u64>,
-  /// Whether the last packet was cut short.
-  cut: bool,
+  /// The positions the stream's first packet began at and its last ended
+  /// at.
+  span: Option<(u64, u64)>,
+  /// The last packet, where it was cut short: the ticks it stated, and
+  /// the samples it held.
+  cut: Option<(u64, u64)>,
 }
 
 impl Timeline {
   /// Where `packet` lies, and the timeline after it.
   pub fn place(&self, packet: &Packet<'_>) -> Result<(Self, Placed), PacketRefusal> {
     let samples = u64::from(packet_samples(packet.data()).ok_or(PacketRefusal::OpusPacket)?);
-    if self.cut {
-      return Err(PacketRefusal::OpusAfterCut);
+    if let Some((stated, samples)) = self.cut {
+      return Err(PacketRefusal::AfterCut { stated, samples });
     }
-    let (stated, end) = position(packet, u64::from(self.pre_skip))?;
-    let mut next = *self;
-    match self.last {
-      // The first packet ends where its times say; before its own
-      // samples do, it is a stream of one packet, cut short.
-      None => next.cut = stated.get() < samples,
-      Some(last) => {
-        // The sum is within 64 bits: a position is within 63.
-        let expected = last + samples;
-        if stated.get() > expected {
-          return Err(PacketRefusal::OpusGap {
-            expected,
-            offered: stated.get(),
-          });
-        }
-        if stated.get() < last {
-          return Err(PacketRefusal::TimeWentBack {
-            last: end + (last - stated.get()) as i64,
-            offered: end,
-          });
-        }
-        next.cut = stated.get() < expected;
+    let duration = match packet.duration() {
+      None => samples,
+      Some(stated) if stated > samples => {
+        return Err(PacketRefusal::DurationDisagrees { stated, samples });
       }
+      Some(stated) => stated,
+    };
+    let unrepresentable = PacketRefusal::Unrepresentable {
+      pts: packet.pts(),
+      duration,
+    };
+    let pre_skip = u64::from(self.pre_skip);
+    let begin = position_of(packet.pts(), pre_skip).ok_or(unrepresentable)?;
+    let cut = duration < samples;
+    let start = match self.span {
+      None => {
+        // A first page that states less than it holds is read as a stream
+        // from zero, cut at its end: one that begins later has no way to
+        // say that its one packet is cut.
+        if cut && begin.get() != 0 {
+          return Err(PacketRefusal::OpusLateCut {
+            begin: begin.get(),
+            stated: duration,
+            samples,
+          });
+        }
+        begin.get()
+      }
+      Some((start, last)) => {
+        // A position is within 63 bits: less the pre-skip, it is the
+        // tick its packet ended at.
+        follows(last as i64 - i64::from(self.pre_skip), packet.pts())?;
+        start
+      }
+    };
+    // A position is within 63 bits, and a packet's samples within 13.
+    let end = begin.get() + duration;
+    let position = GranulePosition::new(end).ok_or(unrepresentable)?;
+    if cut && end - start < pre_skip {
+      return Err(PacketRefusal::OpusBelowPreSkip {
+        samples: end - start,
+        pre_skip: self.pre_skip,
+      });
     }
-    next.last = Some(stated.get());
     Ok((
-      next,
+      Self {
+        span: Some((start, end)),
+        cut: cut.then_some((duration, samples)),
+        ..*self
+      },
       Placed {
-        position: stated,
-        placement: Placement::Shared,
-        end,
+        position,
+        // The pages before a cut state where a stream that began late
+        // began: the cut is not read into them.
+        placement: if cut && start != 0 {
+          Placement::Alone
+        } else {
+          Placement::Shared
+        },
+        start: packet.pts(),
+        end: end_of(packet.pts(), duration).ok_or(unrepresentable)?,
       },
     ))
+  }
+
+  /// Whether the stream may end where it stands: it holds its pre-skip
+  /// of samples at least, or no packet at all (see [the module](self)).
+  pub const fn end(&self) -> Result<(), EndRefusal> {
+    if let Some((start, last)) = self.span
+      && last - start < self.pre_skip as u64
+    {
+      return Err(EndRefusal::OpusBelowPreSkip {
+        samples: last - start,
+        pre_skip: self.pre_skip,
+      });
+    }
+    Ok(())
   }
 }
 
@@ -338,27 +415,36 @@ mod tests {
 
   /// **An encoder's packets end at the samples they hold**: the first
   /// presented at the negative of the pre-skip, each after it where the
-  /// last ended, every position the count of samples decoded.
+  /// last ended, every position the count of samples decoded — with the
+  /// durations stated, and with none.
   #[test]
   fn an_encoders_packets_end_at_the_samples_they_hold() {
     let bytes = head(2, 0, 312);
-    let mut timeline = Head::parse(&bytes).expect("a head").timeline();
-    for index in 0..5i64 {
-      let packet = Packet::new(FRAME_20, -312 + 960 * index, 960);
-      let (next, placed) = timeline.place(&packet).expect("in step");
-      assert_eq!(placed.position.get(), 960 * (index as u64 + 1));
-      assert_eq!(placed.end, 648 + 960 * index);
-      assert_eq!(placed.placement, Placement::Shared);
-      timeline = next;
+    for stated in [true, false] {
+      let mut timeline = Head::parse(&bytes).expect("a head").timeline();
+      for index in 0..5i64 {
+        let pts = -312 + 960 * index;
+        let packet = if stated {
+          Packet::new(FRAME_20, pts, 960)
+        } else {
+          Packet::without_duration(FRAME_20, pts)
+        };
+        let (next, placed) = timeline.place(&packet).expect("in step");
+        assert_eq!(placed.position.get(), 960 * (index as u64 + 1));
+        assert_eq!((placed.start, placed.end), (pts, pts + 960));
+        assert_eq!(placed.placement, Placement::Shared);
+        timeline = next;
+      }
+      assert_eq!(timeline.end(), Ok(()));
     }
   }
 
-  /// **The first packet may end later than its samples, and a later one
-  /// may not**: a stream joined late states its first position as it is
-  /// (RFC 7845, section 4.5), and a gap after it is refused by name, the
-  /// timeline as it was.
+  /// **The first packet may begin late, and a later one begins where the
+  /// last ended**: a stream joined late states its first position as it
+  /// is (RFC 7845, section 4.5), and a time on either side of the last
+  /// end is refused by name, the timeline as it was.
   #[test]
-  fn a_gap_is_refused_after_the_first_packet_alone() {
+  fn a_packet_begins_where_the_last_ended() {
     let bytes = head(1, 0, 0);
     let timeline = Head::parse(&bytes).expect("a head").timeline();
     let (timeline, placed) = timeline
@@ -367,17 +453,46 @@ mod tests {
     assert_eq!(placed.position.get(), 48_960);
     assert_eq!(
       timeline.place(&Packet::new(FRAME_20, 48_961, 960)),
-      Err(PacketRefusal::OpusGap {
-        expected: 49_920,
-        offered: 49_921
+      Err(PacketRefusal::Gap {
+        expected: 48_960,
+        offered: 48_961
+      })
+    );
+    assert_eq!(
+      timeline.place(&Packet::without_duration(FRAME_20, 48_959)),
+      Err(PacketRefusal::Overlap {
+        expected: 48_960,
+        offered: 48_959
       })
     );
     assert!(timeline.place(&Packet::new(FRAME_20, 48_960, 960)).is_ok());
+    // The times count from the first sample played: the pre-skip lies
+    // before them.
+    let bytes = head(1, 0, 312);
+    let timeline = Head::parse(&bytes).expect("a head").timeline();
+    let (timeline, _) = timeline
+      .place(&Packet::new(FRAME_20, -312, 960))
+      .expect("the first");
+    assert_eq!(
+      timeline.place(&Packet::new(FRAME_20, 647, 961)),
+      Err(PacketRefusal::DurationDisagrees {
+        stated: 961,
+        samples: 960
+      })
+    );
+    assert_eq!(
+      timeline.place(&Packet::new(FRAME_20, 647, 960)),
+      Err(PacketRefusal::Overlap {
+        expected: 648,
+        offered: 647
+      })
+    );
   }
 
-  /// **Only the last packet is cut short**: a packet whose times end
-  /// before its samples do takes the position they state, and the packet
-  /// after it is refused by name (RFC 7845, section 4.4).
+  /// **Only the last packet is cut short**: a packet that states fewer
+  /// ticks than its samples takes the position its times state, and the
+  /// packet after it is refused by name with what the cut one stated
+  /// (RFC 7845, section 4.4).
   #[test]
   fn only_the_last_packet_is_cut_short() {
     let bytes = head(1, 0, 312);
@@ -389,9 +504,16 @@ mod tests {
       .place(&Packet::new(FRAME_20, 648, 100))
       .expect("the last, cut");
     assert_eq!(placed.position.get(), 960 + 100);
+    assert_eq!((placed.start, placed.end), (648, 748));
+    // The stream began at zero, so the cut shares its page.
+    assert_eq!(placed.placement, Placement::Shared);
+    assert_eq!(cut.end(), Ok(()));
     assert_eq!(
       cut.place(&Packet::new(FRAME_20, 748, 960)),
-      Err(PacketRefusal::OpusAfterCut)
+      Err(PacketRefusal::AfterCut {
+        stated: 100,
+        samples: 960
+      })
     );
     // Cut to nothing, it ends where the one before it did.
     let (_, placed) = timeline
@@ -406,37 +528,196 @@ mod tests {
     assert_eq!(placed.position.get(), 512);
     assert_eq!(
       alone.place(&Packet::new(FRAME_20, 200, 960)),
-      Err(PacketRefusal::OpusAfterCut)
+      Err(PacketRefusal::AfterCut {
+        stated: 512,
+        samples: 960
+      })
     );
   }
 
-  /// **Times no position states are refused by name**: a packet that ends
-  /// before the stream's zero, one that ends before the last, and one
-  /// whose own bytes state no duration.
+  /// **A stream does not end below its pre-skip** (RFC 7845, section
+  /// 4.5): a first packet cut below it is refused by name, and so is a
+  /// later one, and the end of a stream of whole packets that has not
+  /// reached it — at the pre-skip exactly each is taken, and a stream of
+  /// no packet ends as it is.
+  #[test]
+  fn a_stream_does_not_end_below_its_pre_skip() {
+    let bytes = head(1, 0, 312);
+    let fresh = Head::parse(&bytes).expect("a head").timeline();
+    assert_eq!(fresh.end(), Ok(()));
+    assert_eq!(
+      fresh.place(&Packet::new(FRAME_20, -312, 100)),
+      Err(PacketRefusal::OpusBelowPreSkip {
+        samples: 100,
+        pre_skip: 312
+      })
+    );
+    assert_eq!(
+      fresh.place(&Packet::new(FRAME_20, -312, 311)),
+      Err(PacketRefusal::OpusBelowPreSkip {
+        samples: 311,
+        pre_skip: 312
+      })
+    );
+    let (at, placed) = fresh
+      .place(&Packet::new(FRAME_20, -312, 312))
+      .expect("cut at the pre-skip");
+    assert_eq!(placed.position.get(), 312);
+    assert_eq!(at.end(), Ok(()));
+
+    // Whole packets, and a pre-skip that spans four of them.
+    let bytes = head(1, 0, 3840);
+    let mut timeline = Head::parse(&bytes).expect("a head").timeline();
+    for index in 0..3i64 {
+      timeline = timeline
+        .place(&Packet::new(FRAME_20, -3840 + 960 * index, 960))
+        .expect("a whole packet")
+        .0;
+      assert_eq!(
+        timeline.end(),
+        Err(EndRefusal::OpusBelowPreSkip {
+          samples: 960 * (index as u64 + 1),
+          pre_skip: 3840
+        })
+      );
+    }
+    // A fourth cut short of it, and a fourth that reaches it.
+    assert_eq!(
+      timeline.place(&Packet::new(FRAME_20, -960, 959)),
+      Err(PacketRefusal::OpusBelowPreSkip {
+        samples: 3839,
+        pre_skip: 3840
+      })
+    );
+    let (timeline, _) = timeline
+      .place(&Packet::new(FRAME_20, -960, 960))
+      .expect("the fourth");
+    assert_eq!(timeline.end(), Ok(()));
+
+    // A stream that begins late holds its pre-skip from where it begins.
+    let late = Head::parse(&bytes).expect("a head").timeline();
+    let (late, _) = late
+      .place(&Packet::new(FRAME_20, 48_000, 960))
+      .expect("a late start");
+    assert_eq!(
+      late.end(),
+      Err(EndRefusal::OpusBelowPreSkip {
+        samples: 960,
+        pre_skip: 3840
+      })
+    );
+  }
+
+  /// **Times in another clock are refused at the first packet**: an
+  /// encoder fed 24 kHz states 480 ticks of a packet of 960 samples, and
+  /// its pre-skip in its own ticks — a first packet that is short and
+  /// does not begin at zero, which no stream's is. Stated in 48 kHz, the
+  /// same packets are taken.
+  #[test]
+  fn times_in_another_clock_are_refused_at_the_first_packet() {
+    let bytes = head(1, 0, 312);
+    let timeline = Head::parse(&bytes).expect("a head").timeline();
+    assert_eq!(
+      timeline.place(&Packet::new(FRAME_20, -156, 480)),
+      Err(PacketRefusal::OpusLateCut {
+        begin: 156,
+        stated: 480,
+        samples: 960
+      })
+    );
+    // An encoder fed 96 kHz states more ticks than samples.
+    assert_eq!(
+      timeline.place(&Packet::new(FRAME_20, -624, 1920)),
+      Err(PacketRefusal::DurationDisagrees {
+        stated: 1920,
+        samples: 960
+      })
+    );
+    let (timeline, _) = timeline
+      .place(&Packet::new(FRAME_20, -156 * 2, 480 * 2))
+      .expect("converted");
+    assert!(
+      timeline
+        .place(&Packet::new(FRAME_20, 324 * 2, 480 * 2))
+        .is_ok()
+    );
+  }
+
+  /// **A cut in a stream that began late has its page to itself**: the
+  /// pages before it state where the stream began (RFC 7845, section
+  /// 4.5), and a first page that held the cut would be read as a stream
+  /// from zero. A stream of one packet, late and cut, has no such page,
+  /// and is refused by name.
+  #[test]
+  fn a_cut_in_a_stream_that_began_late_lies_alone() {
+    let bytes = head(1, 0, 312);
+    let fresh = Head::parse(&bytes).expect("a head").timeline();
+    assert_eq!(
+      fresh.place(&Packet::new(FRAME_20, 0, 500)),
+      Err(PacketRefusal::OpusLateCut {
+        begin: 312,
+        stated: 500,
+        samples: 960
+      })
+    );
+    let (timeline, placed) = fresh
+      .place(&Packet::new(FRAME_20, 0, 960))
+      .expect("a late start");
+    assert_eq!(placed.position.get(), 312 + 960);
+    assert_eq!(placed.placement, Placement::Shared);
+    let (_, placed) = timeline
+      .place(&Packet::new(FRAME_20, 960, 500))
+      .expect("the last, cut");
+    assert_eq!(placed.position.get(), 312 + 960 + 500);
+    assert_eq!(placed.placement, Placement::Alone);
+  }
+
+  /// **Times no position states are refused by name**: a packet that
+  /// begins before the stream's zero, one past the field's last position,
+  /// and one whose own bytes state no duration.
   #[test]
   fn times_no_position_states_are_refused() {
     let bytes = head(1, 0, 312);
     let timeline = Head::parse(&bytes).expect("a head").timeline();
     assert_eq!(
-      timeline.place(&Packet::new(FRAME_20, -2000, 960)),
+      timeline.place(&Packet::new(FRAME_20, -313, 960)),
       Err(PacketRefusal::Unrepresentable {
-        pts: -2000,
+        pts: -313,
+        duration: 960
+      })
+    );
+    assert_eq!(
+      timeline.place(&Packet::without_duration(FRAME_20, i64::MIN)),
+      Err(PacketRefusal::Unrepresentable {
+        pts: i64::MIN,
+        duration: 960
+      })
+    );
+    // The last position the field states, and one sample past it.
+    let last = i64::MAX - 312 - 960;
+    assert_eq!(
+      timeline
+        .place(&Packet::new(FRAME_20, last, 960))
+        .map(|(_, placed)| placed.position.get()),
+      Ok(i64::MAX as u64)
+    );
+    assert_eq!(
+      timeline.place(&Packet::new(FRAME_20, last + 1, 960)),
+      Err(PacketRefusal::Unrepresentable {
+        pts: last + 1,
+        duration: 960
+      })
+    );
+    assert_eq!(
+      timeline.place(&Packet::new(FRAME_20, i64::MAX, 960)),
+      Err(PacketRefusal::Unrepresentable {
+        pts: i64::MAX,
         duration: 960
       })
     );
     assert_eq!(
       timeline.place(&Packet::new(&[], 0, 960)),
       Err(PacketRefusal::OpusPacket)
-    );
-    let (timeline, _) = timeline
-      .place(&Packet::new(FRAME_20, -312, 960))
-      .expect("the first");
-    assert_eq!(
-      timeline.place(&Packet::new(FRAME_20, -312, 959)),
-      Err(PacketRefusal::TimeWentBack {
-        last: 648,
-        offered: 647
-      })
     );
   }
 }

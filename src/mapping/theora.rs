@@ -21,6 +21,11 @@
 //! writer has them (`ogg_write_packet_internal`, `oggenc.c` 721–732 in
 //! FFmpeg 9.0.1).
 //!
+//! A frame lasts a tick at least: one that states no duration, or a
+//! duration of zero, is counted the one frame it is, as libavformat
+//! counts it before FFmpeg's writer sees it (`guess_pkt_duration`,
+//! `libavformat/mux.c` 605–633 in FFmpeg 9.0.1).
+//!
 //! Whether a frame is a key frame is the packet's own word: its second
 //! bit clear, of a packet that holds a frame at all (section 7.1). A
 //! packet of no bytes repeats the frame before it, and is no key frame.
@@ -38,7 +43,9 @@
 //! after a gap, by a page that states it (`ogg_buffer_data`, `oggenc.c`
 //! 224–236).
 
-use super::{HeaderRefusal, Packet, PacketRefusal, Placed, TickRate, position, split_xiph};
+use super::{
+  HeaderRefusal, Packet, PacketRefusal, Placed, TickRate, end_of, position_of, split_xiph,
+};
 use crate::page::{GranulePosition, Placement};
 
 /// The comment header's prefix: its packet type, and the codec's name.
@@ -168,11 +175,15 @@ impl Timeline {
   /// Where `packet` lies, and the timeline after it.
   pub fn place(&self, packet: &Packet<'_>) -> Result<(Self, Placed), PacketRefusal> {
     let key = is_key_frame(packet.data()).ok_or(PacketRefusal::TheoraNotAFrame)?;
+    // A frame lasts a tick at least: one that states no duration, or one
+    // of zero, is the one frame it is.
+    let duration = packet.duration().unwrap_or(1).max(1);
     let unrepresentable = PacketRefusal::Unrepresentable {
       pts: packet.pts(),
-      duration: packet.duration(),
+      duration,
     };
-    let (ended, end) = position(packet, 0)?;
+    let end = end_of(packet.pts(), duration).ok_or(unrepresentable)?;
+    let ended = position_of(end, 0).ok_or(unrepresentable)?;
     let count = if self.ends {
       ended.get()
     } else {
@@ -223,6 +234,7 @@ impl Timeline {
         } else {
           Placement::Shared
         },
+        start: packet.pts(),
         end,
       },
     ))

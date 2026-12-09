@@ -20,22 +20,46 @@
 //! # What a packet states
 //!
 //! A packet states where it lies in time as an encoder states it
-//! ([`Packet`]): its presentation time and its duration, in ticks of the
-//! stream's own clock ([`TickRate`]) — 48 kHz for Opus, the sample rate
-//! for Vorbis and FLAC, the frame rate for Theora and VP8. Whether a video
-//! packet is a key frame is read from the packet, never taken on the
-//! caller's word: the granule position says it to every reader, and a
-//! position that says it of a frame that is not one breaks their seeking.
+//! ([`Packet`]): its presentation time and, where the caller has one, its
+//! duration, in ticks of the stream's own clock ([`TickRate`]) — **48 kHz
+//! for Opus, whatever rate the encoder was fed**, the sample rate for
+//! Vorbis and FLAC, the frame rate for Theora and VP8. The clock is the
+//! stream's and never the caller's: a caller whose packets count another
+//! one — an encoder's time base, a container's — converts before it
+//! writes, and a packet in the wrong clock is refused by name, at the
+//! first one where its own bytes show it.
+//!
+//! What a packet's own bytes say is read from the packet, never taken on
+//! the caller's word:
+//!
+//! - **how many samples an audio packet holds** — an Opus packet's first
+//!   bytes ([`opus::packet_samples`]), a FLAC frame's header
+//!   ([`flac::frame_samples`]), a Vorbis packet's mode and the block
+//!   sizes of the setup header ([`vorbis::Headers::block_size`]). A
+//!   stated duration is held to them ([`PacketRefusal::DurationDisagrees`]),
+//!   and a packet that states none ([`Packet::without_duration`]) lasts
+//!   what it holds: a position is never made of a duration the caller did
+//!   not have;
+//! - **whether a video packet is a key frame, and whether it is shown**:
+//!   the granule position says it to every reader, and a position that
+//!   says it of a frame that is not one breaks their seeking.
+//!
+//! An audio stream's times are held to its samples, too: each packet is
+//! presented where the one before it ended ([`PacketRefusal::Gap`],
+//! [`PacketRefusal::Overlap`]), and only a stream's last packet ends
+//! before its samples do ([`PacketRefusal::AfterCut`]). A page's position
+//! counts the samples of the packets it completes and nothing else, so a
+//! time that disagrees with them has no position to be written at.
 //!
 //! # The rules, mapping by mapping
 //!
 //! | mapping | headers, and where they lie | a packet's position | its page |
 //! |---|---|---|---|
 //! | [`opus`] | `OpusHead` alone on the first page; `OpusTags` from the second, ending its page (RFC 7845, section 3) | the samples at 48 kHz through its end, the pre-skip among them: the position before it and the samples its own first byte states, the first packet's as stated, a last packet's cut short as stated (section 4) | shared |
-//! | [`vorbis`] | the identification header alone on the first page; the comment and setup headers from the second, the setup ending its page (the Vorbis I specification, appendix A.2) | the samples through its end | shared |
-//! | [`flac`] | `0x7F FLAC`, the mapping's version, the count of the headers after it, `fLaC` and the STREAMINFO block, alone on the first page; the comment block from the second, the last block, ending its page (RFC 9639, section 10.1) | the samples through its end | shared |
+//! | [`vorbis`] | the identification header alone on the first page; the comment and setup headers from the second, the setup ending its page (the Vorbis I specification, appendix A.2) | the samples through its end: the position before it and a quarter of its block and of the block before it, the first packet's as stated, a last packet's cut short as stated | shared |
+//! | [`flac`] | `0x7F FLAC`, the mapping's version, the count of the headers after it, `fLaC` and the STREAMINFO block, alone on the first page; the comment block from the second, the last block, ending its page (RFC 9639, section 10.1) | the samples through its end: the position before it and the block size its frame header states | shared |
 //! | [`theora`] | the identification header alone on the first page; the comment and setup headers from the second, the setup ending its page (the Theora specification, appendix A.2) | its key frame's count above the stream's shift, the frames since below it (appendix A.2.3) | a key frame, and a frame after a gap, alone |
-//! | [`vp8`] | `OVP80` and the stream's dimensions and rates alone on the first page; the comment from the second, ending its page | the frames through its end above bit 32, a count of invisible frames at bit 30, the frames since the key frame at bit 3 | a key frame, and a frame after a gap, alone |
+//! | [`vp8`] | `OVP80` and the stream's dimensions and rates alone on the first page; the comment from the second, ending its page | the frames through its end above bit 32 — an invisible frame's those through the end of the frame shown after it — a count of invisible frames at bit 30, the frames since the key frame at bit 3 | a key frame, and a frame after a gap, alone |
 //!
 //! The comment header is this crate's own in every mapping, made of the
 //! caller's [`Comment`](crate::comment::Comment) behind the mapping's
@@ -53,11 +77,33 @@ pub mod vp8;
 
 /// A packet as an encoder hands it over: its bytes, and where it lies in
 /// time, in ticks of its stream's clock ([`TickRate`]).
+///
+/// # The clock is the stream's
+///
+/// The ticks are those of the track's own clock
+/// ([`Codec::tick_rate`](crate::mux::Codec::tick_rate)), and the caller
+/// converts to them: **an Opus packet's times count 1/48000 of a second,
+/// whatever rate its encoder was fed** — an encoder fed 24 kHz states its
+/// times in 1/24000, and they are doubled before they are written — and a
+/// Vorbis or FLAC packet's count samples, a Theora or VP8 packet's
+/// frames. Times in another clock are not rescaled here: they disagree
+/// with the samples the packets hold, and are refused by name
+/// ([`PacketRefusal::DurationDisagrees`], [`PacketRefusal::OpusLateCut`],
+/// [`PacketRefusal::Gap`], [`PacketRefusal::Overlap`]).
+///
+/// # The duration is stated, or it is not
+///
+/// A caller that has the packet's duration states it ([`Self::new`]),
+/// and it is held to what the packet's own bytes say. A caller that has
+/// none says so ([`Self::without_duration`]) — never a duration of zero,
+/// which states that the packet is cut to nothing — and the packet lasts
+/// what its mapping reads from it: the samples an audio packet holds, a
+/// tick for a frame of video.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Packet<'a> {
   data: &'a [u8],
   pts: i64,
-  duration: u64,
+  duration: Option<u64>,
 }
 
 impl<'a> Packet<'a> {
@@ -67,7 +113,19 @@ impl<'a> Packet<'a> {
     Self {
       data,
       pts,
-      duration,
+      duration: Some(duration),
+    }
+  }
+
+  /// The packet of `data`, presented at `pts` ticks of the stream's
+  /// clock, its duration not known to the caller: its mapping reads it
+  /// from the packet — the samples an Opus, Vorbis or FLAC packet holds,
+  /// one tick for a Theora or VP8 frame.
+  pub const fn without_duration(data: &'a [u8], pts: i64) -> Self {
+    Self {
+      data,
+      pts,
+      duration: None,
     }
   }
 
@@ -81,19 +139,30 @@ impl<'a> Packet<'a> {
     self.pts
   }
 
-  /// The duration, in ticks.
-  pub const fn duration(&self) -> u64 {
+  /// The duration the caller stated, in ticks, or `None` where it stated
+  /// none.
+  pub const fn duration(&self) -> Option<u64> {
     self.duration
   }
 
-  /// Where the packet ends, in ticks: its presentation time and its
-  /// duration, or `None` where 64 bits do not hold their sum.
+  /// Where the packet's stated times end, in ticks: its presentation time
+  /// and its duration, or `None` where it states no duration, or 64 bits
+  /// do not hold their sum.
   pub const fn end(&self) -> Option<i64> {
-    if self.duration > i64::MAX as u64 {
-      return None;
+    match self.duration {
+      Some(duration) => end_of(self.pts, duration),
+      None => None,
     }
-    self.pts.checked_add(self.duration as i64)
   }
+}
+
+/// `pts` and `duration` ticks after it, or `None` where 64 bits do not
+/// hold the sum.
+pub(crate) const fn end_of(pts: i64, duration: u64) -> Option<i64> {
+  if duration > i64::MAX as u64 {
+    return None;
+  }
+  pts.checked_add(duration as i64)
 }
 
 /// A stream's clock: the ticks in a second, as a fraction. A [`Packet`]'s
@@ -145,7 +214,13 @@ pub struct Placed {
   pub position: GranulePosition,
   /// Where it may lie among its neighbours.
   pub placement: Placement,
-  /// Where it ends, in ticks of the stream's clock.
+  /// Where it begins, in ticks of the stream's clock: its presentation
+  /// time — or, of a frame that is never shown, the end of the frame
+  /// shown before it, whatever time it stated.
+  pub start: i64,
+  /// Where it ends, in ticks of the stream's clock, as the rule has it:
+  /// the duration is the one the packet's bytes state, where the caller
+  /// stated none.
   pub end: i64,
 }
 
@@ -186,12 +261,17 @@ pub enum HeaderRefusal {
   #[error("the extradata does not hold three header packets")]
   XiphHeaders,
   /// Vorbis: the first packet is not an identification header — 30 bytes
-  /// opening `\x01vorbis`, version 0, a channel, a sample rate, its
-  /// framing bit set.
+  /// opening `\x01vorbis`, version 0, a channel, a sample rate, two block
+  /// sizes from 64 to 8192 samples, the first no greater than the second,
+  /// its framing bit set (the Vorbis I specification, 4.2.2).
   #[error("the Vorbis identification header is not one a reader opens")]
   VorbisIdentification,
-  /// Vorbis: the third packet does not open `\x05vorbis`.
-  #[error("the Vorbis setup header does not open `\\x05vorbis`")]
+  /// Vorbis: the third packet does not open `\x05vorbis`, or does not
+  /// read through to its modes as the specification lays a setup header
+  /// out — its codebooks, floors, residues, mappings and modes, and the
+  /// framing bit after them (4.2.4): a decoder could not open the stream,
+  /// and this crate could not tell the block a packet is of.
+  #[error("the Vorbis setup header is not one a reader opens")]
   VorbisSetup,
   /// FLAC: the extradata is not a STREAMINFO block of 34 bytes, bare or
   /// behind `fLaC` and its block header, or states no sample rate.
@@ -241,58 +321,137 @@ pub enum HeaderRefusal {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum PacketRefusal {
-  /// The packet's end is not a position: its presentation time and
-  /// duration pass 64 bits, or end before the stream's zero, or past the
+  /// The packet's times are not a position: its presentation time and
+  /// duration pass 64 bits, or lie before the stream's zero, or past the
   /// greatest position the field states.
-  #[error("a packet at {pts} for {duration} ticks ends at no granule position")]
+  #[error("a packet at {pts} for {duration} ticks lies at no granule position")]
   Unrepresentable {
     /// The presentation time.
     pts: i64,
-    /// The duration.
+    /// The duration: the one stated, or the one the packet's bytes state
+    /// where the caller stated none.
     duration: u64,
   },
-  /// The packet is counted before the one before it: each where it ends
-  /// — or, in a Theora stream before version 3.2.1, where it is
-  /// presented, which is what such a stream's positions count.
-  #[error("a packet is counted at {offered} ticks, before the last one's {last}")]
+  /// Theora or VP8: the frame is counted before the one before it: each
+  /// where it ends — or, in a Theora stream before version 3.2.1, where
+  /// it is presented, which is what such a stream's positions count.
+  #[error("a frame is counted at {offered} ticks, before the last one's {last}")]
   TimeWentBack {
-    /// Where the last packet was counted.
+    /// Where the last frame was counted.
     last: i64,
     /// Where this one is.
     offered: i64,
+  },
+  /// Opus, Vorbis or FLAC: the packet states a duration its own bytes
+  /// contradict.
+  ///
+  /// - It states **more** ticks than the samples it holds: a position
+  ///   grows by the samples of the packets completed, and by nothing
+  ///   else.
+  /// - A FLAC frame states **another** duration than its header's block
+  ///   size: a frame is never cut short, its last block is coded short.
+  ///
+  /// Fewer ticks than samples are a packet cut short, a stream's last
+  /// ([`Self::AfterCut`], [`Self::OpusLateCut`]). Where a stream's first
+  /// packet is refused so, by a ratio every packet after it would be, the
+  /// times are in another clock than the stream's ([`Packet`]): an Opus
+  /// packet's count 1/48000 of a second.
+  #[error("a packet states a duration of {stated} ticks, and holds {samples} samples")]
+  DurationDisagrees {
+    /// The duration stated, in ticks.
+    stated: u64,
+    /// The samples the packet's own bytes state.
+    samples: u64,
+  },
+  /// Opus, Vorbis or FLAC: the packet is presented later than the one
+  /// before it ended. A page's position grows by the samples of the
+  /// packets it completes, and by nothing else (RFC 7845, section 4): a
+  /// gap in the times has no position, and is the caller's to fill — with
+  /// packets of silence, or of concealment (section 4.1) — or to close by
+  /// restating the times.
+  #[error("a packet is presented at {offered} ticks: the one before it ended at {expected}")]
+  Gap {
+    /// Where the last packet ended, in ticks.
+    expected: i64,
+    /// Where this one is presented.
+    offered: i64,
+  },
+  /// Opus, Vorbis or FLAC: the packet is presented before the one before
+  /// it ended: its samples would be counted twice.
+  #[error("a packet is presented at {offered} ticks, before the last one ended at {expected}")]
+  Overlap {
+    /// Where the last packet ended, in ticks.
+    expected: i64,
+    /// Where this one is presented.
+    offered: i64,
+  },
+  /// Opus or Vorbis: a packet after one that stated fewer ticks than the
+  /// samples it held. Only a stream's last packet is cut short (RFC 7845,
+  /// section 4.4): the one before this stated itself the last. The two
+  /// counts are that packet's — where they differ by the ratio of two
+  /// clocks, its times were in the wrong one ([`Packet`]).
+  #[error(
+    "a packet follows one that stated {stated} ticks of the {samples} samples it held: only a stream's last is cut short"
+  )]
+  AfterCut {
+    /// The duration the packet cut short stated, in ticks.
+    stated: u64,
+    /// The samples it held.
+    samples: u64,
   },
   /// Opus: the packet is empty, states a count of no frame or of more
   /// than its bytes could hold, or runs past 120 ms (RFC 6716, section
   /// 3.2; RFC 7845, section 3).
   #[error("the Opus packet's first bytes state no duration a decoder takes")]
   OpusPacket,
-  /// Opus: the packet ends later than the samples it holds allow. A page's
-  /// position grows by the samples of the packets it completes, and by
-  /// nothing else (RFC 7845, section 4): a gap in the times has no
-  /// position, and is the caller's to fill, or to close by restating the
-  /// times.
-  #[error("an Opus packet ends at position {offered}: the samples it holds end at {expected}")]
-  OpusGap {
-    /// The position the packet's samples end at.
-    expected: u64,
-    /// The position its times state.
-    offered: u64,
+  /// Opus: the packet is cut short — the stream's last — and the stream
+  /// ends with fewer samples than its header's pre-skip, which a player
+  /// drops from the start: more to skip than the stream holds. A reader
+  /// must treat such a stream as invalid (RFC 7845, section 4.5), and
+  /// opusfile does.
+  #[error(
+    "an Opus stream would end after {samples} samples, fewer than its pre-skip of {pre_skip}"
+  )]
+  OpusBelowPreSkip {
+    /// The samples from the stream's start through the packet's end.
+    samples: u64,
+    /// The pre-skip the stream's header states.
+    pre_skip: u16,
   },
-  /// Opus: a packet after one that ended before its samples did. Only a
-  /// stream's last packet is cut short (RFC 7845, section 4.4).
-  #[error("an Opus packet follows one cut short, which only the last may be")]
-  OpusAfterCut,
-  /// Vorbis: the packet is empty, or its first bit says it is a header:
-  /// a decoder passes over it, and its samples are none (the Vorbis I
-  /// specification, 4.3.1).
-  #[error("the Vorbis packet is not an audio packet")]
+  /// Opus: the stream's first packet states fewer ticks than it holds
+  /// samples, and begins past zero. Either its times are in a clock other
+  /// than 48 kHz — an encoder fed 24 kHz states 480 ticks of a packet of
+  /// 960 samples, and half the pre-skip — or the stream begins late and
+  /// opens on a packet cut short, which no page can state: a reader takes
+  /// a first page that states less than it holds for a stream that begins
+  /// at zero and is cut at its end (RFC 7845, section 4.5). With a whole
+  /// packet before it, a cut has a page of its own to be stated on.
+  #[error(
+    "an Opus stream's first packet states {stated} ticks of the {samples} samples it holds, and begins at {begin} samples, not at zero: times in a clock other than 48 kHz, or a late stream that opens on a cut packet"
+  )]
+  OpusLateCut {
+    /// The position the packet begins at, the pre-skip in it.
+    begin: u64,
+    /// The duration stated, in ticks.
+    stated: u64,
+    /// The samples the packet's own bytes state.
+    samples: u64,
+  },
+  /// Vorbis: the packet is empty, its first bit says it is a header, or
+  /// it states a mode the setup header does not have: a decoder passes
+  /// over it, and its samples are none (the Vorbis I specification,
+  /// 4.3.1).
+  #[error("the Vorbis packet is not an audio packet of the stream's modes")]
   VorbisNotAudio,
-  /// FLAC: the packet does not open with a frame's sync code, `0xFFF8` or
-  /// `0xFFF9` (RFC 9639, section 9.1): each packet after the headers is
-  /// one frame (section 10.1). The packet of no bytes FFmpeg's encoder
-  /// ends with, which carries its last STREAMINFO beside it, is refused
-  /// so: a stream that is not seekable has no place to put it.
-  #[error("the FLAC packet does not open with a frame's sync code")]
+  /// FLAC: the packet does not open with a frame's header — its sync
+  /// code, `0xFFF8` or `0xFFF9`, a block size, a sample rate, a channel
+  /// assignment and a bit depth that are not reserved, its coded number,
+  /// and the header's own checksum (RFC 9639, section 9.1): each packet
+  /// after the headers is one frame (section 10.1). The packet of no
+  /// bytes FFmpeg's encoder ends with, which carries its last STREAMINFO
+  /// beside it, is refused so: a stream that is not seekable has no place
+  /// to put it.
+  #[error("the FLAC packet does not open with a frame's header")]
   FlacNotAFrame,
   /// Theora: the packet's first bit says it is a header.
   #[error("the Theora packet is a header, not a frame")]
@@ -311,7 +470,7 @@ pub enum PacketRefusal {
     /// The most the field counts.
     most: u64,
   },
-  /// Theora or VP8: the frame ends where the one before it did: a
+  /// Theora or VP8: the frame ends where the one shown before it did: a
   /// position names one frame.
   #[error("a frame ends at {end} ticks, where the one before it did")]
   FrameRepeated {
@@ -334,23 +493,50 @@ pub enum PacketRefusal {
   },
 }
 
-/// The position of a packet that ends at `end` ticks from a zero `offset`
-/// ticks before the stream's own.
-pub(crate) fn position(
-  packet: &Packet<'_>,
-  offset: u64,
-) -> Result<(GranulePosition, i64), PacketRefusal> {
-  let refused = PacketRefusal::Unrepresentable {
-    pts: packet.pts,
-    duration: packet.duration,
-  };
-  let end = packet.end().ok_or(refused)?;
-  let position = i128::from(end) + i128::from(offset);
-  u64::try_from(position)
+/// A refusal of a stream's end by its mapping's rule: the stream as it
+/// stands is one a reader must not take. The timeline is as it was, and
+/// the stream is open: packets that mend it are taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum EndRefusal {
+  /// Opus: the stream holds fewer samples than its header's pre-skip,
+  /// which a player drops from the start: more to skip than the stream
+  /// holds. A reader must treat a stream that ends so on its first page
+  /// of audio as invalid (RFC 7845, section 4.5), and opusfile refuses
+  /// one that ends so on any page.
+  #[error("an Opus stream of {samples} samples is shorter than its pre-skip of {pre_skip}")]
+  OpusBelowPreSkip {
+    /// The samples from the stream's start through its last packet's end.
+    samples: u64,
+    /// The pre-skip the stream's header states.
+    pre_skip: u16,
+  },
+}
+
+/// Holds a packet presented at `pts` to where the one before it ended.
+pub(crate) const fn follows(expected: i64, pts: i64) -> Result<(), PacketRefusal> {
+  if pts > expected {
+    return Err(PacketRefusal::Gap {
+      expected,
+      offered: pts,
+    });
+  }
+  if pts < expected {
+    return Err(PacketRefusal::Overlap {
+      expected,
+      offered: pts,
+    });
+  }
+  Ok(())
+}
+
+/// The position `ticks` ticks from the stream's zero state, where the
+/// field counts from `offset` ticks before it: `None` before the field's
+/// zero, and past the greatest position it states.
+pub(crate) fn position_of(ticks: i64, offset: u64) -> Option<GranulePosition> {
+  u64::try_from(i128::from(ticks) + i128::from(offset))
     .ok()
     .and_then(GranulePosition::new)
-    .map(|position| (position, end))
-    .ok_or(refused)
 }
 
 /// The three packets Xiph's lacing holds in one buffer, as FFmpeg's
@@ -461,23 +647,43 @@ mod tests {
   }
 
   /// **A packet ends where its time and duration sum**, and nowhere where
-  /// 64 bits do not hold the sum.
+  /// 64 bits do not hold the sum, or it states no duration.
   #[test]
   fn a_packet_ends_where_its_time_and_duration_sum() {
     assert_eq!(Packet::new(&[], -312, 960).end(), Some(648));
     assert_eq!(Packet::new(&[], i64::MAX, 1).end(), None);
     assert_eq!(Packet::new(&[], 0, u64::MAX).end(), None);
-    let offered = Packet::new(&[], -10, 4);
+    let unstated = Packet::without_duration(&[7], -312);
     assert_eq!(
-      position(&offered, 5),
-      Err(PacketRefusal::Unrepresentable {
-        pts: -10,
-        duration: 4
+      (unstated.data(), unstated.pts(), unstated.duration()),
+      (&[7][..], -312, None)
+    );
+    assert_eq!(unstated.end(), None);
+    assert_eq!(Packet::new(&[], 5, 0).duration(), Some(0));
+    assert_eq!(position_of(-6, 5), None);
+    assert_eq!(position_of(-6, 6), Some(GranulePosition::ZERO));
+    assert_eq!(position_of(i64::MAX, 0), Some(GranulePosition::MAX));
+    assert_eq!(position_of(i64::MAX, 1), None);
+  }
+
+  /// **A packet follows where the last one ended**, and a time on either
+  /// side of it is named for the side it is on.
+  #[test]
+  fn a_packet_follows_where_the_last_ended() {
+    assert_eq!(follows(648, 648), Ok(()));
+    assert_eq!(
+      follows(648, 649),
+      Err(PacketRefusal::Gap {
+        expected: 648,
+        offered: 649
       })
     );
     assert_eq!(
-      position(&offered, 6).map(|(position, end)| (position.get(), end)),
-      Ok((0, -6))
+      follows(648, 647),
+      Err(PacketRefusal::Overlap {
+        expected: 648,
+        offered: 647
+      })
     );
   }
 

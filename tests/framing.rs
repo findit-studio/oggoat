@@ -449,6 +449,10 @@ fn a_refused_packet_changes_nothing() {
 /// the last leave it half laid, and every later call is refused by name.
 /// A packet whose pages were never asked for was never laid.
 #[test]
+#[expect(
+  clippy::forget_non_drop,
+  reason = "the law's own point: the pages have no destructor for a forgetting to skip"
+)]
 fn pages_left_unread_fail_the_stream() {
   // Over a buffer of one segment, three segments are three pages.
   let packet = noise(3 * BUFFER_BYTES_MIN, 4);
@@ -472,6 +476,37 @@ fn pages_left_unread_fail_the_stream() {
   let mut stream = opened(&mut out);
   drop(stream.push(b"unread", position(1), Placement::Shared));
   assert_eq!(stream.finish().map(|_| ()), Err(PageRefusal::Failed));
+
+  // Forgotten, where no destructor runs, they fail it all the same: the
+  // stream is failed from the moment a packet is taken, and mended by
+  // the reading of its last page.
+  let mut stream = opened_over(BUFFER_BYTES_MIN, &mut out);
+  let mut pages = stream
+    .push(&packet, position(1), Placement::Shared)
+    .expect("a packet");
+  assert!(pages.next().is_some());
+  std::mem::forget(pages);
+  assert_eq!(
+    stream
+      .push(b"x", position(2), Placement::Shared)
+      .map(|_| ()),
+    Err(PageRefusal::Failed)
+  );
+  assert_eq!(stream.flush().map(|_| ()), Err(PageRefusal::Failed));
+  assert_eq!(stream.finish().map(|_| ()), Err(PageRefusal::Failed));
+  let mut stream = opened(&mut out);
+  std::mem::forget(stream.push(b"unread", position(1), Placement::Shared));
+  assert_eq!(stream.finish().map(|_| ()), Err(PageRefusal::Failed));
+  // Read to the last and then forgotten, they leave it live.
+  let mut stream = opened_over(BUFFER_BYTES_MIN, &mut out);
+  let mut pages = stream
+    .push(&packet, position(1), Placement::Shared)
+    .expect("a packet");
+  while pages.next().is_some() {}
+  assert!(pages.next().is_none());
+  std::mem::forget(pages);
+  push(&mut stream, b"x", 2, Placement::Shared, &mut out);
+  finish(&mut stream, &mut out);
 
   // Read to the end, a packet's pages leave the stream live, and ended it
   // takes nothing.

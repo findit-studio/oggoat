@@ -15,7 +15,7 @@ use std::{
 use oggoat::{
   comment::Comment,
   mapping::{Packet, flac, opus, theora, vorbis, vp8},
-  mux::{Codec, MuxOpenError, Muxer, Options, Pages, Track},
+  mux::{Codec, MuxOpenError, Muxer, Options, Pages, Track, Uncarried},
   page::{BODY_BYTES_MAX, GranulePosition, LogicalStream, Placement, Serial},
 };
 use support::synth;
@@ -187,9 +187,9 @@ impl Feed {
   fn new() -> Self {
     Self {
       opus: synth::opus_packet(1, 160),
-      vorbis: synth::vorbis_packet(2, 90),
+      vorbis: synth::vorbis_packet(true, 2, 90),
       // A frame past two pages: its whole pages are not copied.
-      flac: synth::flac_frame(3, 2 * BODY_BYTES_MAX + 4000),
+      flac: synth::flac_frame(4096, 0, 3, 2 * BODY_BYTES_MAX + 4000),
       theora: [
         synth::theora_frame(true, 4, 9000),
         synth::theora_frame(false, 5, 700),
@@ -218,17 +218,19 @@ impl Feed {
 }
 
 /// **A muxer's memory is asked for once, at open, and sized there**: a
-/// page buffer a track, one buffer for every header packet, and the
-/// table — each one allocation, none grown.
+/// page buffer a track, one buffer for every header packet, the table,
+/// and the report of what is not carried, at the most entries the table
+/// could give rise to — each one allocation, none grown.
 #[test]
 fn a_muxers_memory_is_asked_for_once_at_open() {
   let material = Material::new();
   let tracks = material.tracks();
   let (muxer, asked) = watch(|| Muxer::open(&tracks, Options::default()).expect("a table"));
-  assert_eq!(asked.allocations, tracks.len() + 2);
+  assert_eq!(asked.allocations, tracks.len() + 3);
   assert_eq!(asked.reallocations, 0);
   // The page buffers, the header packets — the setup headers' 3000 bytes
-  // twice, and what else the mappings open with — and the table.
+  // twice, and what else the mappings open with — the table and the
+  // report.
   let buffers = tracks.len() * BODY_BYTES_MAX;
   assert!(
     (buffers + 6000..buffers + 6000 + 4096).contains(&asked.bytes),
@@ -243,7 +245,8 @@ fn a_muxers_memory_is_asked_for_once_at_open() {
 
 /// **Writing allocates nothing**: not the header pages, not a packet of
 /// any size — one that shares a page, one that fills several — not the
-/// end; and what the muxer holds does not grow with the stream.
+/// end, and not an entry of the report learned on the way; and what the
+/// muxer holds does not grow with the stream.
 #[test]
 #[cfg_attr(
   miri,
@@ -269,6 +272,23 @@ fn writing_allocates_nothing() {
   });
   assert_eq!(written, NOTHING);
 
+  // An invisible frame's times are passed over, and reported: within the
+  // room the report was opened with.
+  let hidden = synth::vp8_frame(false, false, 8, 300);
+  let ((), reported) = watch(|| {
+    drain(
+      muxer
+        .write(4, Packet::new(&hidden, rounds + 7, 1))
+        .expect("an invisible frame"),
+      &mut taken,
+    );
+  });
+  assert_eq!(reported, NOTHING);
+  assert_eq!(
+    muxer.report().uncarried(),
+    [Uncarried::InvisibleFrameTimes { track: 4 }]
+  );
+
   let ((), ended) = watch(|| {
     let last = muxer.end_track(0).expect("a last page");
     taken += last.len() as u64;
@@ -283,6 +303,17 @@ fn writing_allocates_nothing() {
     .sum();
   assert_eq!(taken, counted);
   assert!(taken > 100 * (tracks.len() * BODY_BYTES_MAX) as u64);
+
+  // The most a table reports: every track ended with no packet.
+  let mut muxer = Muxer::open(&tracks, Options::default()).expect("a table");
+  let ((), ended) = watch(|| {
+    drain(muxer.headers().expect("header pages"), &mut taken);
+    let hidden = muxer.write(4, Packet::new(&hidden, 0, 1)).map(|_| ());
+    assert!(hidden.is_err());
+    drain(muxer.finish().expect("an end"), &mut taken);
+  });
+  assert_eq!((ended.allocations, ended.reallocations), (0, 0));
+  assert_eq!(muxer.report().uncarried().len(), tracks.len());
 }
 
 /// **An allocation that fails is an error the caller sees**: whichever of
@@ -293,10 +324,10 @@ fn an_allocation_that_fails_is_an_error_the_caller_sees() {
   let material = Material::new();
   let tracks = material.tracks();
   let (_, asked) = watch(|| Muxer::open(&tracks, Options::default()).map(|_| ()));
-  assert_eq!(asked.allocations, tracks.len() + 2);
+  assert_eq!(asked.allocations, tracks.len() + 3);
   // Miri zeroes a page buffer a byte at a time: there, the first of the
   // page buffers stands for the rest, which the same line asks for.
-  let failed_in_turn = if cfg!(miri) { 3 } else { asked.allocations };
+  let failed_in_turn = if cfg!(miri) { 4 } else { asked.allocations };
   let mut refused = Vec::with_capacity(failed_in_turn);
   for nth in 0..failed_in_turn {
     let (answer, failed) =
@@ -304,18 +335,20 @@ fn an_allocation_that_fails_is_an_error_the_caller_sees() {
     assert_eq!(failed.held, 0, "allocation {nth}: nothing is held");
     refused.push(answer);
   }
-  // The header packets' buffer, the table, then each track's page buffer.
+  // The header packets' buffer, the table, the report, then each track's
+  // page buffer.
   assert!(
     matches!(refused[0], Err(MuxOpenError::OutOfMemory { bytes }) if (6000..10_000).contains(&bytes)),
     "{:?}",
     refused[0]
   );
-  assert!(
-    matches!(refused[1], Err(MuxOpenError::OutOfMemory { .. })),
-    "{:?}",
-    refused[1]
-  );
-  for answer in &refused[2..] {
+  for answer in &refused[1..3] {
+    assert!(
+      matches!(answer, Err(MuxOpenError::OutOfMemory { bytes }) if *bytes < 4096),
+      "{answer:?}"
+    );
+  }
+  for answer in &refused[3..] {
     assert_eq!(
       *answer,
       Err(MuxOpenError::OutOfMemory {
@@ -407,7 +440,7 @@ fn the_adapter_adds_no_allocation() {
   let mut writer = writer.expect("a table");
   assert_eq!(
     (opened.allocations, opened.reallocations),
-    (tracks.len() + 2, 0)
+    (tracks.len() + 3, 0)
   );
   let rounds = 200;
   let (sink, asked) = watch(|| {

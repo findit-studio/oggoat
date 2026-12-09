@@ -64,9 +64,9 @@
 //! [`LogicalStream::push`] judges a packet before it lays a byte
 //! ([`PageRefusal`]), and a refused packet leaves the stream as it was.
 //! The pages of an admitted packet are handed out one at a time
-//! ([`Pages::next`]); a [`Pages`] dropped before its last page leaves the
-//! packet half laid, and the stream failed: every later call is refused by
-//! name ([`PageRefusal::Failed`]).
+//! ([`Pages::next`]); a [`Pages`] let go before its last page — dropped,
+//! or forgotten — leaves the packet half laid, and the stream failed:
+//! every later call is refused by name ([`PageRefusal::Failed`]).
 
 use core::fmt;
 
@@ -359,7 +359,9 @@ enum Life {
   Live,
   /// Its last page was handed out.
   Ended,
-  /// A packet was left half laid.
+  /// A packet was left half laid — or is being laid: a packet's pages
+  /// leave the stream so until the last of them is read, so that letting
+  /// go of them by any road, a drop or a `mem::forget`, leaves it failed.
   Failed,
 }
 
@@ -481,6 +483,8 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> LogicalStream<B> {
     placement: Placement,
   ) -> Result<Pages<'s, 'p, B>, PageRefusal> {
     let laying = self.begin(packet.len(), position, placement)?;
+    // Until the last page is read: whatever becomes of the pages.
+    self.life = Life::Failed;
     Ok(Pages {
       stream: self,
       packet,
@@ -779,13 +783,6 @@ pub(crate) struct Laying {
   step: Step,
 }
 
-impl Laying {
-  /// Whether the packet is laid whole.
-  pub(crate) fn is_done(&self) -> bool {
-    self.step == Step::Done
-  }
-}
-
 /// The page a step of a laying finished.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Handed {
@@ -802,8 +799,11 @@ pub(crate) enum Handed {
 /// ([`LogicalStream::push`]).
 ///
 /// Not an [`Iterator`]: each page borrows the stream's storage, and is
-/// given up before the next is asked for. A `Pages` dropped before
-/// [`Self::next`] answered `None` leaves the stream failed.
+/// given up before the next is asked for. A `Pages` let go before
+/// [`Self::next`] answered `None` — dropped, or forgotten with
+/// `mem::forget` — leaves the stream failed: the stream is marked failed
+/// while a packet's pages are out, and mended by the read of the last.
+#[must_use = "a packet's pages are made as they are read: read each, until `None`"]
 pub struct Pages<'s, 'p, B> {
   stream: &'s mut LogicalStream<B>,
   packet: &'p [u8],
@@ -816,16 +816,12 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Pages<'_, '_, B> {
   // The pages borrow the stream, which `Iterator` cannot say.
   #[allow(clippy::should_implement_trait)]
   pub fn next(&mut self) -> Option<Page<'_>> {
-    let handed = self.stream.lay(&mut self.laying, self.packet)?;
+    let Some(handed) = self.stream.lay(&mut self.laying, self.packet) else {
+      // The packet is laid whole: the stream is live again.
+      self.stream.life = Life::Live;
+      return None;
+    };
     Some(self.stream.view(handed, self.packet))
-  }
-}
-
-impl<B> Drop for Pages<'_, '_, B> {
-  fn drop(&mut self) {
-    if !self.laying.is_done() {
-      self.stream.life = Life::Failed;
-    }
   }
 }
 

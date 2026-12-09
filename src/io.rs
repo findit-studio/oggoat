@@ -12,12 +12,28 @@
 //! the table or of a packet, reaches the sink with no byte
 //! ([`WriteError::Open`], [`WriteError::Refused`]), and the writer is as
 //! it was.
+//!
+//! # The sink is the caller's, whatever happens
+//!
+//! A writer takes its sink by value and never keeps it from the caller:
+//!
+//! - the calls that take the sink or the writer by value hand the sink
+//!   back in their error ([`Writer::open`], [`Writer::finish`],
+//!   [`Writer::finish_into_sink`]: [`SinkError::into_sink`]);
+//! - a writer whose [`Writer::write`] or [`Writer::end_track`] failed is
+//!   still the caller's, and gives its sink up ([`Writer::into_sink`]) —
+//!   as does a writer at any other moment.
+//!
+//! Since the writer holds no buffer, the sink handed back holds exactly
+//! the bytes it took ([`Writer::written`] counts the pages that went in
+//! whole): after a failure that is a stream cut short, which the caller
+//! may remove, truncate, or report with the sink's own means.
 
-use std::io;
+use std::{fmt, io};
 
 use crate::{
   mapping::Packet,
-  mux::{MuxOpenError, MuxRefusal, Muxer, Options, Pages, Track},
+  mux::{MuxOpenError, MuxRefusal, MuxReport, Muxer, Options, Pages, Track},
   page::Page,
 };
 
@@ -38,6 +54,71 @@ pub enum WriteError {
   Io(#[source] io::Error),
 }
 
+/// A failure of a call that had taken the sink by value, with the sink:
+/// the error says why, and the sink is the caller's again
+/// ([the module](self)).
+pub struct SinkError<W> {
+  error: WriteError,
+  sink: W,
+}
+
+impl<W> SinkError<W> {
+  /// Why the call failed.
+  pub const fn error(&self) -> &WriteError {
+    &self.error
+  }
+
+  /// The sink, as the call left it.
+  pub const fn sink(&self) -> &W {
+    &self.sink
+  }
+
+  /// The error, the sink let go.
+  pub fn into_error(self) -> WriteError {
+    self.error
+  }
+
+  /// The sink, handed back.
+  pub fn into_sink(self) -> W {
+    self.sink
+  }
+
+  /// The error and the sink.
+  pub fn into_parts(self) -> (WriteError, W) {
+    (self.error, self.sink)
+  }
+}
+
+// By hand, so that a sink that cannot be printed is no bar to
+// `Result::unwrap` and `expect`.
+impl<W> fmt::Debug for SinkError<W> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("SinkError")
+      .field("error", &self.error)
+      .finish_non_exhaustive()
+  }
+}
+
+impl<W> fmt::Display for SinkError<W> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    self.error.fmt(f)
+  }
+}
+
+impl<W> std::error::Error for SinkError<W> {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    std::error::Error::source(&self.error)
+  }
+}
+
+/// The error alone, for a caller that has no use for the sink: so that
+/// `?` carries a [`SinkError`] where a [`WriteError`] is returned.
+impl<W> From<SinkError<W>> for WriteError {
+  fn from(error: SinkError<W>) -> Self {
+    error.error
+  }
+}
+
 /// An Ogg writer: a [`Muxer`], and the sink its pages go to.
 #[derive(Debug)]
 pub struct Writer<W> {
@@ -50,15 +131,34 @@ pub struct Writer<W> {
 impl<W: io::Write> Writer<W> {
   /// Judges the table, opens a muxer over it, and writes every track's
   /// header pages to `sink`.
-  pub fn open(sink: W, tracks: &[Track<'_>], options: Options) -> Result<Self, WriteError> {
+  ///
+  /// The table's order is the order of the streams in the output, and
+  /// the caller's to get right ([`Muxer::open`]). Where the table is
+  /// refused, or the sink fails, the sink comes back with the error
+  /// ([`SinkError`]).
+  pub fn open(sink: W, tracks: &[Track<'_>], options: Options) -> Result<Self, SinkError<W>> {
+    let muxer = match Muxer::open(tracks, options) {
+      Ok(muxer) => muxer,
+      Err(error) => {
+        return Err(SinkError {
+          error: error.into(),
+          sink,
+        });
+      }
+    };
     let mut writer = Self {
-      muxer: Muxer::open(tracks, options)?,
+      muxer,
       sink,
       written: 0,
       failed: false,
     };
-    writer.drain(|muxer| muxer.headers())?;
-    Ok(writer)
+    match writer.drain(|muxer| muxer.headers()) {
+      Ok(()) => Ok(writer),
+      Err(error) => Err(SinkError {
+        error,
+        sink: writer.sink,
+      }),
+    }
   }
 
   /// Lays `packet` in `track`, and writes the pages it finishes.
@@ -67,6 +167,11 @@ impl<W: io::Write> Writer<W> {
   }
 
   /// Ends `track`, and writes its last page.
+  ///
+  /// An end the track's mapping rules out is refused by name, with no
+  /// byte written and the track open ([`Muxer::end_track`]): a caller
+  /// that would mend a stream [`Self::finish`] refuses ends its tracks
+  /// here first, where the writer is not given up.
   pub fn end_track(&mut self, track: usize) -> Result<(), WriteError> {
     self.live()?;
     let page = self.muxer.end_track(track)?;
@@ -76,17 +181,52 @@ impl<W: io::Write> Writer<W> {
 
   /// Ends every track still open, writes their last pages, flushes the
   /// sink and hands it back.
-  pub fn finish(mut self) -> Result<W, WriteError> {
-    self.drain(|muxer| muxer.finish())?;
-    let flushed = self.sink.flush();
-    self.wrote(flushed)?;
-    Ok(self.sink)
+  ///
+  /// Where a track's end is refused ([`Muxer::finish`]), or the sink
+  /// fails, the sink comes back with the error ([`SinkError`]) — and the
+  /// writer is gone: [`Self::end_track`] judges an end without giving it
+  /// up.
+  pub fn finish(self) -> Result<W, SinkError<W>> {
+    self.finish_into_sink().map(|(sink, _)| sink)
+  }
+
+  /// [`Self::finish`], and the report with the sink: what the output
+  /// does not hold of what the writer was handed, whole now that every
+  /// track has ended ([`MuxReport`]).
+  pub fn finish_into_sink(mut self) -> Result<(W, MuxReport), SinkError<W>> {
+    let finished = self.drain(|muxer| muxer.finish()).and_then(|()| {
+      let flushed = self.sink.flush();
+      self.wrote(flushed)
+    });
+    match finished {
+      Ok(()) => Ok((self.sink, self.muxer.into_report())),
+      Err(error) => Err(SinkError {
+        error,
+        sink: self.sink,
+      }),
+    }
+  }
+}
+
+impl<W> Writer<W> {
+  /// The sink, handed back as it is, the writer given up: at any moment,
+  /// and after any failure. Nothing is ended and nothing is flushed — the
+  /// sink holds the pages written so far ([`Self::written`]), and a
+  /// stream that [`Self::finish`] did not end has no last page.
+  pub fn into_sink(self) -> W {
+    self.sink
   }
 
   /// The muxer: what each track has laid and handed out
   /// ([`Muxer::counts`]).
   pub const fn muxer(&self) -> &Muxer {
     &self.muxer
+  }
+
+  /// What the output does not hold of what the writer was handed, as far
+  /// as it is known now ([`Muxer::report`]).
+  pub fn report(&self) -> &MuxReport {
+    self.muxer.report()
   }
 
   /// The sink.
@@ -100,6 +240,13 @@ impl<W: io::Write> Writer<W> {
     self.written
   }
 
+  /// Whether a write failed, and the writer takes nothing more.
+  pub const fn is_failed(&self) -> bool {
+    self.failed
+  }
+}
+
+impl<W: io::Write> Writer<W> {
   /// Writes the pages `call` answers.
   fn drain<'p>(
     &mut self,
@@ -109,13 +256,12 @@ impl<W: io::Write> Writer<W> {
     let mut pages = call(&mut self.muxer)?;
     while let Some(page) = pages.next() {
       if let Err(error) = put(&mut self.sink, &mut self.written, &page) {
-        // The muxer fails too, for the pages left unread as they are
-        // dropped: the writer's own flag does not lean on that.
+        // The muxer has failed too, for the pages left unread: the
+        // writer's own flag does not lean on that.
         self.failed = true;
         return Err(WriteError::Io(error));
       }
     }
-    drop(pages);
     // Every page was read, so the muxer has not failed for one unread:
     // this holds an end the muxer could not make to an error, and not to
     // a stream that stops short and says nothing.

@@ -12,8 +12,8 @@ use std::time::Duration;
 use oggoat::io::{WriteError, Writer};
 use oggoat::{
   comment::{Chapter, Comment, CommentRefusal, VENDOR},
-  mapping::{HeaderRefusal, Packet, PacketRefusal, flac, opus, theora, vorbis, vp8},
-  mux::{Codec, MuxOpenError, MuxRefusal, Muxer, Options, Pages, Track},
+  mapping::{EndRefusal, HeaderRefusal, Packet, PacketRefusal, flac, opus, theora, vorbis, vp8},
+  mux::{Codec, MuxOpenError, MuxRefusal, Muxer, Options, Pages, Track, Uncarried},
   page::{BODY_BYTES_MAX, Serial},
 };
 use proptest::prelude::*;
@@ -155,9 +155,13 @@ fn write(
   duration: u64,
   out: &mut Vec<u8>,
 ) -> usize {
+  write_packet(muxer, track, Packet::new(data, pts, duration), out)
+}
+
+fn write_packet(muxer: &mut Muxer, track: usize, packet: Packet<'_>, out: &mut Vec<u8>) -> usize {
   let pages = muxer
-    .write(track, Packet::new(data, pts, duration))
-    .expect("a packet the muxer takes");
+    .write(track, packet)
+    .unwrap_or_else(|refusal| panic!("a packet the muxer takes: {refusal}"));
   drain(pages, out)
 }
 
@@ -258,7 +262,7 @@ fn a_stream_opens_with_every_tracks_first_page() {
   write(
     &mut muxer,
     2,
-    &synth::vorbis_packet(3, 40),
+    &synth::vorbis_packet(true, 3, 40),
     0,
     1024,
     &mut out,
@@ -271,7 +275,14 @@ fn a_stream_opens_with_every_tracks_first_page() {
     1,
     &mut out,
   );
-  write(&mut muxer, 4, &synth::flac_frame(5, 40), 0, 4096, &mut out);
+  write(
+    &mut muxer,
+    4,
+    &synth::flac_frame(4096, 0, 5, 40),
+    0,
+    4096,
+    &mut out,
+  );
   assert_eq!(
     out.len(),
     header_bytes,
@@ -325,6 +336,22 @@ fn a_comment_past_a_page_is_continued_across_pages() {
     let headers = material.headers(kind, &expected);
     assert_eq!(streams[0].data(), headers, "{kind:?}");
     assert!(streams[0].pages.len() >= 5, "{kind:?}");
+    // A header's page states zero where a packet ends on it, and no
+    // position where none does (RFC 3533, section 6): FFmpeg's writer and
+    // libogg's lay the same pages, RFC 9639's "MUST be 0" of every header
+    // page notwithstanding.
+    for page in &streams[0].pages {
+      let expected = if page.completed() == 0 && !page.segments.is_empty() {
+        u64::MAX
+      } else {
+        0
+      };
+      assert_eq!(page.granule, expected, "{kind:?} page {}", page.sequence);
+    }
+    assert!(
+      streams[0].pages.iter().any(|page| page.granule == u64::MAX),
+      "{kind:?}"
+    );
     // No packet followed: the stream ends on a page of no segments.
     let last = streams[0].pages.last().expect("a page");
     assert!(last.is_last() && last.segments.is_empty(), "{kind:?}");
@@ -511,9 +538,9 @@ fn a_refused_call_changes_nothing() {
         refused(&mut muxer, 0, &packet, 5000, 960),
         MuxRefusal::Packet {
           track: 0,
-          refusal: PacketRefusal::OpusGap {
-            expected: 1920,
-            offered: 5000 + 960 + u64::from(PRE_SKIP),
+          refusal: PacketRefusal::Gap {
+            expected: 960 - i64::from(PRE_SKIP),
+            offered: 5000,
           }
         }
       );
@@ -586,6 +613,10 @@ fn a_refused_call_changes_nothing() {
 /// the last leave the stream cut, and every later call is refused by
 /// name.
 #[test]
+#[expect(
+  clippy::forget_non_drop,
+  reason = "the law's own point: the pages have no destructor for a forgetting to skip"
+)]
 fn pages_left_unread_fail_the_muxer() {
   let material = Material::new();
   let failed = |muxer: &mut Muxer| {
@@ -618,6 +649,458 @@ fn pages_left_unread_fail_the_muxer() {
   let mut muxer = opened(&material, &[Kind::Opus], Options::default(), &mut out);
   drop(muxer.finish());
   failed(&mut muxer);
+
+  // Forgotten, not dropped: no destructor runs, and the muxer has failed
+  // all the same — it is failed while its pages are out, and mended by
+  // the reading of the last.
+  let mut muxer = Muxer::open(&[track], Options::default()).expect("a table");
+  let mut pages = muxer.headers().expect("header pages");
+  assert!(pages.next().is_some());
+  std::mem::forget(pages);
+  failed(&mut muxer);
+
+  let small = synth::opus_packet(1, 9);
+  let mut muxer = opened(&material, &[Kind::Opus], Options::default(), &mut out);
+  std::mem::forget(muxer.write(0, Packet::new(&small, -i64::from(PRE_SKIP), 960)));
+  failed(&mut muxer);
+
+  let mut muxer = opened(&material, &[Kind::Opus], Options::default(), &mut out);
+  std::mem::forget(muxer.finish());
+  failed(&mut muxer);
+
+  // Read to the last, they leave the muxer as it was: a `None` asked for
+  // twice is the same `None`.
+  let mut muxer = opened(&material, &[Kind::Opus], Options::default(), &mut out);
+  let mut pages = muxer
+    .write(0, Packet::new(&small, -i64::from(PRE_SKIP), 960))
+    .expect("a packet");
+  while pages.next().is_some() {}
+  assert!(pages.next().is_none());
+  std::mem::forget(pages);
+  assert!(!muxer.is_failed());
+  write(
+    &mut muxer,
+    0,
+    &small,
+    960 - i64::from(PRE_SKIP),
+    960,
+    &mut out,
+  );
+
+  // And a packet of three pages, forgotten with one read, and read to the
+  // last: whole pages to sum, which Miri would a byte at a time.
+  if !cfg!(miri) {
+    let big = synth::opus_packet(1, 3 * BODY_BYTES_MAX);
+    let mut muxer = opened(&material, &[Kind::Opus], Options::default(), &mut out);
+    let mut pages = muxer
+      .write(0, Packet::new(&big, -i64::from(PRE_SKIP), 960))
+      .expect("a packet of three pages");
+    assert!(pages.next().is_some());
+    std::mem::forget(pages);
+    failed(&mut muxer);
+
+    let mut muxer = opened(&material, &[Kind::Opus], Options::default(), &mut out);
+    let mut pages = muxer
+      .write(0, Packet::new(&big, -i64::from(PRE_SKIP), 960))
+      .expect("a packet of three pages");
+    while pages.next().is_some() {}
+    assert!(pages.next().is_none());
+    std::mem::forget(pages);
+    assert!(!muxer.is_failed());
+    write(
+      &mut muxer,
+      0,
+      &big,
+      960 - i64::from(PRE_SKIP),
+      960,
+      &mut out,
+    );
+  }
+}
+
+/// The Opus streams of `bytes`, each held to RFC 7845's rules of the
+/// position ([`support::opus_rules`]): where each begins and ends.
+fn opus_spans(bytes: &[u8]) -> Vec<Result<(u64, u64), String>> {
+  read_back(bytes)
+    .iter()
+    .filter(|stream| stream.packets[0].data.starts_with(b"OpusHead"))
+    .map(support::opus_rules)
+    .collect()
+}
+
+/// **An Opus stream holds its pre-skip of samples, or does not end**
+/// (RFC 7845, section 4.5): a last packet cut short of it is refused by
+/// name, and so is the end of a stream of whole packets that has not
+/// reached it — the track stays open, and a packet more mends it. What
+/// is written is held to the RFC's rules by a reader of its own.
+#[test]
+fn an_opus_stream_holds_its_pre_skip_or_does_not_end() {
+  const LONG: u16 = 3840;
+  let head = synth::opus_head(2, LONG);
+  let track = Track::new(
+    Serial::new(1),
+    Codec::Opus(opus::Head::parse(&head).expect("an OpusHead")),
+  );
+  let open = |out: &mut Vec<u8>| {
+    let mut muxer = Muxer::open(&[track], Options::default()).expect("a table");
+    drain(muxer.headers().expect("header pages"), out);
+    muxer
+  };
+  let packet = synth::opus_packet(3, 40);
+  let at = |index: i64| index * 960 - i64::from(LONG);
+  let below = |samples: u64| MuxRefusal::Packet {
+    track: 0,
+    refusal: PacketRefusal::OpusBelowPreSkip {
+      samples,
+      pre_skip: LONG,
+    },
+  };
+  let short = |samples: u64| MuxRefusal::TrackEnd {
+    track: 0,
+    refusal: EndRefusal::OpusBelowPreSkip {
+      samples,
+      pre_skip: LONG,
+    },
+  };
+
+  // The first packet, cut below the pre-skip: the stream's first page of
+  // audio would be its last, and state less than the pre-skip.
+  let mut out = Vec::new();
+  let mut muxer = open(&mut out);
+  for stated in [0, 1, 100, 959] {
+    assert_eq!(
+      muxer
+        .write(0, Packet::new(&packet, at(0), stated))
+        .map(|_| ()),
+      Err(below(stated))
+    );
+  }
+  // A later packet, cut below it.
+  for index in 0..3 {
+    write(&mut muxer, 0, &packet, at(index), 960, &mut out);
+  }
+  assert_eq!(
+    muxer.write(0, Packet::new(&packet, at(3), 959)).map(|_| ()),
+    Err(below(3 * 960 + 959))
+  );
+  // Whole packets that have not reached it: the end is refused, by a
+  // track and by the stream, and the track is as it was.
+  assert_eq!(muxer.end_track(0).map(|_| ()), Err(short(3 * 960)));
+  assert_eq!(muxer.finish().map(|_| ()), Err(short(3 * 960)));
+  assert_eq!(muxer.is_ended(0), Some(false));
+  assert!(!muxer.is_failed() && !muxer.is_finished());
+  assert_eq!(
+    short(3 * 960).to_string(),
+    "track 0's end: an Opus stream of 2880 samples is shorter than its pre-skip of 3840"
+  );
+  // A fourth packet reaches it, whole or cut to the sample.
+  write(&mut muxer, 0, &packet, at(3), 960, &mut out);
+  drain(muxer.finish().expect("an end"), &mut out);
+  assert_eq!(opus_spans(&out), [Ok((0, u64::from(LONG)))]);
+
+  // A stream that never asked for an end it could not have reads back
+  // byte for byte the same: the refusals wrote nothing.
+  let mut plain = Vec::new();
+  let mut muxer = open(&mut plain);
+  for index in 0..4 {
+    write(&mut muxer, 0, &packet, at(index), 960, &mut plain);
+  }
+  drain(muxer.finish().expect("an end"), &mut plain);
+  assert_eq!(out, plain);
+
+  // Libopus's pre-skip, and a first packet cut to it and to one below.
+  let material = Material::new();
+  let mut out = Vec::new();
+  let mut muxer = opened(&material, &[Kind::Opus], Options::default(), &mut out);
+  let first = -i64::from(PRE_SKIP);
+  assert_eq!(
+    muxer
+      .write(0, Packet::new(&packet, first, u64::from(PRE_SKIP) - 1))
+      .map(|_| ()),
+    Err(MuxRefusal::Packet {
+      track: 0,
+      refusal: PacketRefusal::OpusBelowPreSkip {
+        samples: u64::from(PRE_SKIP) - 1,
+        pre_skip: PRE_SKIP
+      }
+    })
+  );
+  write(&mut muxer, 0, &packet, first, u64::from(PRE_SKIP), &mut out);
+  drain(muxer.finish().expect("an end"), &mut out);
+  assert_eq!(opus_spans(&out), [Ok((0, u64::from(PRE_SKIP)))]);
+  // The page holds 960 samples and states 312: a reader takes the stream
+  // to begin at zero, and to play nothing.
+  let stream = &read_back(&out)[0];
+  let last = stream.pages.last().expect("a page");
+  assert!(last.is_last());
+  assert_eq!(last.granule, u64::from(PRE_SKIP));
+
+  // The reader of the rules refuses what the muxer would have written:
+  // the same stream with its last page's position below the pre-skip.
+  let mut broken = out.clone();
+  let at = last.at;
+  broken[at + 6..at + 14].copy_from_slice(&(u64::from(PRE_SKIP) - 1).to_le_bytes());
+  broken[at + 22..at + 26].fill(0);
+  let sum = support::checksum(&broken[at..at + last.len()]);
+  broken[at + 22..at + 26].copy_from_slice(&sum.to_le_bytes());
+  let refused = opus_spans(&broken);
+  assert!(
+    matches!(&refused[..], [Err(why)] if why.contains("below the pre-skip")),
+    "{refused:?}"
+  );
+}
+
+/// **A track's end that is refused ends no track**: where one of several
+/// may not end, the stream's end is refused by name with nothing written
+/// and nothing ended, and is taken once the track may.
+#[test]
+fn an_end_that_is_refused_ends_no_track() {
+  let material = Material::new();
+  let packet = synth::opus_packet(3, 40);
+  // An Opus track short of its pre-skip beside a video track.
+  let head = synth::opus_head(2, 3840);
+  let tracks = [
+    Track::new(Serial::new(100), material.codec(Kind::Theora)),
+    Track::new(
+      Serial::new(101),
+      Codec::Opus(opus::Head::parse(&head).expect("an OpusHead")),
+    ),
+  ];
+  let run = |refused: bool| {
+    let mut out = Vec::new();
+    let mut muxer = Muxer::open(&tracks, Options::default()).expect("a table");
+    drain(muxer.headers().expect("header pages"), &mut out);
+    write(
+      &mut muxer,
+      0,
+      &synth::theora_frame(true, 0, 50),
+      0,
+      1,
+      &mut out,
+    );
+    write(&mut muxer, 1, &packet, -3840, 960, &mut out);
+    if refused {
+      let counts = (muxer.counts(0), muxer.counts(1));
+      let end = MuxRefusal::TrackEnd {
+        track: 1,
+        refusal: EndRefusal::OpusBelowPreSkip {
+          samples: 960,
+          pre_skip: 3840,
+        },
+      };
+      assert_eq!(muxer.finish().map(|_| ()), Err(end));
+      assert_eq!(muxer.end_track(1).map(|_| ()), Err(end));
+      assert_eq!(
+        (muxer.is_ended(0), muxer.is_ended(1)),
+        (Some(false), Some(false))
+      );
+      assert_eq!((muxer.counts(0), muxer.counts(1)), counts);
+      assert!(muxer.report().is_empty());
+    }
+    for index in 1..4 {
+      write(&mut muxer, 1, &packet, index * 960 - 3840, 960, &mut out);
+    }
+    drain(muxer.finish().expect("an end"), &mut out);
+    out
+  };
+  let (with, without) = (run(true), run(false));
+  assert_eq!(with, without);
+  assert_eq!(opus_spans(&with), [Ok((0, 3840))]);
+  assert!(read_back(&with).iter().all(|stream| stream.ended));
+}
+
+/// **A cut in a stream that began late has its page to itself**: the
+/// page before it states where the stream began, and a reader that takes
+/// a short first page for a stream from zero (RFC 7845, section 4.5)
+/// never meets one. A late stream of one packet, cut, has no such page,
+/// and is refused by name.
+#[test]
+fn a_cut_in_an_opus_stream_that_began_late_has_its_page_to_itself() {
+  let material = Material::new();
+  let packet = synth::opus_packet(3, 40);
+  // A stream joined 1000 samples in: its first packet begins at the
+  // position 1000.
+  let late = 1000 - i64::from(PRE_SKIP);
+  let mut out = Vec::new();
+  let mut muxer = opened(&material, &[Kind::Opus], Options::default(), &mut out);
+  assert_eq!(
+    muxer.write(0, Packet::new(&packet, late, 500)).map(|_| ()),
+    Err(MuxRefusal::Packet {
+      track: 0,
+      refusal: PacketRefusal::OpusLateCut {
+        begin: 1000,
+        stated: 500,
+        samples: 960
+      }
+    })
+  );
+  for index in 0..3 {
+    write(&mut muxer, 0, &packet, late + index * 960, 960, &mut out);
+  }
+  write(&mut muxer, 0, &packet, late + 3 * 960, 500, &mut out);
+  drain(muxer.finish().expect("an end"), &mut out);
+  assert_eq!(opus_spans(&out), [Ok((1000, 1000 + 3 * 960 + 500))]);
+  let stream = &read_back(&out)[0];
+  let audio: Vec<(u64, bool, usize)> = stream.pages[2..]
+    .iter()
+    .map(|page| (page.granule, page.is_last(), page.completed()))
+    .collect();
+  assert_eq!(
+    audio,
+    [(1000 + 3 * 960, false, 3), (1000 + 3 * 960 + 500, true, 1)]
+  );
+
+  // A stream from zero states its cut on the page of the packets before
+  // it: the reader's rule for that page is the one it was written by.
+  let mut out = Vec::new();
+  let mut muxer = opened(&material, &[Kind::Opus], Options::default(), &mut out);
+  let first = -i64::from(PRE_SKIP);
+  write(&mut muxer, 0, &packet, first, 960, &mut out);
+  write(&mut muxer, 0, &packet, first + 960, 500, &mut out);
+  drain(muxer.finish().expect("an end"), &mut out);
+  assert_eq!(opus_spans(&out), [Ok((0, 960 + 500))]);
+  let stream = &read_back(&out)[0];
+  assert_eq!(stream.pages.len(), 3);
+  assert_eq!(stream.pages[2].completed(), 2);
+}
+
+/// **What is not carried is reported** ([`Muxer::report`]): what a
+/// table's headers hold that no page will, from the moment it is opened
+/// and in its order; then what is learned while writing, once each — an
+/// invisible frame's times, a track that ends with no packet. A refusal
+/// reports nothing, and a stream that carries everything reports
+/// nothing.
+#[test]
+fn what_is_not_carried_is_reported() {
+  let material = Material::new();
+  // The extradata of FFmpeg's Vorbis and Theora encoders: the three
+  // headers in Xiph's lacing, the encoder's own comment among them.
+  let encoder_comment = [
+    &b"\x03vorbis"[..],
+    &comment_bytes("an encoder", &[]),
+    b"\x01",
+  ]
+  .concat();
+  let vorbis = synth::xiph_laced([&material.vorbis[0], &encoder_comment, &material.vorbis[1]]);
+  let theora_comment = [&b"\x81theora"[..], &comment_bytes("another", &[])].concat();
+  let theora = synth::xiph_laced([&material.theora[0], &theora_comment, &material.theora[1]]);
+  // Matroska's FLAC private data: the stream's marker, STREAMINFO, and a
+  // padding block of 40 bytes behind it, the last.
+  let mut flac = b"fLaC\x00\x00\x00\x22".to_vec();
+  flac.extend_from_slice(&material.flac);
+  flac.extend_from_slice(&[0x81, 0, 0, 40]);
+  flac.extend_from_slice(&[0; 40]);
+
+  let tracks = [
+    Track::new(
+      Serial::new(1),
+      Codec::Theora(theora::Headers::from_extradata(&theora).expect("Theora extradata")),
+    ),
+    Track::new(Serial::new(2), material.codec(Kind::Opus)),
+    Track::new(
+      Serial::new(3),
+      Codec::Vorbis(vorbis::Headers::from_extradata(&vorbis).expect("Vorbis extradata")),
+    ),
+    Track::new(
+      Serial::new(4),
+      Codec::Flac(flac::StreamInfo::from_extradata(&flac).expect("FLAC extradata")),
+    ),
+    Track::new(Serial::new(5), material.codec(Kind::Vp8)),
+    Track::new(Serial::new(6), material.codec(Kind::Vp8)),
+  ];
+  let mut muxer = Muxer::open(&tracks, Options::default()).expect("a table");
+  let known = [
+    Uncarried::EncoderComment {
+      track: 0,
+      bytes: theora_comment.len(),
+    },
+    Uncarried::EncoderComment {
+      track: 2,
+      bytes: encoder_comment.len(),
+    },
+    Uncarried::FlacBlocks {
+      track: 3,
+      bytes: 4 + 40,
+    },
+  ];
+  assert_eq!(muxer.report().uncarried(), known);
+  assert!(!muxer.report().is_empty());
+  let mut out = Vec::new();
+  drain(muxer.headers().expect("header pages"), &mut out);
+  // No page holds the encoders' comments or the padding block.
+  let streams = read_back(&out);
+  assert_eq!(
+    streams[0].packets[1].data,
+    [&b"\x81theora"[..], &comment_bytes(VENDOR, &[])].concat()
+  );
+  assert_eq!(
+    streams[2].packets[1].data,
+    [&b"\x03vorbis"[..], &comment_bytes(VENDOR, &[]), b"\x01"].concat()
+  );
+  assert_eq!(streams[3].packets.len(), 2);
+  assert!(!out.windows(10).any(|bytes| bytes == b"an encoder"));
+
+  // A shown key frame, then an invisible frame that states the time of
+  // a frame eight on, as libvpx's alternate reference does: counted
+  // with the frame shown after it, its own times passed over.
+  let shown = |index: u64| synth::vp8_frame(index == 0, true, index, 60);
+  let hidden = synth::vp8_frame(false, false, 9, 60);
+  write(&mut muxer, 4, &shown(0), 0, 1, &mut out);
+  assert_eq!(muxer.report().uncarried(), known);
+  // A refusal reports nothing: an invisible frame cannot open a stream
+  // on an inter frame.
+  assert!(muxer.write(5, Packet::new(&hidden, 0, 1)).is_err());
+  assert_eq!(muxer.report().uncarried(), known);
+  write(&mut muxer, 4, &hidden, 8, 1, &mut out);
+  let mut learned = known.to_vec();
+  learned.push(Uncarried::InvisibleFrameTimes { track: 4 });
+  assert_eq!(muxer.report().uncarried(), learned);
+  write(&mut muxer, 4, &shown(1), 1, 1, &mut out);
+  write(&mut muxer, 4, &hidden, 16, 1, &mut out);
+  write(&mut muxer, 4, &shown(2), 2, 1, &mut out);
+  // Once a track.
+  assert_eq!(muxer.report().uncarried(), learned);
+
+  // A track that ends with no packet: by its own end, and by the
+  // stream's.
+  let last = muxer.end_track(1).expect("an end");
+  out.extend_from_slice(last.header());
+  out.extend_from_slice(last.body());
+  learned.push(Uncarried::NoPackets { track: 1 });
+  assert_eq!(muxer.report().uncarried(), learned);
+  write(
+    &mut muxer,
+    0,
+    &synth::theora_frame(true, 0, 30),
+    0,
+    1,
+    &mut out,
+  );
+  drain(muxer.finish().expect("an end"), &mut out);
+  learned.extend([
+    Uncarried::NoPackets { track: 2 },
+    Uncarried::NoPackets { track: 3 },
+    Uncarried::NoPackets { track: 5 },
+  ]);
+  assert_eq!(muxer.report().uncarried(), learned);
+  read_back(&out);
+  let report = muxer.into_report();
+  assert_eq!(report.uncarried(), learned);
+
+  // A stream that holds all it was handed reports nothing.
+  let mut out = Vec::new();
+  let mut muxer = opened(&material, &KINDS, Options::default(), &mut out);
+  assert!(muxer.report().is_empty());
+  let mut model: Vec<Model> = KINDS.iter().map(|kind| Model::new(*kind)).collect();
+  for (track, model) in model.iter_mut().enumerate() {
+    for seed in 0..3 {
+      let (data, pts, duration) = model.packet(40, seed == 0, false, seed);
+      write(&mut muxer, track, &data, pts, duration, &mut out);
+    }
+  }
+  drain(muxer.finish().expect("an end"), &mut out);
+  assert!(muxer.report().is_empty());
+  assert_eq!(muxer.report(), &oggoat::mux::MuxReport::default());
 }
 
 /// **The end comes track by track, in the order of their last packets**:
@@ -653,7 +1136,7 @@ fn the_end_comes_in_the_order_of_the_last_packets() {
     write(
       &mut muxer,
       2,
-      &synth::vorbis_packet(8, 20),
+      &synth::vorbis_packet(true, 8, 20),
       index * 1024,
       1024,
       &mut out,
@@ -750,6 +1233,7 @@ fn a_table_a_muxer_cannot_open_is_refused_by_name() {
 
 /// A sink that takes `room` bytes and then fails.
 #[cfg(feature = "std")]
+#[derive(Debug)]
 struct Failing {
   taken: Vec<u8>,
   room: usize,
@@ -786,7 +1270,7 @@ fn the_adapter_writes_the_muxers_pages_and_nothing_else() {
     .map(|index| synth::vp8_frame(index % 12 == 0, true, index, 700))
     .collect();
   let audio: Vec<Vec<u8>> = (0..audio)
-    .map(|index| synth::vorbis_packet(100 + index, 90))
+    .map(|index| synth::vorbis_packet(true, 100 + index, 90))
     .collect();
 
   let mut by_hand = Vec::new();
@@ -825,7 +1309,7 @@ fn the_adapter_writes_the_muxers_pages_and_nothing_else() {
     writer.write(1, Packet::new(&audio[0], 0, 1024)),
     Err(WriteError::Refused(MuxRefusal::Packet {
       track: 1,
-      refusal: PacketRefusal::TimeWentBack { .. }
+      refusal: PacketRefusal::Overlap { .. }
     }))
   ));
   assert!(matches!(
@@ -884,16 +1368,24 @@ fn a_sink_that_fails_ends_the_output_there() {
     taken: Vec::new(),
     room,
   };
-  // In the header pages: the table was good, the sink was not.
+  // In the header pages: the table was good, the sink was not — and the
+  // sink comes back, holding what it took.
+  let error = Writer::open(sink(100), &tracks, Options::default()).expect_err("a full sink");
+  assert!(matches!(error.error(), WriteError::Io(_)), "{error}");
+  assert_eq!(error.to_string(), "the sink failed: the sink is full");
+  assert_eq!(error.sink().taken.len(), 100);
+  let (error, back) = error.into_parts();
+  assert!(matches!(error, WriteError::Io(_)));
+  assert_eq!((back.taken.len(), back.room), (100, 0));
+  // A table that is refused reaches the sink with no byte, and the sink
+  // comes back as it went in.
+  let error = Writer::open(sink(7), &[], Options::default()).expect_err("no table");
   assert!(matches!(
-    Writer::open(sink(100), &tracks, Options::default()),
-    Err(WriteError::Io(_))
+    error.error(),
+    WriteError::Open(MuxOpenError::NoTracks)
   ));
-  // A table that is refused reaches the sink with no byte.
-  assert!(matches!(
-    Writer::open(sink(0), &[], Options::default()),
-    Err(WriteError::Open(MuxOpenError::NoTracks))
-  ));
+  let back = error.into_sink();
+  assert_eq!((back.taken.len(), back.room), (0, 7));
 
   let failed = |writer: &mut Writer<Failing>| {
     assert!(matches!(
@@ -912,22 +1404,29 @@ fn a_sink_that_fails_ends_the_output_there() {
   };
 
   // In a packet's pages.
-  let big = synth::vorbis_packet(1, 3 * BODY_BYTES_MAX);
+  let big = synth::vorbis_packet(false, 1, 3 * BODY_BYTES_MAX);
   let mut writer =
     Writer::open(sink(headers + 70_000), &tracks, Options::default()).expect("a table");
   writer
     .write(0, Packet::new(b"\0small", 0, 64))
     .expect("a packet");
   let error = writer
-    .write(0, Packet::new(&big, 64, 64))
+    .write(0, Packet::new(&big, 64, 128))
     .expect_err("a full sink");
   assert!(matches!(error, WriteError::Io(_)), "{error}");
   assert_eq!(error.to_string(), "the sink failed: the sink is full");
   failed(&mut writer);
+  assert!(writer.is_failed());
+  // The end is refused, and the sink comes back with the refusal: what
+  // it holds is what it took before it failed.
+  let error = writer.finish().expect_err("a failed writer");
   assert!(matches!(
-    writer.finish(),
-    Err(WriteError::Refused(MuxRefusal::Failed))
+    error.error(),
+    WriteError::Refused(MuxRefusal::Failed)
   ));
+  let back = error.into_sink();
+  assert_eq!(back.taken.len(), headers + 70_000);
+  assert_eq!(back.taken[..4], *b"OggS");
 
   // At a track's last page.
   let mut writer = Writer::open(sink(headers), &tracks, Options::default()).expect("a table");
@@ -936,6 +1435,10 @@ fn a_sink_that_fails_ends_the_output_there() {
     .expect("a packet");
   assert!(matches!(writer.end_track(0), Err(WriteError::Io(_))));
   failed(&mut writer);
+  // A writer whose write failed is still the caller's, and its sink with
+  // it: nothing is ended, nothing is flushed.
+  assert_eq!(writer.written(), headers as u64);
+  assert_eq!(writer.into_sink().taken.len(), headers);
 
   // At the end.
   let mut writer = Writer::open(sink(headers), &tracks, Options::default()).expect("a table");
@@ -943,7 +1446,122 @@ fn a_sink_that_fails_ends_the_output_there() {
     .write(0, Packet::new(b"\0held", 0, 64))
     .expect("a packet");
   assert_eq!(writer.written(), headers as u64);
-  assert!(matches!(writer.finish(), Err(WriteError::Io(_))));
+  let error = writer.finish_into_sink().expect_err("a full sink");
+  assert!(matches!(error.error(), WriteError::Io(_)));
+  // `?` carries the error alone where the sink is not wanted.
+  let carried: Result<(), WriteError> = (|| Err(error)?)();
+  assert!(matches!(carried, Err(WriteError::Io(_))));
+
+  // A writer that has not failed gives its sink up too, at any moment.
+  let writer = Writer::open(Vec::new(), &tracks, Options::default()).expect("a table");
+  assert!(!writer.is_failed());
+  assert_eq!(writer.into_sink().len(), headers);
+}
+
+/// **The adapter hands back the sink, and the report with it**: at a
+/// good end, what the output does not hold; at an end that is refused,
+/// the sink as it stands, with the refusal's name — and an end asked of
+/// a track first leaves the writer whole, to be mended.
+#[cfg(feature = "std")]
+#[test]
+fn the_adapter_hands_back_the_sink_and_the_report() {
+  let material = Material::new();
+  let head = synth::opus_head(2, 3840);
+  let tracks = [
+    Track::new(Serial::new(1), material.codec(Kind::Vp8)),
+    Track::new(
+      Serial::new(2),
+      Codec::Opus(opus::Head::parse(&head).expect("an OpusHead")),
+    ),
+    Track::new(Serial::new(3), material.codec(Kind::Flac)),
+  ];
+  let packet = synth::opus_packet(3, 40);
+  let short = MuxRefusal::TrackEnd {
+    track: 1,
+    refusal: EndRefusal::OpusBelowPreSkip {
+      samples: 960,
+      pre_skip: 3840,
+    },
+  };
+  let begun = || {
+    let mut writer = Writer::open(Vec::new(), &tracks, Options::default()).expect("a table");
+    assert!(writer.report().is_empty());
+    writer
+      .write(0, Packet::new(&synth::vp8_frame(true, true, 0, 50), 0, 1))
+      .expect("a key frame");
+    writer
+      .write(0, Packet::new(&synth::vp8_frame(false, false, 1, 50), 5, 1))
+      .expect("an invisible frame");
+    writer
+      .write(0, Packet::new(&synth::vp8_frame(false, true, 2, 50), 1, 1))
+      .expect("a frame");
+    writer
+      .write(1, Packet::without_duration(&packet, -3840))
+      .expect("a packet");
+    writer
+  };
+
+  // The end is refused: the sink comes back, holding the pages written
+  // and no last page.
+  let writer = begun();
+  let written = writer.written();
+  let error = writer.finish_into_sink().expect_err("a short stream");
+  assert!(
+    matches!(error.error(), WriteError::Refused(refusal) if *refusal == short),
+    "{error}"
+  );
+  assert_eq!(
+    error.to_string(),
+    "track 1's end: an Opus stream of 960 samples is shorter than its pre-skip of 3840"
+  );
+  let sink = error.into_sink();
+  assert_eq!(sink.len() as u64, written);
+  assert!(support::pages(&sink).iter().all(|page| !page.is_last()));
+
+  // Asked of the track first, the refusal leaves the writer whole.
+  let mut writer = begun();
+  assert!(matches!(
+    writer.end_track(1),
+    Err(WriteError::Refused(refusal)) if refusal == short
+  ));
+  assert_eq!(writer.written(), written);
+  assert!(!writer.is_failed());
+  for index in 1..4 {
+    writer
+      .write(1, Packet::without_duration(&packet, index * 960 - 3840))
+      .expect("a packet");
+  }
+  writer.end_track(1).expect("an end");
+  assert_eq!(
+    writer.report().uncarried(),
+    [Uncarried::InvisibleFrameTimes { track: 0 }]
+  );
+  let (sink, report) = writer.finish_into_sink().expect("an end");
+  assert_eq!(
+    report.uncarried(),
+    [
+      Uncarried::InvisibleFrameTimes { track: 0 },
+      Uncarried::NoPackets { track: 2 }
+    ]
+  );
+  let streams = read_back(&sink);
+  assert!(streams.iter().all(|stream| stream.ended));
+  assert_eq!(opus_spans(&sink), [Ok((0, 3840))]);
+  // The invisible frame is counted with the frame shown after it — two
+  // frames through its end, and not the six its own time would have
+  // counted — and ends its page, where its position is read.
+  let positions: Vec<u64> = streams[0].pages[2..]
+    .iter()
+    .map(|page| page.granule)
+    .collect();
+  assert_eq!(
+    positions,
+    [
+      1 << 32 | 3 << 30,
+      2 << 32 | 1 << 3,
+      2 << 32 | 3 << 30 | 2 << 3
+    ]
+  );
 }
 
 /// A track's packets as a property makes them, and the position its
@@ -956,6 +1574,12 @@ struct Model {
   next: i64,
   /// The frame count of the last key frame.
   key: u64,
+  /// Whether the last Vorbis packet was of the long block.
+  long: bool,
+  /// The VP8 packets since the last key frame.
+  distance: u64,
+  /// Whether the last VP8 frame was one that is not shown.
+  hidden: bool,
 }
 
 impl Model {
@@ -968,10 +1592,15 @@ impl Model {
         _ => 0,
       },
       key: 0,
+      long: false,
+      distance: 0,
+      hidden: false,
     }
   }
 
-  /// The next packet: its bytes, its time and its duration.
+  /// The next packet: its bytes, its time and its duration. `long` asks
+  /// for a Vorbis packet of the long block, and for a VP8 frame that is
+  /// not shown.
   fn packet(&mut self, len: usize, key: bool, long: bool, seed: u64) -> (Vec<u8>, i64, u64) {
     let pts = self.next;
     let first = self.written.is_empty();
@@ -983,14 +1612,31 @@ impl Model {
         // One frame holds 1275 bytes at most (RFC 6716, section 3.2.1).
         (synth::opus_packet(seed, len.min(1275)), 960, position)
       }
-      Kind::Vorbis | Kind::Flac => {
-        let duration = if long { 4096 } else { 576 };
-        let data = if self.kind == Kind::Vorbis {
-          synth::vorbis_packet(seed, len)
-        } else {
-          synth::flac_frame(seed, len)
-        };
-        (data, duration, pts as u64 + duration)
+      Kind::Vorbis => {
+        // The Vorbis I specification, 4.3.8: a quarter of the packet's
+        // block and of the block before it. The first gives no sample,
+        // and is presented before the zero as FFmpeg's encoders present
+        // it: for a quarter of its block and of the block taken to lie
+        // before it — the first mode's, the short one, which is also
+        // what a long block's window says here.
+        let duration = synth::vorbis_samples(self.long, long);
+        if first {
+          self.next = -(duration as i64);
+        }
+        self.long = long;
+        let position = (self.next + duration as i64) as u64;
+        (synth::vorbis_packet(long, seed, len), duration, position)
+      }
+      Kind::Flac => {
+        // RFC 9639, section 9.1.1: the block size the frame's header
+        // states, by a code, in a byte or in two.
+        let duration = [4096, 576, 44, 1000][seed as usize % 4];
+        let number = self.written.len() as u32;
+        (
+          synth::flac_frame(duration as u32, number, seed, len),
+          duration,
+          pts as u64 + duration,
+        )
       }
       Kind::Theora => {
         // The Theora specification, A.2.3: the count of the frame's key
@@ -1004,17 +1650,30 @@ impl Model {
         (synth::theora_frame(key, seed, len), 1, position)
       }
       Kind::Vp8 => {
-        // The frames through this one above bit 32; a shown frame's three
-        // at bit 30; the frames since the key frame at bit 3.
-        let count = pts as u64 + 1;
+        // FFmpeg's writer (`ogg_write_packet_internal`, `oggenc.c`): the
+        // frames through this one above bit 32; a shown frame's three at
+        // bit 30, an invisible one's count from zero; the packets since
+        // the key frame at bit 3. An invisible frame is counted with the
+        // frame shown after it (`vp8_gptopts`, `oggparsevp8.c`), and
+        // takes no time: here it states the times libavcodec gives it,
+        // the next frame's.
         let key = key || first;
-        if key {
-          self.key = count;
+        let hidden = long && !key && !self.hidden;
+        self.distance = if key { 0 } else { self.distance + 1 };
+        self.hidden = hidden;
+        let count = pts as u64 + 1;
+        let position = count << 32 | if hidden { 0 } else { 3 << 30 } | self.distance << 3;
+        if hidden {
+          self
+            .written
+            .push((synth::vp8_frame(false, false, seed, len), position));
+          let (data, _) = self.written.last().expect("the frame");
+          return (data.clone(), pts, 1);
         }
-        let position = count << 32 | 3 << 30 | (count - self.key) << 3;
         (synth::vp8_frame(key, true, seed, len), 1, position)
       }
     };
+    let pts = self.next;
     self.next += duration as i64;
     self.written.push((data.clone(), position));
     (data, pts, duration)
@@ -1038,14 +1697,16 @@ proptest! {
   /// **Any tracks' packets, in any order, read back as written**: each
   /// track's headers and packets, by both readers, each page stating the
   /// position its mapping's specification gives the last packet it
-  /// completes; a video track's key frames alone on their pages; every
-  /// track ended; the counts what was written.
+  /// completes — whether the packet stated its duration or stated none; a
+  /// video track's key frames alone on their pages, a VP8 frame that is
+  /// not shown ending its own; every track ended; the counts what was
+  /// written.
   #[test]
   #[cfg_attr(miri, ignore = "the lengths this draws take Miri hours")]
   fn any_tracks_packets_in_any_order_read_back_as_written(
     kinds in prop::collection::vec(kind(), 1..=5),
     steps in prop::collection::vec(
-      (0usize..5, prop_oneof![8 => 1usize..=400, 1 => 60_000usize..=140_000], prop::bool::weighted(0.15), any::<bool>()),
+      (0usize..5, prop_oneof![8 => 1usize..=400, 1 => 60_000usize..=140_000], prop::bool::weighted(0.15), any::<bool>(), any::<bool>()),
       0..80,
     ),
     page_millis in prop_oneof![Just(0u64), Just(40), Just(1000)],
@@ -1058,10 +1719,15 @@ proptest! {
     let mut out = Vec::new();
     let mut muxer = opened(&material, &kinds, options, &mut out);
     let mut models: Vec<Model> = kinds.iter().map(|kind| Model::new(*kind)).collect();
-    for (seed, (track, len, key, long)) in steps.into_iter().enumerate() {
+    for (seed, (track, len, key, long, stated)) in steps.into_iter().enumerate() {
       let track = track % kinds.len();
       let (data, pts, duration) = models[track].packet(len, key, long, seed as u64);
-      write(&mut muxer, track, &data, pts, duration, &mut out);
+      let packet = if stated {
+        Packet::new(&data, pts, duration)
+      } else {
+        Packet::without_duration(&data, pts)
+      };
+      write_packet(&mut muxer, track, packet, &mut out);
     }
     drain(muxer.finish().expect("an end"), &mut out);
 
@@ -1090,6 +1756,10 @@ proptest! {
         };
         if key {
           prop_assert!(packet.begins_page && packet.ends_page, "track {} key frame {}", track, index);
+        }
+        // A VP8 frame that is not shown ends its page.
+        if model.kind == Kind::Vp8 && data[0] & 0x10 == 0 {
+          prop_assert!(packet.ends_page, "track {} invisible frame {}", track, index);
         }
         if packet.first_page != packet.last_page {
           prop_assert!(packet.begins_page, "track {} packet {}", track, index);

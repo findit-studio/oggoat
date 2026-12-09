@@ -291,6 +291,125 @@ fn stream(serial: u32, pages: Vec<RawPage>) -> RawStream {
   }
 }
 
+/// The samples at 48 kHz an Opus packet holds, by RFC 6716 (section 3.1):
+/// the frame size its configuration states, by the frames its code and
+/// its second byte state. Written from the RFC here, apart from the
+/// crate's own reading, which it checks.
+pub fn opus_samples(packet: &[u8]) -> u64 {
+  let toc = packet[0];
+  let frame = match toc >> 3 {
+    config @ 0..=11 => [480, 960, 1920, 2880][usize::from(config % 4)],
+    config @ 12..=15 => [480, 960][usize::from(config % 2)],
+    config => [120, 240, 480, 960][usize::from(config % 4)],
+  };
+  let frames = match toc & 3 {
+    0 => 1,
+    1 | 2 => 2,
+    _ => u64::from(packet[1] & 0x3F),
+  };
+  frame * frames
+}
+
+/// Holds an Ogg Opus stream to RFC 7845's rules of the granule position
+/// (section 4), as a reader holds it: a check of the stream's own bytes,
+/// and of nothing the writer said.
+///
+/// - The header pages state a position of zero (section 4).
+/// - The first page of audio that completes a packet states its samples
+///   at least, unless it is the last page (section 4.5); where it is the
+///   last, it states the pre-skip at least — the rule a reader MUST hold
+///   a stream to, and the one opusfile answers `OP_EBADTIMESTAMP` for.
+/// - Every page after it states the position before it and the samples of
+///   the packets it completes — the last page that, or less by no more
+///   than its last packet's samples (sections 4 and 4.4).
+/// - The stream holds its pre-skip of samples, from where it begins:
+///   opusfile refuses a link shorter than its pre-skip on any page.
+///
+/// Answers the position the stream begins at and the one it ends at.
+pub fn opus_rules(stream: &RawStream) -> Result<(u64, u64), String> {
+  let [head, tags, audio @ ..] = &stream.packets[..] else {
+    return Err("fewer than two header packets".to_owned());
+  };
+  if !head.data.starts_with(b"OpusHead") || !tags.data.starts_with(b"OpusTags") {
+    return Err("the headers are not an OpusHead and an OpusTags".to_owned());
+  }
+  let pre_skip = u64::from(u16::from_le_bytes([head.data[10], head.data[11]]));
+  let header_pages = tags.last_page + 1;
+  for page in &stream.pages[..header_pages] {
+    if page.granule != 0 && page.granule != NO_POSITION {
+      return Err(format!(
+        "a header page states the position {}",
+        page.granule
+      ));
+    }
+  }
+  // The pages of audio that complete a packet: their position, whether
+  // each is the stream's last, and the samples of the packets completed.
+  let mut pages: Vec<(u64, bool, Vec<u64>)> = Vec::new();
+  for (index, page) in stream.pages.iter().enumerate().skip(header_pages) {
+    let samples: Vec<u64> = audio
+      .iter()
+      .filter(|packet| packet.last_page == index)
+      .map(|packet| opus_samples(&packet.data))
+      .collect();
+    if samples.is_empty() {
+      // A page of no segments ends the stream at its last position.
+      if let Some((last, ..)) = pages.last()
+        && page.granule != NO_POSITION
+        && page.granule != *last
+      {
+        return Err(format!(
+          "page {index} completes no packet and states {}, after {last}",
+          page.granule
+        ));
+      }
+      continue;
+    }
+    pages.push((page.granule, page.is_last(), samples));
+  }
+  let Some((first, first_is_last, first_samples)) = pages.first() else {
+    return Ok((0, 0));
+  };
+  let held: u64 = first_samples.iter().sum();
+  let start = if *first_is_last {
+    if *first < pre_skip {
+      return Err(format!(
+        "the first page of audio is the last, and states {first}, below the pre-skip of {pre_skip}"
+      ));
+    }
+    // Below its samples, a stream from zero, cut at its end.
+    first.saturating_sub(held)
+  } else if *first < held {
+    return Err(format!(
+      "the first page of audio states {first}, and holds {held} samples"
+    ));
+  } else {
+    first - held
+  };
+  let mut last = *first;
+  for (position, is_last, samples) in &pages[1..] {
+    let whole = last + samples.iter().sum::<u64>();
+    let least = if *is_last {
+      whole - samples.last().expect("a packet")
+    } else {
+      whole
+    };
+    if !(least..=whole).contains(position) {
+      return Err(format!(
+        "a page states {position}: the one before it states {last}, and its packets end at {whole}"
+      ));
+    }
+    last = *position;
+  }
+  if last - start < pre_skip {
+    return Err(format!(
+      "the stream holds {} samples, fewer than its pre-skip of {pre_skip}",
+      last - start
+    ));
+  }
+  Ok((start, last))
+}
+
 /// `len` bytes no two calls of different `seed` share, and no run of
 /// which repeats: so that a byte laid in the wrong place is seen.
 pub fn noise(len: usize, seed: u64) -> Vec<u8> {

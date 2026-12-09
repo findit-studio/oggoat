@@ -15,7 +15,9 @@
 //! - one page buffer a track, of [`BODY_BYTES_MAX`] bytes;
 //! - one buffer for every track's header packets, the comments encoded
 //!   into it — given back once the header pages are read;
-//! - the table of the tracks' states.
+//! - the table of the tracks' states;
+//! - the report's entries ([`MuxReport`]), as many as the table could
+//!   ever give rise to.
 //!
 //! Each is asked for with `try_reserve_exact`, and a failure is an error
 //! the caller sees ([`MuxOpenError::OutOfMemory`]), with nothing written.
@@ -35,13 +37,17 @@
 //! track, the last of them ended there, so that a track's first packet of
 //! data begins a page.
 //!
-//! The table's order is the caller's word, and is kept: a reader numbers
+//! **The order of the first pages is the order of the table, and the
+//! order of the table is the caller's to get right.** A reader numbers
 //! the streams by their first pages, so that track `n` of the table reads
 //! back as stream `n`, as from FFmpeg's writer (`ogg_write_header`,
-//! `oggenc.c`). The RFC lets a mapping rule that a video stream's first
-//! page comes first, and Xiph's own tools put it so, for what names a
-//! file by one page: a caller that wants that order puts the video track
-//! first in the table.
+//! `oggenc.c`), and the muxer does not reorder what it was given. RFC
+//! 3533 leaves the order of the first pages to the mappings, and gives a
+//! video stream's before an audio stream's as what one may rule (section
+//! 4); Xiph's own tools put it so, for what names a file by its first
+//! page. So a caller that muxes video with audio **puts the video track
+//! first in the table**. A table in another order is written as it
+//! stands, and nothing says so.
 //!
 //! After them, a page leaves when its stream finishes it, in the call
 //! that finished it. The muxer holds no page back to sort it among the
@@ -57,7 +63,9 @@
 //! after it ([`crate::page`]), so that the page which ends a stream is
 //! the page of its last packet. [`Muxer::finish`] ends every track that
 //! [`Muxer::end_track`] has not, in the order of their last packets'
-//! times.
+//! times. An end its mapping rules out — an Opus stream shorter than its
+//! pre-skip, which a reader must not take — is refused by name like a
+//! packet ([`MuxRefusal::TrackEnd`]), and the track stays open.
 //!
 //! # Refusals
 //!
@@ -65,25 +73,45 @@
 //! the table ([`MuxOpenError`]) or of a call ([`MuxRefusal`]) — names what
 //! was refused and leaves the muxer as it was: the same packet, corrected,
 //! is taken. The pages of an admitted call are handed out one at a time
-//! ([`Pages::next`]), and each must be read: a [`Pages`] dropped before
-//! its last page leaves the stream cut mid-packet, and the muxer failed —
-//! every later call is refused by name ([`MuxRefusal::Failed`]). So a
-//! write that fails, in whatever takes the pages, ends the output there.
+//! ([`Pages::next`]), and each must be read: a [`Pages`] let go before
+//! its last page — dropped, or forgotten — leaves the stream cut
+//! mid-packet, and the muxer failed: every later call is refused by name
+//! ([`MuxRefusal::Failed`]). So a write that fails, in whatever takes the
+//! pages, ends the output there.
 //!
-//! # What is not written
+//! # What is not written, and the report of it
 //!
-//! - **An encoder's own comment header.** Vorbis's and Theora's extradata
-//!   hold one; the comment written is the track's [`Comment`], behind the
-//!   mapping's prefix, as in FFmpeg's writer (`ogg_init`, `oggenc.c`
-//!   582–604). The encoder's is kept where a caller can read it, to carry
-//!   over what it wants of it ([`vorbis::Headers::encoder_comment`],
+//! What the muxer was handed and no page holds is said twice: here, and
+//! at run time, in the report a muxer keeps ([`Muxer::report`],
+//! [`MuxReport`]) — an entry for each, by track, so that a caller need
+//! not have read this to know what its output lacks. A refusal names
+//! what was not taken; the report names what was taken and not kept.
+//!
+//! - **An encoder's own comment header** ([`Uncarried::EncoderComment`]).
+//!   Vorbis's and Theora's extradata hold one; the comment written is the
+//!   track's [`Comment`], behind the mapping's prefix, as in FFmpeg's
+//!   writer (`ogg_init`, `oggenc.c` 582–604). The encoder's is kept where
+//!   a caller can read it, to carry over what it wants of it
+//!   ([`vorbis::Headers::encoder_comment`],
 //!   [`theora::Headers::encoder_comment`]).
-//! - **FLAC metadata blocks past STREAMINFO.** A seek table, a picture or
-//!   an application block in the extradata is not written: the stream's
+//! - **FLAC metadata blocks past STREAMINFO**
+//!   ([`Uncarried::FlacBlocks`]). A seek table, a picture or an
+//!   application block in the extradata is not written: the stream's
 //!   headers are the STREAMINFO block and the comment.
-//! - **A packet's presentation time, beside where it ends.** A page states
-//!   the position of the last packet it completes, and nothing of the
-//!   others: a reader counts back from it, as each mapping rules.
+//! - **The times an invisible VP8 frame states**
+//!   ([`Uncarried::InvisibleFrameTimes`]). Such a frame is counted with
+//!   the frame shown after it, whatever it states ([`vp8`]).
+//! - **A track that ends with no packet** ([`Uncarried::NoPackets`]): its
+//!   header pages and its last page are written, and they are a stream no
+//!   reader plays.
+//!
+//! Two things are the format's own, of every packet of every stream, and
+//! are not reported track by track. **A packet's presentation time,
+//! beside where it ends:** a page states the position of the last packet
+//! it completes, and nothing of the others — a reader counts back from
+//! it, as each mapping rules. **A duration the caller did not state:**
+//! the position is made of what the packet's own bytes state
+//! ([`Packet::without_duration`]).
 //!
 //! A chapter is its number, its start and its title, and each is written
 //! ([`crate::comment`]): there is no fourth thing to drop.
@@ -94,7 +122,8 @@ use std::vec::Vec;
 use crate::{
   comment::{Comment, CommentRefusal},
   mapping::{
-    HeaderRefusal, Packet, PacketRefusal, Placed, TickRate, flac, opus, theora, vorbis, vp8,
+    EndRefusal, HeaderRefusal, Packet, PacketRefusal, Placed, TickRate, flac, opus, theora, vorbis,
+    vp8,
   },
   page::{
     BODY_BYTES_MAX, Counts, GranulePosition, Handed, Laying, LogicalStream, Page, PageRefusal,
@@ -123,7 +152,11 @@ pub enum Codec<'a> {
 }
 
 impl Codec<'_> {
-  /// The clock the track's packets state their times in.
+  /// The clock the track's packets state their times in: 48 kHz for
+  /// Opus, whatever rate its encoder was fed; the sample rate for Vorbis
+  /// and FLAC; the frame rate for Theora and VP8. A caller whose packets
+  /// count another clock — an encoder's time base, a container's —
+  /// converts to this one before it writes ([`Packet`]).
   pub const fn tick_rate(&self) -> TickRate {
     match self {
       Self::Opus(_) => opus::TICK_RATE,
@@ -165,6 +198,32 @@ impl Codec<'_> {
     )
   }
 
+  /// What of the track's headers no page will hold, and how many
+  /// entries of the report its packets and its end may add.
+  fn uncarried(&self, track: usize) -> (Option<Uncarried>, usize) {
+    let comment = |comment: Option<&[u8]>| {
+      comment.map(|comment| Uncarried::EncoderComment {
+        track,
+        bytes: comment.len(),
+      })
+    };
+    match self {
+      // A track that ends with no packet.
+      Self::Opus(_) => (None, 1),
+      Self::Vorbis(headers) => (comment(headers.encoder_comment()), 1),
+      Self::Theora(headers) => (comment(headers.encoder_comment()), 1),
+      Self::Flac(info) => (
+        (info.unwritten_bytes() > 0).then_some(Uncarried::FlacBlocks {
+          track,
+          bytes: info.unwritten_bytes(),
+        }),
+        1,
+      ),
+      // And an invisible frame's times.
+      Self::Vp8(_) => (None, 2),
+    }
+  }
+
   fn timeline(&self) -> Timeline {
     match self {
       Self::Opus(head) => Timeline::Opus(head.timeline()),
@@ -194,6 +253,16 @@ impl Frame {
 }
 
 /// A track of the table a muxer is opened with: one logical stream.
+///
+/// A track's place in the table is its place in the output: the streams'
+/// first pages are written in the table's order, and a reader numbers the
+/// streams by them. Where video is muxed with audio, the video track goes
+/// first ([the module](self), on the order of the pages).
+///
+/// The track's packets state their times in the clock of its codec
+/// ([`Codec::tick_rate`]), which is the stream's and not the encoder's:
+/// **an Opus track's ticks are 1/48000 of a second, whatever rate was
+/// encoded**, and the caller converts ([`Packet`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Track<'a> {
   serial: Serial,
@@ -372,6 +441,16 @@ pub enum MuxRefusal {
     /// What the packet was refused for.
     refusal: PacketRefusal,
   },
+  /// The track's end is one its mapping rules out: the stream as it
+  /// stands is one a reader must not take. The track is open, and packets
+  /// that mend it are taken ([`Muxer::end_track`], [`Muxer::finish`]).
+  #[error("track {track}'s end: {refusal}")]
+  TrackEnd {
+    /// The track.
+    track: usize,
+    /// What its end was refused for.
+    refusal: EndRefusal,
+  },
   /// The packet is one the framing cannot lay.
   #[error("track {track}'s pages: {refusal}")]
   Page {
@@ -380,6 +459,75 @@ pub enum MuxRefusal {
     /// What it was refused for.
     refusal: PageRefusal,
   },
+}
+
+/// One thing a muxer was handed and its output does not hold, or holds
+/// where no reader takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Uncarried {
+  /// The comment header an encoder left in a Vorbis or a Theora track's
+  /// extradata: the track's own [`Comment`] is written in its place
+  /// ([`vorbis::Headers::encoder_comment`],
+  /// [`theora::Headers::encoder_comment`]). Known at open.
+  EncoderComment {
+    /// The track, in the table the muxer was opened with.
+    track: usize,
+    /// The bytes of the header packet not written.
+    bytes: usize,
+  },
+  /// The metadata blocks a FLAC track's extradata held after its
+  /// STREAMINFO block — a seek table, a picture, an application's: the
+  /// stream's headers are that block and the track's comment
+  /// ([`flac::StreamInfo::unwritten_bytes`]). Known at open.
+  FlacBlocks {
+    /// The track.
+    track: usize,
+    /// The bytes of the blocks not written, their headers among them.
+    bytes: usize,
+  },
+  /// The times a VP8 track's invisible frames state: such a frame is
+  /// counted with the frame shown after it, and its own presentation time
+  /// and duration are not read ([`vp8`]). Reported once a track, at the
+  /// first such frame written.
+  InvisibleFrameTimes {
+    /// The track.
+    track: usize,
+  },
+  /// A track that ended with no packet. Its header pages and its last
+  /// page are written, and no reader has anything of it to play: opusfile
+  /// refuses an Opus stream of a pre-skip and no audio, and FFmpeg's
+  /// reader a file of headers alone. Reported when the track ends
+  /// ([`Muxer::end_track`], [`Muxer::finish`]).
+  NoPackets {
+    /// The track.
+    track: usize,
+  },
+}
+
+/// What a muxer's output does not hold of what it was handed: what is
+/// known at open, and what is learned while it writes
+/// ([`Muxer::report`]).
+///
+/// Empty where every page holds what the table and the packets stated,
+/// as far as [the module](self) lists what an Ogg stream leaves out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MuxReport {
+  uncarried: Vec<Uncarried>,
+}
+
+impl MuxReport {
+  /// Each thing not carried. What is known at open comes first, in the
+  /// table's order; what is learned while writing follows, in the order
+  /// it was learned.
+  pub fn uncarried(&self) -> &[Uncarried] {
+    &self.uncarried
+  }
+
+  /// Whether everything was carried.
+  pub fn is_empty(&self) -> bool {
+    self.uncarried.is_empty()
+  }
 }
 
 /// A mapping's granule position rule, whichever the track's is.
@@ -417,6 +565,20 @@ impl Timeline {
       }
     })
   }
+
+  /// Whether the stream may end where it stands.
+  fn end(&self) -> Result<(), EndRefusal> {
+    match self {
+      Self::Opus(timeline) => timeline.end(),
+      Self::Vorbis(_) | Self::Flac(_) | Self::Theora(_) | Self::Vp8(_) => Ok(()),
+    }
+  }
+
+  /// Whether `packet` is a frame the track never shows, whose times its
+  /// rule does not read.
+  fn passes_over_times(&self, packet: &Packet<'_>) -> bool {
+    matches!(self, Self::Vp8(_)) && matches!(packet.data(), [first, ..] if first & 0x10 == 0)
+  }
 }
 
 /// One track's state.
@@ -432,6 +594,9 @@ struct Stream {
   page_start: i64,
   /// Where the last packet ended, or `None` before any.
   end: Option<i64>,
+  /// Whether the report says that an invisible frame's times were passed
+  /// over.
+  times_reported: bool,
 }
 
 impl Stream {
@@ -455,7 +620,9 @@ enum Phase {
   Packets,
   /// Every track has ended.
   Finished,
-  /// Pages were left unread.
+  /// Pages were left unread — or are being read: a call's pages leave the
+  /// muxer so until the last of them is read, so that letting go of them
+  /// by any road, a drop or a `mem::forget`, leaves it failed.
   Failed,
 }
 
@@ -464,6 +631,7 @@ pub struct Muxer {
   streams: Vec<Stream>,
   /// Every track's header packets, until the header pages are read.
   header_bytes: Vec<u8>,
+  report: MuxReport,
   page_nanos: u128,
   phase: Phase,
 }
@@ -491,6 +659,17 @@ impl Muxer {
   /// from zero in the table's order; the header pages are read next
   /// ([`Self::headers`]).
   ///
+  /// # The table's order is a contract
+  ///
+  /// The streams' first pages are written in the order of `tracks`, and
+  /// the muxer does not reorder them: a caller that muxes video with
+  /// audio puts the video track first, as the convention has it (see
+  /// [the module](self), on the order of the pages). A table in another
+  /// order is written as it stands.
+  ///
+  /// What the table holds that no page will is in the report from the
+  /// start ([`Self::report`]).
+  ///
   /// Nothing of `tracks` is borrowed past the call: the header packets
   /// are copied, once, into the muxer's own buffer.
   pub fn open(tracks: &[Track<'_>], options: Options) -> Result<Self, MuxOpenError> {
@@ -500,7 +679,11 @@ impl Muxer {
     // Decide first: every track's serial number, comment and headers,
     // before a byte of memory is asked for.
     let mut header_bytes = 0usize;
+    let mut entries = 0usize;
     for (track, entry) in tracks.iter().enumerate() {
+      let (known, later) = entry.codec.uncarried(track);
+      // A track gives rise to three entries at most.
+      entries += usize::from(known.is_some()) + later;
       if let Some(first) = tracks[..track]
         .iter()
         .position(|earlier| earlier.serial == entry.serial)
@@ -530,6 +713,20 @@ impl Muxer {
       .map_err(|_| MuxOpenError::OutOfMemory {
         bytes: tracks.len().saturating_mul(size_of::<Stream>()),
       })?;
+    // Every entry the table could ever give rise to, so that reporting
+    // one while writing allocates nothing.
+    let mut uncarried = Vec::new();
+    uncarried
+      .try_reserve_exact(entries)
+      .map_err(|_| MuxOpenError::OutOfMemory {
+        bytes: entries.saturating_mul(size_of::<Uncarried>()),
+      })?;
+    uncarried.extend(
+      tracks
+        .iter()
+        .enumerate()
+        .filter_map(|(track, entry)| entry.codec.uncarried(track).0),
+    );
     let mut out = Out {
       bytes: &mut packets,
       at: 0,
@@ -553,15 +750,30 @@ impl Muxer {
         header_count,
         page_start: 0,
         end: None,
+        times_reported: false,
       });
     }
     debug_assert_eq!(out.at, header_bytes);
     Ok(Self {
       streams,
       header_bytes: packets,
+      report: MuxReport { uncarried },
       page_nanos: options.page_duration.as_nanos(),
       phase: Phase::Headers,
     })
+  }
+
+  /// What the output does not hold of what the muxer was handed: what
+  /// was known at open, and what has been learned since
+  /// ([`MuxReport`]). It grows as the muxer writes, and is whole once
+  /// the stream has ended.
+  pub fn report(&self) -> &MuxReport {
+    &self.report
+  }
+
+  /// The report, the muxer given up for it ([`Self::report`]).
+  pub fn into_report(self) -> MuxReport {
+    self.report
   }
 
   /// The tracks of the table.
@@ -629,16 +841,17 @@ impl Muxer {
       Phase::Finished => return Err(MuxRefusal::Finished),
       Phase::Failed => return Err(MuxRefusal::Failed),
     }
-    Ok(Pages {
-      muxer: self,
-      work: Work::Headers(HeaderCursor {
+    Ok(Pages::over(
+      self,
+      Work::Headers(HeaderCursor {
         rest: false,
         nth: 0,
         packet: 0,
         stage: Stage::Begin,
         range: (0, 0),
       }),
-    })
+      Phase::Packets,
+    ))
   }
 
   /// Lays `packet` in `track`, placed as the track's mapping rules, and
@@ -662,7 +875,7 @@ impl Muxer {
       .map_err(|refusal| MuxRefusal::Packet { track, refusal })?;
     let len = packet.data().len();
     let page_start = if stream.pages.begins_page(len, placed.placement) {
-      packet.pts()
+      placed.start
     } else {
       stream.page_start
     };
@@ -679,40 +892,74 @@ impl Muxer {
       .begin(len, placed.position, placement)
       .map_err(|refusal| MuxRefusal::Page { track, refusal })?;
     // Admitted: only now is anything changed.
+    let passed_over = !stream.times_reported && stream.timeline.passes_over_times(&packet);
     stream.timeline = timeline;
     stream.page_start = page_start;
     stream.end = Some(placed.end);
-    Ok(Pages {
-      muxer: self,
-      work: Work::Packet {
+    if passed_over {
+      stream.times_reported = true;
+      self.note(Uncarried::InvisibleFrameTimes { track });
+    }
+    Ok(Pages::over(
+      self,
+      Work::Packet {
         track,
         data: packet.data(),
         laying,
       },
-    })
+      Phase::Packets,
+    ))
   }
 
   /// Ends `track`, and answers its last page, marked so: the page of its
   /// last packet, or a page of no segments where that one has left.
+  ///
+  /// An end the track's mapping rules out is refused by name
+  /// ([`MuxRefusal::TrackEnd`]) — an Opus stream shorter than its
+  /// pre-skip — and the track stays open. A track that ends with no
+  /// packet is ended, and reported ([`Uncarried::NoPackets`]).
   pub fn end_track(&mut self, track: usize) -> Result<Page<'_>, MuxRefusal> {
     self.takes_packets()?;
     let stream = self.stream(track)?;
     stream
+      .timeline
+      .end()
+      .map_err(|refusal| MuxRefusal::TrackEnd { track, refusal })?;
+    stream
       .pages
       .seal_last()
       .map_err(|refusal| MuxRefusal::Page { track, refusal })?;
-    Ok(stream.pages.held())
+    if stream.end.is_none() {
+      self.note(Uncarried::NoPackets { track });
+    }
+    Ok(self.streams[track].pages.held())
   }
 
   /// Ends every track still open, and answers their last pages, in the
   /// order of the tracks' last packets' times. After them the muxer takes
   /// nothing.
+  ///
+  /// Every open track's end is judged first, and one its mapping rules
+  /// out is refused by name ([`MuxRefusal::TrackEnd`]) with nothing
+  /// ended: see [`Self::end_track`].
   pub fn finish(&mut self) -> Result<Pages<'_, 'static>, MuxRefusal> {
     self.takes_packets()?;
-    Ok(Pages {
-      muxer: self,
-      work: Work::Finish,
-    })
+    for (track, stream) in self.streams.iter().enumerate() {
+      if !stream.pages.is_ended() {
+        stream
+          .timeline
+          .end()
+          .map_err(|refusal| MuxRefusal::TrackEnd { track, refusal })?;
+      }
+    }
+    Ok(Pages::over(self, Work::Finish, Phase::Finished))
+  }
+
+  /// Adds an entry to the report, within the capacity [`Self::open`]
+  /// reserved for every entry the table could give rise to.
+  fn note(&mut self, entry: Uncarried) {
+    debug_assert!(self.report.uncarried.len() < self.report.uncarried.capacity());
+    self.report.uncarried.push(entry);
   }
 
   fn takes_packets(&self) -> Result<(), MuxRefusal> {
@@ -738,15 +985,15 @@ impl Muxer {
   }
 
   /// Lays header packets until a page is finished, which is answered with
-  /// its track, or every header page has left.
-  fn next_header(&mut self, cursor: &mut HeaderCursor) -> Option<(usize, Handed)> {
+  /// its track, or every header page has left — or the framing refuses,
+  /// and the stream is cut there.
+  fn next_header(&mut self, cursor: &mut HeaderCursor) -> Result<Option<(usize, Handed)>, Cut> {
     loop {
       if cursor.nth == self.streams.len() {
         if cursor.rest {
           // The header packets have left: their buffer is given back.
           self.header_bytes = Vec::new();
-          self.phase = Phase::Packets;
-          return None;
+          return Ok(None);
         }
         *cursor = HeaderCursor {
           rest: true,
@@ -770,13 +1017,13 @@ impl Muxer {
             .begin(to - from, GranulePosition::ZERO, Placement::Shared)
           {
             Ok(laying) => cursor.stage = Stage::Lay(laying),
-            Err(_) => return self.fail(),
+            Err(_) => return Err(Cut),
           }
         }
         Stage::Lay(laying) => {
           let (from, to) = cursor.range;
           if let Some(handed) = stream.pages.lay(laying, &self.header_bytes[from..to]) {
-            return Some((track, handed));
+            return Ok(Some((track, handed)));
           }
           if cursor.rest && cursor.packet + 1 < stream.header_count {
             cursor.packet += 1;
@@ -788,9 +1035,9 @@ impl Muxer {
         Stage::Flush => {
           cursor.stage = Stage::Flushed;
           match stream.pages.seal_held() {
-            Ok(true) => return Some((track, Handed::Held)),
+            Ok(true) => return Ok(Some((track, Handed::Held))),
             Ok(false) => {}
-            Err(_) => return self.fail(),
+            Err(_) => return Err(Cut),
           }
         }
         Stage::Flushed => {
@@ -804,7 +1051,7 @@ impl Muxer {
 
   /// Ends the open track whose last packet ended first, and answers it,
   /// or `None` once every track has ended.
-  fn next_last(&mut self) -> Option<(usize, Handed)> {
+  fn next_last(&mut self) -> Result<Option<(usize, Handed)>, Cut> {
     let mut next: Option<usize> = None;
     for (track, stream) in self.streams.iter().enumerate() {
       if stream.pages.is_ended() {
@@ -815,21 +1062,19 @@ impl Muxer {
       }
     }
     let Some(track) = next else {
-      self.phase = Phase::Finished;
-      return None;
+      return Ok(None);
     };
-    match self.streams[track].pages.seal_last() {
-      Ok(()) => Some((track, Handed::Held)),
-      Err(_) => self.fail(),
+    self.streams[track].pages.seal_last().map_err(|_| Cut)?;
+    if self.streams[track].end.is_none() {
+      self.note(Uncarried::NoPackets { track });
     }
-  }
-
-  /// Leaves the muxer failed, and answers no page.
-  fn fail(&mut self) -> Option<(usize, Handed)> {
-    self.phase = Phase::Failed;
-    None
+    Ok(Some((track, Handed::Held)))
   }
 }
+
+/// The framing refused in the middle of a call's pages: the stream is cut
+/// there, and the muxer stays failed.
+struct Cut;
 
 impl fmt::Debug for Muxer {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -965,12 +1210,25 @@ enum Work<'p> {
 ///
 /// Not an [`Iterator`]: each page borrows the muxer's storage, or the
 /// packet's own bytes, and is given up before the next is asked for. The
-/// work is done as the pages are read: a `Pages` dropped before
-/// [`Self::next`] answered `None` leaves the muxer failed.
+/// work is done as the pages are read: a `Pages` let go before
+/// [`Self::next`] answered `None` — dropped, or forgotten with
+/// `mem::forget` — leaves the muxer failed. The muxer is marked failed
+/// while a call's pages are out, and mended by the read of the last.
 #[must_use = "a call's pages are made as they are read: read each, until `None`"]
 pub struct Pages<'m, 'p> {
   muxer: &'m mut Muxer,
   work: Work<'p>,
+  /// The phase the muxer is in once the last page is read.
+  then: Phase,
+}
+
+impl<'m, 'p> Pages<'m, 'p> {
+  /// The pages of `work`, after which the muxer is in the phase `then`:
+  /// until then it is failed, whatever becomes of this.
+  fn over(muxer: &'m mut Muxer, work: Work<'p>, then: Phase) -> Self {
+    muxer.phase = Phase::Failed;
+    Self { muxer, work, then }
+  }
 }
 
 impl Pages<'_, '_> {
@@ -997,25 +1255,24 @@ impl Pages<'_, '_> {
         track,
         data,
         laying,
-      } => muxer.streams[*track]
-        .pages
-        .lay(laying, data)
-        .map(|handed| (*track, handed)),
+      } => Ok(
+        muxer.streams[*track]
+          .pages
+          .lay(laying, data)
+          .map(|handed| (*track, handed)),
+      ),
       Work::Finish => muxer.next_last(),
-      Work::Done => None,
+      Work::Done => return None,
     };
-    if handed.is_none() {
-      self.work = Work::Done;
+    match handed {
+      Ok(Some(handed)) => return Some(handed),
+      // The last page was read: the muxer is whole again.
+      Ok(None) => muxer.phase = self.then,
+      // The stream is cut: the muxer stays failed.
+      Err(Cut) => {}
     }
-    handed
-  }
-}
-
-impl Drop for Pages<'_, '_> {
-  fn drop(&mut self) {
-    if !matches!(self.work, Work::Done) {
-      self.muxer.phase = Phase::Failed;
-    }
+    self.work = Work::Done;
+    None
   }
 }
 
