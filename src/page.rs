@@ -601,7 +601,8 @@ impl<B: PageBuffer> LogicalStream<B> {
 
   /// Whether the page held open is fresh: the next packet begins it.
   pub const fn at_page_start(&self) -> bool {
-    self.closed || self.handed || self.segments == 0
+    let open = self.open();
+    open.closed || open.segments == 0
   }
 
   /// Whether the stream has ended.
@@ -674,15 +675,17 @@ impl<B: PageBuffer> LogicalStream<B> {
         return Err(PageRefusal::FirstPacketTooLarge { bytes: len, most });
       }
     } else if placement == Placement::WithPrevious {
-      // A packet held, and not the first page's: that one is alone.
-      if self.handed || self.segments == 0 || self.sequence == 0 {
+      // A packet held — on the open page, or left by the page handed out
+      // to the next — and not the first page's: that one is alone.
+      let open = self.open();
+      if open.segments == 0 || self.sequence == 0 {
         return Err(PageRefusal::NoPacketToJoin);
       }
       if self.joined {
         return Err(PageRefusal::JoinAfterJoin);
       }
       if self.split_for(len).is_none() {
-        let last = usize::from(self.header[HEADER_BYTES + self.segments - 1]);
+        let last = usize::from(self.header[open.end - 1]);
         let most =
           ((SEGMENTS_MAX - 2) * SEGMENT_BYTES + SEGMENT_BYTES - 1).min(self.capacity - last);
         return Err(PageRefusal::JoinTooLarge { bytes: len, most });
@@ -722,20 +725,21 @@ impl<B: PageBuffer> LogicalStream<B> {
   /// the page where the two fit, or else its last lacing value — or
   /// `None` where neither fits.
   fn split_for(&self, len: usize) -> Option<(usize, usize)> {
-    if self.handed || self.segments == 0 {
+    let open = self.open();
+    if open.segments == 0 {
       return None;
     }
     let fits = |segments: usize, bytes: usize| {
       len / SEGMENT_BYTES < SEGMENTS_MAX - segments && len <= self.capacity - bytes
     };
     if fits(
-      self.segments - self.part.segment,
-      self.filled - self.part.byte,
+      open.segments - open.part.segment,
+      open.filled - open.part.byte,
     ) {
-      return Some((self.part.segment, self.part.byte));
+      return Some((open.part.segment, open.part.byte));
     }
-    let last = usize::from(self.header[HEADER_BYTES + self.segments - 1]);
-    fits(1, last).then_some((self.segments - 1, self.filled - last))
+    let last = usize::from(self.header[open.end - 1]);
+    fits(1, last).then_some((open.segments - 1, open.filled - last))
   }
 
   /// Whether nothing was ever laid: the next packet is the stream's first.
@@ -745,8 +749,39 @@ impl<B: PageBuffer> LogicalStream<B> {
 
   /// Whether a packet of `len` bytes fits what is left of the open page.
   fn fits(&self, len: usize) -> bool {
+    let open = self.open();
     // Its full segments, and the one below 255 that ends it.
-    len / SEGMENT_BYTES < SEGMENTS_MAX - self.segments && len <= self.capacity - self.filled
+    len / SEGMENT_BYTES < SEGMENTS_MAX - open.segments && len <= self.capacity - open.filled
+  }
+
+  /// The open page as the next packet finds it: the page held — or,
+  /// where that one was handed out, the page after it, which begins with
+  /// what it left to it ([`Self::turn`] makes it so).
+  const fn open(&self) -> Open {
+    if !self.handed {
+      return Open {
+        segments: self.segments,
+        filled: self.filled,
+        part: self.part,
+        end: HEADER_BYTES + self.segments,
+        closed: self.closed,
+      };
+    }
+    let (segment, byte, segments, filled) = match self.carry {
+      Some(carry) => (carry.segment, carry.byte, carry.segments, carry.filled),
+      None => (0, 0, 0, 0),
+    };
+    Open {
+      segments: segments - segment,
+      filled: filled - byte,
+      part: Part {
+        segment: 0,
+        byte: 0,
+        before: None,
+      },
+      end: HEADER_BYTES + segments,
+      closed: false,
+    }
   }
 
   /// Lays `packet` — the same bytes at every call of one laying — until a
@@ -761,14 +796,14 @@ impl<B: PageBuffer> LogicalStream<B> {
           if laying.placement == Placement::WithPrevious {
             // From here it lies as any packet that shares its page.
             laying.placement = Placement::Shared;
-            // [`Self::begin`] judged that the two fit.
-            if let Some((segment, byte)) = self.split_for(rest.len()) {
-              if segment > 0 {
-                self.seal_split(segment, byte);
-                return Some(Handed::Held);
-              }
-              // The packet before it begins the page: it stays open.
-              self.closed = false;
+            // [`Self::begin`] judged that the two fit: where the packet
+            // before it begins the page, the page stays open, closed or
+            // not, and this one ends on it.
+            if let Some((segment, byte)) = self.split_for(rest.len())
+              && segment > 0
+            {
+              self.seal_split(segment, byte);
+              return Some(Handed::Held);
             }
           } else {
             let fresh = matches!(laying.placement, Placement::Alone | Placement::Opening)
@@ -863,10 +898,11 @@ impl<B: PageBuffer> LogicalStream<B> {
     Ok(true)
   }
 
-  /// Whether a page is held: packets laid on a page not yet handed out.
+  /// Whether a page is held: packets laid on a page not yet handed out —
+  /// on the open page, or left to it by the page handed out.
   #[cfg(feature = "alloc")]
   pub(crate) const fn holds(&self) -> bool {
-    !self.handed && self.segments > 0
+    self.open().segments > 0
   }
 
   /// Judges an end of the stream that hands out `pages` pages, the last
@@ -1046,6 +1082,21 @@ struct Part {
   segment: usize,
   byte: usize,
   before: Option<GranulePosition>,
+}
+
+/// The open page as the next packet finds it ([`LogicalStream::open`]).
+#[derive(Debug, Clone, Copy)]
+struct Open {
+  /// Its lacing values.
+  segments: usize,
+  /// Its body bytes.
+  filled: usize,
+  /// Where the last packet's part on it begins.
+  part: Part,
+  /// Where in the header its lacing values end.
+  end: usize,
+  /// Whether it is closed: the next packet begins a fresh page.
+  closed: bool,
 }
 
 /// What a page split before its last packet leaves to the next: the
@@ -1248,5 +1299,107 @@ mod tests {
     assert_eq!(page.segments(), [3]);
     assert!(page.is_first() && page.is_last() && !page.is_continued());
     assert_eq!(std::format!("{}", page.serial()), "0x04030201");
+  }
+
+  /// Lays `packet` at `at`, placed so, reading every page it finishes.
+  #[cfg(feature = "alloc")]
+  fn lay_all(stream: &mut LogicalStream<Vec<u8>>, packet: &[u8], at: u64, placement: Placement) {
+    let mut pages = stream
+      .push(packet, position(at), placement)
+      .expect("a packet");
+    while pages.next().is_some() {}
+  }
+
+  /// What the stream answers of the open page — for a packet of each of
+  /// `lens` bytes placed each way: whether it begins a page, how it would
+  /// be laid or why not, where the page is split for it and whether it
+  /// fits — and whether the page is fresh and whether one is held.
+  #[cfg(feature = "alloc")]
+  fn judged(stream: &LogicalStream<Vec<u8>>, lens: &[usize]) -> Vec<std::string::String> {
+    let mut answers = vec![std::format!(
+      "fresh {}, held {}",
+      stream.at_page_start(),
+      stream.holds()
+    )];
+    for &len in lens {
+      for placement in [
+        Placement::Shared,
+        Placement::Closing,
+        Placement::Alone,
+        Placement::Opening,
+        Placement::WithPrevious,
+      ] {
+        answers.push(std::format!(
+          "{len} {placement:?}: begins {}, {:?}, split {:?}, fits {}",
+          stream.begins_page(len, placement),
+          stream.begin(len, position(1000), placement),
+          stream.split_for(len),
+          stream.fits(len),
+        ));
+      }
+    }
+    answers
+  }
+
+  /// **A page handed out is judged by the page it leaves**: once a page
+  /// is handed out — whole, or all but its last packet, which is carried
+  /// to the next page — the next packet is judged, and the page held
+  /// answered of, as they are once the page is cleared and what it
+  /// carried laid at the next page's head ([`LogicalStream::turn`]): a
+  /// packet placed with the one before it joins the packet carried.
+  /// Among the pages, one of 254 lacing values that leaves one, which a
+  /// packet of 300 bytes fits beside the packet carried but not beside
+  /// the page that left.
+  #[cfg(feature = "alloc")]
+  #[test]
+  fn a_page_handed_out_is_judged_by_the_page_it_leaves() {
+    let lens = [1, 254, 255, 300, 64_769, 64_770, 65_025];
+    let ones: Vec<Vec<u8>> = vec![vec![7u8; 1]; 254];
+    let layouts: [(&str, Vec<&[u8]>); 3] = [
+      ("three packets", vec![&[1; 100], &[2; 100], &[3; 300]]),
+      (
+        "a packet of two pages and one",
+        vec![&[1; 100], &[2; 70_000], &[3; 300]],
+      ),
+      (
+        "254 lacing values and one",
+        ones
+          .iter()
+          .map(Vec::as_slice)
+          .chain([&[3u8; 1][..]])
+          .collect(),
+      ),
+    ];
+    for (layout, packets) in &layouts {
+      for whole in [false, true] {
+        let mut stream = opened();
+        for (index, packet) in packets.iter().enumerate() {
+          lay_all(&mut stream, packet, index as u64 + 1, Placement::Shared);
+        }
+        let handed = if whole {
+          stream.seal_held().expect("a live stream")
+        } else {
+          stream.seal_before_last().expect("a live stream")
+        };
+        assert!(handed, "{layout}, whole {whole}: a page left");
+        assert_eq!(stream.carry.is_some(), !whole, "{layout}");
+        let before = judged(&stream, &lens);
+        stream.turn();
+        assert_eq!(before, judged(&stream, &lens), "{layout}, whole {whole}");
+        // What is carried is held, and the packet after it may join it.
+        assert_eq!(stream.holds(), !whole, "{layout}");
+        assert_eq!(
+          stream
+            .begin(1, position(1000), Placement::WithPrevious)
+            .map(|_| ()),
+          if whole {
+            Err(PageRefusal::NoPacketToJoin)
+          } else {
+            Ok(())
+          },
+          "{layout}"
+        );
+      }
+    }
   }
 }

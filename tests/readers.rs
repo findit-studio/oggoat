@@ -2320,3 +2320,278 @@ fn video_is_read_at_the_times_offered() {
     }
   }
 }
+
+/// Sound of twelve seconds, to run under pictures spread by gaps.
+const SOUND_LONG: &str = "aevalsrc=sin(2*PI*(200+30*t)*t):sample_rate=48000:duration=12";
+/// The same at the rate of a compact disc.
+const SOUND_LONG_44K: &str = "aevalsrc=sin(2*PI*(200+30*t)*t):sample_rate=44100:duration=12";
+
+/// The ticks the frames of `frames` are offered at: one after another
+/// from zero, but for a gap of 1.2 s or of 3.2 s, in turn, before every
+/// key frame but the first, and a gap of a frame or of 0.24 s, in turn,
+/// before the twelfth frame after each key frame and before the last —
+/// never right after the first frame nor right after a gap, which no
+/// page lets FFmpeg's reader read, and where `most` frames from a key
+/// frame are counted at most, only where the frames up to the next key
+/// frame stay within it.
+fn spread(frames: &[&EncodedPacket], most: u64) -> Vec<i64> {
+  let (mut long, mut short) = ([30, 80].into_iter().cycle(), [1, 6].into_iter().cycle());
+  let mut ticks: Vec<i64> = Vec::with_capacity(frames.len());
+  let (mut key_tick, mut key_nth, mut after_gap) = (0, 0, false);
+  for (nth, frame) in frames.iter().enumerate() {
+    let next = ticks.last().map_or(0, |last| last + 1);
+    let gap = if nth < 2 || after_gap {
+      0
+    } else if frame.key {
+      long.next().expect("a gap")
+    } else if nth - key_nth == 12 || nth == frames.len() - 1 {
+      let gap = short.next().expect("a gap");
+      // The last frame before the next key frame, or the stream's.
+      let last = frames[nth..]
+        .iter()
+        .position(|frame| frame.key)
+        .map_or(frames.len() - 1, |key| nth + key - 1);
+      let distance = next + gap + (last - nth) as i64 - key_tick;
+      if distance as u64 <= most { gap } else { 0 }
+    } else {
+      0
+    };
+    let tick = next + gap;
+    after_gap = gap > 0;
+    if frame.key {
+      (key_tick, key_nth) = (tick, nth);
+    }
+    ticks.push(tick);
+  }
+  ticks
+}
+
+/// **Video with sound, written in the order of their times, is read at
+/// the times offered, gaps and all**: libtheora's frames with libopus's
+/// packets, and libvpx's with libvorbis's, the frames spread by gaps of
+/// one frame, of 0.24 s, of 1.2 s and of 3.2 s ([`spread`]) — past a
+/// page's span, and several — and every packet written in the order of
+/// the time it begins at, with pages of a second and of 200 ms, each
+/// track ended as its packets end, or none before the file. Nothing is
+/// refused. FFmpeg's demuxer reads every frame and every packet of sound
+/// at the time offered, and the sound for its duration, with nothing to
+/// complain of but key frames it mends; no page of video holds more of
+/// its frames than its span, though a frame after a gap shares its page
+/// with the frame before it; and where each track ends as its packets
+/// do, no page of data lies a page's span or more after a page it
+/// precedes in time.
+///
+/// Before this law a frame after a gap past a page's span was refused as
+/// having no packet to share its page with
+/// ([`oggoat::page::PageRefusal::NoPacketToJoin`]), and every frame after
+/// it: the sound had handed out the page the video held, all but the
+/// frame before the gap, which was carried to the next page — where the
+/// framing did not look for it.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn video_with_sound_in_time_order_is_read_at_the_times_offered() {
+  let law = "video_with_sound_in_time_order_is_read_at_the_times_offered";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["libtheora", "libvpx", "libopus", "libvorbis"]) {
+    return;
+  }
+  let theora = tools.encode(
+    &[PICTURES_LONG, SOUND_LONG],
+    &[
+      "-c:v",
+      "libtheora",
+      "-q:v",
+      "5",
+      "-g",
+      "25",
+      "-c:a",
+      "libopus",
+    ],
+  );
+  let vp8 = tools.encode(
+    &[PICTURES_LONG, SOUND_LONG_44K],
+    &[
+      "-c:v",
+      "libvpx",
+      "-b:v",
+      "300k",
+      "-g",
+      "25",
+      "-auto-alt-ref",
+      "0",
+      "-c:a",
+      "libvorbis",
+    ],
+  );
+  for encoded in [&theora, &vp8] {
+    let video = encoded
+      .streams
+      .iter()
+      .position(|stream| matches!(stream.codec.as_str(), "theora" | "vp8"))
+      .expect("a video stream");
+    let codecs: Vec<Codec<'_>> = encoded.streams.iter().map(codec).collect();
+    let most = match codecs[video] {
+      Codec::Theora(headers) => (1 << headers.key_frame_shift()) - 1,
+      _ => u64::MAX,
+    };
+    let packets: Vec<Vec<&EncodedPacket>> = (0..encoded.streams.len())
+      .map(|stream| packets_of(encoded, stream))
+      .collect();
+    let ticks = spread(&packets[video], most);
+    // What each packet is offered as: a frame at its tick, for a tick; a
+    // packet of sound as the encoder stated it.
+    let offered = |track: usize, nth: usize| -> (i64, u64) {
+      if track == video {
+        (ticks[nth], 1)
+      } else {
+        (packets[track][nth].pts, packets[track][nth].duration)
+      }
+    };
+    let nanos = |track: usize, pts: i64| -> i128 {
+      let (seconds, ticks) = encoded.streams[track].time_base;
+      i128::from(pts) * 1_000_000_000 * i128::from(seconds) / i128::from(ticks)
+    };
+    let tick_nanos = nanos(video, 1);
+    // Every packet, in the order of the time it begins at.
+    let mut order: Vec<(i128, usize, usize)> = packets
+      .iter()
+      .enumerate()
+      .flat_map(|(track, list)| (0..list.len()).map(move |nth| (track, nth)))
+      .map(|(track, nth)| (nanos(track, offered(track, nth).0), track, nth))
+      .collect();
+    order.sort();
+    let tracks: Vec<Track<'_>> = codecs
+      .iter()
+      .enumerate()
+      .map(|(index, codec)| Track::new(Serial::new(serial(index)), *codec))
+      .collect();
+    let read_as = read_as(encoded);
+    for page_millis in [1000u64, 200] {
+      for ended in [true, false] {
+        let context = format!(
+          "{} with {} gaps, pages of {page_millis} ms, ended {ended}",
+          encoded.streams[video].codec,
+          ticks
+            .windows(2)
+            .filter(|pair| pair[1] > pair[0] + 1)
+            .count()
+        );
+        let options = Options::new().with_page_duration(Duration::from_millis(page_millis));
+        let mut writer = Writer::open(Vec::new(), &tracks, options).expect("a table");
+        for &(_, track, nth) in &order {
+          let (pts, duration) = offered(track, nth);
+          writer
+            .write(track, Packet::new(&packets[track][nth].data, pts, duration))
+            .unwrap_or_else(|error| {
+              panic!("{context}: packet {nth} of track {track}, at {pts}: {error}")
+            });
+          if ended && nth == packets[track].len() - 1 {
+            writer.end_track(track).expect("an end");
+          }
+        }
+        let (bytes, report) = writer.finish_into_sink().expect("an end");
+        assert!(
+          report
+            .uncarried()
+            .iter()
+            .all(|entry| matches!(entry, Uncarried::EncoderComment { .. })),
+          "{context}: {:?}",
+          report.uncarried()
+        );
+        let path = encoded.dir.path().join("in-order.ogg");
+        std::fs::write(&path, &bytes).expect("the file");
+
+        let probed = tools.probe(&path);
+        assert!(
+          only_keyframes_mended(&probed.complaints),
+          "{context}: {}",
+          probed.complaints
+        );
+        for (track, list) in packets.iter().enumerate() {
+          let read = probed.packets_of(read_as[track]);
+          assert_eq!(read.len(), list.len(), "{context}: track {track}");
+          for (nth, (read, written)) in read.iter().zip(list).enumerate() {
+            let (pts, duration) = offered(track, nth);
+            assert_eq!(
+              read.data, written.data,
+              "{context}: track {track}, packet {nth}"
+            );
+            assert_eq!(
+              read.pts,
+              Some(pts),
+              "{context}: track {track}, packet {nth}"
+            );
+            if track != video {
+              assert_eq!(
+                read.duration,
+                Some(duration as i64),
+                "{context}: track {track}, packet {nth}"
+              );
+            }
+          }
+        }
+
+        // No page of video holds more frames than its span.
+        let streams = read_back(&bytes);
+        let page_nanos = i128::from(page_millis) * 1_000_000;
+        let frames_most = ((page_nanos + tick_nanos - 1) / tick_nanos) as usize;
+        let mut frames_on = BTreeMap::new();
+        for packet in &streams[video].packets[headers(&encoded.streams[video])..] {
+          *frames_on.entry(packet.last_page).or_insert(0) += 1;
+        }
+        for (page, &frames) in &frames_on {
+          assert!(
+            frames <= frames_most,
+            "{context}: page {page} of video holds {frames} frames"
+          );
+        }
+
+        // The pages of data in the order they lie, each at the time its
+        // position states.
+        let time_of = |track: usize, granule: u64| -> i128 {
+          match codecs[track] {
+            Codec::Theora(headers) => {
+              let shift = headers.key_frame_shift();
+              let frames = (granule >> shift) + (granule & ((1 << shift) - 1));
+              frames as i128 * tick_nanos
+            }
+            Codec::Vp8(_) => (granule >> 32) as i128 * tick_nanos,
+            Codec::Opus(head) => nanos(track, granule as i64 - i64::from(head.pre_skip())),
+            _ => nanos(track, granule as i64),
+          }
+        };
+        let pages = support::pages(&bytes);
+        let last_pages: Vec<usize> = (0..tracks.len())
+          .map(|track| {
+            pages
+              .iter()
+              .rposition(|page| page.serial == serial(track) && page.completed() > 0)
+              .expect("a page")
+          })
+          .collect();
+        let mut latest: Option<(usize, i128)> = None;
+        for (number, page) in pages.iter().enumerate() {
+          let track = (page.serial - serial(0)) as usize;
+          if page.completed() == 0 || page.granule == 0 || page.granule == u64::MAX {
+            continue;
+          }
+          if !ended && last_pages[track] == number {
+            // The page held until the file ends.
+            continue;
+          }
+          let time = time_of(track, page.granule);
+          if let Some((before, end)) = latest {
+            assert!(
+              end - time < page_nanos,
+              "{context}: page {number}, of track {track}, ends at {time} ns, after page \
+               {before}, which ends at {end} ns"
+            );
+          }
+          if latest.is_none_or(|(_, end)| time > end) {
+            latest = Some((number, time));
+          }
+        }
+      }
+    }
+  }
+}

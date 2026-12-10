@@ -1400,6 +1400,7 @@ impl Muxer {
     if stream.timeline.is_video() {
       let released = stream.pages.seal_before_last().map_err(|_| Cut)?;
       if released {
+        // The frame carried begins the next page, and its span.
         stream.page_start = stream.last_start;
       }
       Ok(released)

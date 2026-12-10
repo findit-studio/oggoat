@@ -2515,3 +2515,195 @@ fn a_sink_that_unwinds_leaves_the_writer_failed() {
   let finished = catch_unwind(AssertUnwindSafe(|| writer.finish_into_sink().is_ok()));
   assert!(finished.is_err(), "the flush unwound");
 }
+
+/// **A gap past a page's span after a stall is taken**: VP8 and Theora
+/// with Opus, written in the order of their times, the video stopping —
+/// past a page's span, so the sound hands out the page the video held,
+/// all but its last frame — and going on after it: at the fiftieth
+/// frame, or right after the packet of sound that hands the page out —
+/// which it does, the page holding two frames or more;
+/// and then stopping for good while the sound goes on. With pages of a
+/// second and of 200 ms. Every frame is taken, and read back at its
+/// time, and the video still ends on a page of no packet after its last
+/// frame's.
+///
+/// Before this law the frame after the gap was refused as having no
+/// packet to share its page with
+/// ([`oggoat::page::PageRefusal::NoPacketToJoin`]), and every frame
+/// after it: the frame before the gap was carried to the next page,
+/// where the framing did not look for it.
+#[test]
+fn a_gap_past_a_pages_span_after_a_stall_is_taken() {
+  let material = Material::new();
+  let packet = synth::opus_packet(1, 30);
+  let sound_nanos = |index: i64| index * 20_000_000 - i64::from(PRE_SKIP) * 1_000_000 / 48;
+  let video_pages = |out: &[u8]| {
+    support::pages(out)
+      .iter()
+      .filter(|page| page.serial == 100)
+      .count()
+  };
+  for video in [Kind::Vp8, Kind::Theora] {
+    // A frame every 40 ms at 25 per second; for Theora, at its 30000/1001
+    // per second.
+    let frame_nanos = |frame: i64| match video {
+      Kind::Vp8 => frame * 40_000_000,
+      _ => frame * 1001 * 1_000_000_000 / 30_000,
+    };
+    for page_millis in [1000u64, 200] {
+      for right_after in [false, true] {
+        let context = format!("{video:?}, {page_millis} ms, right after {right_after}");
+        let options = Options::new().with_page_duration(Duration::from_millis(page_millis));
+        let mut out = Vec::new();
+        let mut muxer = opened(&material, &[video, Kind::Opus], options, &mut out);
+        let mut index = 0;
+        let mut frames = Vec::new();
+        let sound = |muxer: &mut Muxer, out: &mut Vec<u8>, index: &mut i64| {
+          let pts = *index * 960 - i64::from(PRE_SKIP);
+          write(muxer, 1, &packet, pts, 960, out);
+          *index += 1;
+        };
+        let mut picture = |muxer: &mut Muxer, out: &mut Vec<u8>, frame: i64, key: bool| {
+          let data = match video {
+            Kind::Vp8 => synth::vp8_frame(key, true, frame as u64, 60),
+            _ => synth::theora_frame(key, frame as u64, 60),
+          };
+          let written = muxer
+            .write(0, Packet::new(&data, frame, 1))
+            .map(|pages| drain(pages, out));
+          assert!(
+            written.is_ok(),
+            "{context}: frame {frame}: {:?}",
+            written.err()
+          );
+          frames.push(frame);
+        };
+        for frame in 0..21 {
+          while sound_nanos(index) < frame_nanos(frame) {
+            sound(&mut muxer, &mut out, &mut index);
+          }
+          picture(&mut muxer, &mut out, frame, frame == 0);
+        }
+        let after_gap = if right_after {
+          let held = video_pages(&out);
+          while video_pages(&out) == held {
+            sound(&mut muxer, &mut out, &mut index);
+            assert!(index < 500, "{context}: the sound hands the page out");
+          }
+          (21..)
+            .find(|&frame| frame_nanos(frame) >= sound_nanos(index - 1))
+            .expect("a frame")
+        } else {
+          50
+        };
+        for frame in after_gap..after_gap + 20 {
+          while frame > after_gap && sound_nanos(index) < frame_nanos(frame) {
+            sound(&mut muxer, &mut out, &mut index);
+          }
+          picture(&mut muxer, &mut out, frame, frame == after_gap + 5);
+        }
+        for _ in 0..100 {
+          sound(&mut muxer, &mut out, &mut index);
+        }
+        drain(muxer.finish().expect("an end"), &mut out);
+        let streams = read_back(&out);
+        let stream = &streams[0];
+        let headers = if video == Kind::Vp8 { 2 } else { 3 };
+        assert_eq!(stream.packets.len() - headers, frames.len(), "{context}");
+        if video == Kind::Vp8 {
+          assert_eq!(vp8_read_times(stream), frames, "{context}");
+        }
+        let last = stream.packets.last().expect("a frame");
+        assert!(
+          last.ends_page && last.last_page == stream.pages.len() - 2,
+          "{context}: the last frame leaves before the last page"
+        );
+        assert!(stream.pages[stream.pages.len() - 1].segments.is_empty());
+      }
+    }
+  }
+}
+
+/// **A page of video is handed out once the frame before its last is a
+/// span old, and its last frame begins the next page**: VP8 and Theora
+/// with Opus, pages of 200 ms and of a second; four frames, and then the
+/// sound alone, a packet at a time. The page the video holds — its
+/// second frame to its fourth — is handed out, all but the fourth, with
+/// the first packet of sound that begins a page's span or more after the
+/// third frame began, and not before; then frames up to a page's span
+/// late are written at once. The fourth frame begins the next page,
+/// which holds the frames of a page's span from it: no more, no fewer.
+#[test]
+fn a_page_of_video_is_handed_out_once_the_frame_before_its_last_is_a_span_old() {
+  let material = Material::new();
+  let packet = synth::opus_packet(1, 30);
+  let sound_nanos = |index: i64| index * 20_000_000 - i64::from(PRE_SKIP) * 1_000_000 / 48;
+  for video in [Kind::Vp8, Kind::Theora] {
+    // A frame's length in seconds: 1/25, or 1001/30000.
+    let (num, den) = match video {
+      Kind::Vp8 => (1, 25),
+      _ => (1001, 30_000),
+    };
+    let frame_nanos = |frame: i64| frame * num * 1_000_000_000 / den;
+    for page_millis in [200i64, 1000] {
+      let context = format!("{video:?}, {page_millis} ms");
+      let page_nanos = page_millis * 1_000_000;
+      let options = Options::new().with_page_duration(Duration::from_millis(page_millis as u64));
+      let mut out = Vec::new();
+      let mut muxer = opened(&material, &[video, Kind::Opus], options, &mut out);
+      let picture = |muxer: &mut Muxer, out: &mut Vec<u8>, frame: i64| {
+        let data = match video {
+          Kind::Vp8 => synth::vp8_frame(frame == 0, true, frame as u64, 60),
+          _ => synth::theora_frame(frame == 0, frame as u64, 60),
+        };
+        write(muxer, 0, &data, frame, 1, out);
+      };
+      for frame in 0..4 {
+        picture(&mut muxer, &mut out, frame);
+      }
+      let due = (0..)
+        .find(|&index| sound_nanos(index) >= frame_nanos(2) + page_nanos)
+        .expect("a packet");
+      for index in 0..=due {
+        let from = out.len();
+        write(
+          &mut muxer,
+          1,
+          &packet,
+          index * 960 - i64::from(PRE_SKIP),
+          960,
+          &mut out,
+        );
+        let video_left = support::pages(&out[from..])
+          .iter()
+          .any(|page| page.serial == 100);
+        assert_eq!(
+          video_left,
+          index == due,
+          "{context}: packet of sound {index}"
+        );
+      }
+      // The frames of a page's span from the fourth, and two more.
+      let spanned = (1..)
+        .find(|&frames| frames * num * 1_000_000_000 >= page_nanos * den)
+        .expect("a count");
+      for frame in 4..4 + spanned + 1 {
+        picture(&mut muxer, &mut out, frame);
+      }
+      drain(muxer.finish().expect("an end"), &mut out);
+      let streams = read_back(&out);
+      let frames = &streams[0].packets[if video == Kind::Vp8 { 2 } else { 3 }..];
+      let page = frames[3].last_page;
+      assert!(frames[3].begins_page, "{context}");
+      assert_eq!(frames[2].last_page, page - 1, "{context}");
+      assert_eq!(
+        frames
+          .iter()
+          .filter(|frame| frame.last_page == page)
+          .count() as i64,
+        spanned,
+        "{context}: the frames of the page the fourth begins"
+      );
+    }
+  }
+}
