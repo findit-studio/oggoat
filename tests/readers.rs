@@ -1823,7 +1823,8 @@ fn metadata_and_chapters_read_back() {
 /// nothing written; a chapter field of another number is the caller's,
 /// and FFprobe reads it as a chapter beside the stated ones; a value
 /// that holds a NUL is written whole, which the `ogg` crate reads, and
-/// FFprobe reads up to the NUL — of a field, and of a chapter's title.
+/// FFprobe reads up to the NUL — of a field, and of a chapter's title —
+/// and the report says so ([`Uncarried::CommentNul`]).
 #[test]
 #[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
 fn a_chapter_stated_twice_is_refused_and_a_nul_is_read_as_ffmpeg_reads_it() {
@@ -1871,7 +1872,8 @@ fn a_chapter_stated_twice_is_refused_and_a_nul_is_read_as_ffmpeg_reads_it() {
     ("CHAPTER002NAME", "two"),
   ];
   let comment = Comment::new().with_fields(&fields).with_chapters(&chapters);
-  let ours = mux(&encoded, comment, Options::default());
+  let (ours, report) = mux_reported(&encoded, comment, Options::default(), true);
+  assert_eq!(report.uncarried(), [Uncarried::CommentNul { track: 0 }]);
   let path = encoded.dir.path().join("oggoat.ogg");
   std::fs::write(&path, &ours).expect("the file");
   let probed = tools.probe(&path);
@@ -2163,6 +2165,72 @@ fn vorbis_is_read_at_the_times_and_samples_offered() {
       }
     }
   }
+}
+
+/// **A Vorbis track of one packet is reported**: libvorbis's first
+/// packet alone, offered at the encoder's time and 47 872 samples later
+/// cut short to 64, as a stream that begins late does. A decoder makes
+/// no sample of a stream's first packet, and FFmpeg decodes none; its
+/// demuxer reads the packet at another time than offered — at zero, and
+/// as its whole block — and the report names the track
+/// ([`Uncarried::VorbisOnePacket`]). Of two packets, nothing is
+/// reported.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn a_vorbis_track_of_one_packet_is_reported() {
+  let law = "a_vorbis_track_of_one_packet_is_reported";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["libvorbis"]) {
+    return;
+  }
+  let tiny = tools.encode(
+    &["aevalsrc=sin(2*PI*440*t):sample_rate=44100:duration=0.01"],
+    &["-c:a", "libvorbis"],
+  );
+  let first = |count: usize| Encoded {
+    streams: tiny.streams.clone(),
+    packets: tiny.packets[..count].to_vec(),
+    ffmpeg_ogg: tiny.ffmpeg_ogg.clone(),
+    dir: tempfile::tempdir().expect("a directory"),
+  };
+  let one = first(1);
+  for (offered, read) in [((-128, 128), (0, 128)), ((47_872, 64), (47_808, 128))] {
+    let (path, report) = write_at(
+      &one,
+      &[(offered.0, Some(offered.1))],
+      Options::default(),
+      "one.ogg",
+    );
+    assert!(
+      report
+        .uncarried()
+        .contains(&Uncarried::VorbisOnePacket { track: 0 }),
+      "{offered:?}: {:?}",
+      report.uncarried()
+    );
+    let probed = tools.probe(&path);
+    let packets = probed.packets_of(0);
+    assert_eq!(packets.len(), 1, "{offered:?}");
+    assert_eq!(
+      (packets[0].pts, packets[0].duration),
+      (Some(read.0), Some(read.1)),
+      "{offered:?}"
+    );
+    let (frames, _) = tools.decode(&path);
+    assert_eq!(frames, "", "{offered:?}: no sample");
+  }
+  let two = first(2);
+  let (_, report) = write_at(
+    &two,
+    &[(-128, Some(128)), (0, Some(128))],
+    Options::default(),
+    "two.ogg",
+  );
+  assert!(
+    !report
+      .uncarried()
+      .contains(&Uncarried::VorbisOnePacket { track: 0 })
+  );
 }
 
 /// Whether FFmpeg's complaints are only that a key frame shares its page

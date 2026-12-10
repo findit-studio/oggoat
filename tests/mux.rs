@@ -1196,8 +1196,10 @@ fn a_cut_in_an_opus_stream_that_began_late_has_its_page_to_itself() {
 }
 
 /// **What is not carried is reported** ([`Muxer::report`]): what a
-/// table's headers hold that no page will, from the moment it is opened
-/// and in its order; then what is learned while writing, once each — an
+/// table's headers hold that no page will, and a comment's value that
+/// holds a NUL — a field's, a chapter's title, not the vendor string,
+/// which FFmpeg's reader passes over — from the moment it is opened and
+/// in its order; then what is learned while writing, once each — an
 /// invisible frame's times, a frame shown that states a duration other
 /// than a tick (and not an invisible frame that does: no time of its own
 /// is written), a track that ends with no packet. A refusal reports
@@ -1223,12 +1225,15 @@ fn what_is_not_carried_is_reported() {
   flac.extend_from_slice(&[0x81, 0, 0, 40]);
   flac.extend_from_slice(&[0; 40]);
 
+  let nul_field = [("TITLE", "a\0b")];
+  let nul_title = [Chapter::new(1, 0).with_title("c\0d")];
   let tracks = [
     Track::new(
       Serial::new(1),
       Codec::Theora(theora::Headers::from_extradata(&theora).expect("Theora extradata")),
     ),
-    Track::new(Serial::new(2), material.codec(Kind::Opus)),
+    Track::new(Serial::new(2), material.codec(Kind::Opus))
+      .with_comment(Comment::new().with_fields(&nul_field)),
     Track::new(
       Serial::new(3),
       Codec::Vorbis(vorbis::Headers::from_extradata(&vorbis).expect("Vorbis extradata")),
@@ -1237,8 +1242,10 @@ fn what_is_not_carried_is_reported() {
       Serial::new(4),
       Codec::Flac(flac::StreamInfo::from_extradata(&flac).expect("FLAC extradata")),
     ),
-    Track::new(Serial::new(5), material.codec(Kind::Vp8)),
-    Track::new(Serial::new(6), material.codec(Kind::Vp8)),
+    Track::new(Serial::new(5), material.codec(Kind::Vp8))
+      .with_comment(Comment::new().with_chapters(&nul_title)),
+    Track::new(Serial::new(6), material.codec(Kind::Vp8))
+      .with_comment(Comment::new().with_vendor("e\0f")),
   ];
   let mut muxer = Muxer::open(&tracks, Options::default()).expect("a table");
   let known = [
@@ -1246,6 +1253,7 @@ fn what_is_not_carried_is_reported() {
       track: 0,
       bytes: theora_comment.len(),
     },
+    Uncarried::CommentNul { track: 1 },
     Uncarried::EncoderComment {
       track: 2,
       bytes: encoder_comment.len(),
@@ -1254,6 +1262,7 @@ fn what_is_not_carried_is_reported() {
       track: 3,
       bytes: 4 + 40,
     },
+    Uncarried::CommentNul { track: 4 },
   ];
   assert_eq!(muxer.report().uncarried(), known);
   assert!(!muxer.report().is_empty());

@@ -113,6 +113,9 @@
 //!   a caller can read it, to carry over what it wants of it
 //!   ([`vorbis::Headers::encoder_comment`],
 //!   [`theora::Headers::encoder_comment`]).
+//! - **A comment's value past a NUL, to FFmpeg's reader**
+//!   ([`Uncarried::CommentNul`]). The value is written whole; FFmpeg's
+//!   reader reads it up to the NUL.
 //! - **FLAC metadata blocks past STREAMINFO**
 //!   ([`Uncarried::FlacBlocks`]). A seek table, a picture or an
 //!   application block in the extradata is not written: the stream's
@@ -126,7 +129,9 @@
 //!   last one lasts.
 //! - **A track that ends with no packet** ([`Uncarried::NoPackets`]): its
 //!   header pages and its last page are written, and they are a stream no
-//!   reader plays; the file's other streams are read as written.
+//!   reader plays; the file's other streams are read as written. And a
+//!   Vorbis track of one packet ([`Uncarried::VorbisOnePacket`]), of
+//!   which a decoder makes no sample.
 //! - **The order of a track's last pages** ([`Uncarried::PagesLate`]),
 //!   where the track is ended a page's span or more after its packets end
 //!   (see [the order of the pages](self#the-order-of-the-pages)).
@@ -243,7 +248,8 @@ impl Codec<'_> {
       // A track that ends with no packet, or one whose pages leave late:
       // only a track with a packet has a time to be late by.
       Self::Opus(_) => (None, 1),
-      Self::Vorbis(headers) => (comment(headers.encoder_comment()), 1),
+      // And a track of one packet, which has one.
+      Self::Vorbis(headers) => (comment(headers.encoder_comment()), 2),
       // And the frames' durations.
       Self::Theora(headers) => (comment(headers.encoder_comment()), 2),
       Self::Flac(info) => (
@@ -556,6 +562,16 @@ pub enum Uncarried {
     /// The track.
     track: usize,
   },
+  /// A value of the track's comment — a field's, or a chapter's title —
+  /// that holds a NUL. Every byte is written, and a reader of the
+  /// comment's own lengths reads the value whole; FFmpeg's reader keeps
+  /// a value as a C string, and reads it up to its first NUL
+  /// (`vorbis_parse_single_comment`, `oggparsevorbis.c` 85–145; see
+  /// [`crate::comment`]). Known at open.
+  CommentNul {
+    /// The track.
+    track: usize,
+  },
   /// A track that ended with no packet, among others that have one: a
   /// file of none is refused ([`MuxRefusal::NothingWritten`]). Its
   /// header pages and its last page are written, and no reader has
@@ -567,6 +583,20 @@ pub enum Uncarried {
   /// whose end is refused there ([`EndRefusal::OpusEmpty`]). Reported
   /// when the track ends ([`Muxer::end_track`], [`Muxer::finish`]).
   NoPackets {
+    /// The track.
+    track: usize,
+  },
+  /// A Vorbis track of one packet. A Vorbis decoder makes no sample of a
+  /// stream's first packet, whose block only primes the next (Vorbis I,
+  /// section 1.3.2): the track plays nothing. The packet is written as
+  /// it is, and its position says where it ends; FFmpeg's reader, with no
+  /// block before it to time it by, reads it at another time than
+  /// offered: a packet that ends at zero as one that begins there (it
+  /// takes a first page that states zero for a broken file's), so
+  /// `(-128, 128)` as `(0, 128)`, and a packet cut short as its whole
+  /// block, `(47 872, 64)` as `(47 808, 128)`. Reported when the track
+  /// ends.
+  VorbisOnePacket {
     /// The track.
     track: usize,
   },
@@ -863,8 +893,8 @@ impl Muxer {
     let mut entries = 0usize;
     for (track, entry) in tracks.iter().enumerate() {
       let (known, later) = entry.codec.uncarried(track);
-      // A track gives rise to three entries at most.
-      entries += usize::from(known.is_some()) + later;
+      // A track gives rise to four entries at most.
+      entries += usize::from(known.is_some()) + usize::from(entry.comment.holds_nul()) + later;
       if let Some(first) = tracks[..track]
         .iter()
         .position(|earlier| earlier.serial == entry.serial)
@@ -902,12 +932,12 @@ impl Muxer {
       .map_err(|_| MuxOpenError::OutOfMemory {
         bytes: entries.saturating_mul(size_of::<Uncarried>()),
       })?;
-    uncarried.extend(
-      tracks
-        .iter()
-        .enumerate()
-        .filter_map(|(track, entry)| entry.codec.uncarried(track).0),
-    );
+    for (track, entry) in tracks.iter().enumerate() {
+      uncarried.extend(entry.codec.uncarried(track).0);
+      if entry.comment.holds_nul() {
+        uncarried.push(Uncarried::CommentNul { track });
+      }
+    }
     let mut out = Out {
       bytes: &mut packets,
       at: 0,
@@ -1235,6 +1265,20 @@ impl Muxer {
     Ok(Pages::over(self, Work::Finish(None), Phase::Finished))
   }
 
+  /// Reports what the end of `track` leaves to play: nothing, where it
+  /// has no packet ([`Uncarried::NoPackets`]), or of Vorbis one packet,
+  /// of which a decoder makes no sample ([`Uncarried::VorbisOnePacket`]).
+  fn note_end(&mut self, track: usize) {
+    let stream = &self.streams[track];
+    if stream.end.is_none() {
+      self.note(Uncarried::NoPackets { track });
+    } else if matches!(stream.timeline, Timeline::Vorbis(_))
+      && stream.pages.counts().packets == stream.header_count as u64 + 1
+    {
+      self.note(Uncarried::VorbisOnePacket { track });
+    }
+  }
+
   /// Notes the time the page `track` handed out states, where it states
   /// one, and reports the track's pages late where that is a page's span
   /// or more before the time of a page handed out before it
@@ -1388,6 +1432,7 @@ impl Muxer {
           // A packet cut short ends its track, on its own page.
           *step = PacketStep::Ended;
           self.streams[track].pages.seal_last().map_err(|_| Cut)?;
+          self.note_end(track);
           return Ok(Some((track, Handed::Held)));
         }
         PacketStep::Ended => return Ok(None),
@@ -1441,9 +1486,7 @@ impl Muxer {
         EndStage::Last => {
           *stage = EndStage::Done;
           stream.pages.seal_last().map_err(|_| Cut)?;
-          if stream.end.is_none() {
-            self.note(Uncarried::NoPackets { track });
-          }
+          self.note_end(track);
           return Ok(Some(Handed::Held));
         }
         EndStage::Done => return Ok(None),

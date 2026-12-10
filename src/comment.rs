@@ -41,7 +41,9 @@
 //! a value as a C string (`vorbis_parse_single_comment`,
 //! `oggparsevorbis.c` 85–145), and reads a value — a chapter's title too
 //! — up to its first NUL; the readers of the comment's own lengths read
-//! it whole. A caller that writes for FFmpeg's reader writes no NUL.
+//! it whole. A muxer reports a track whose comment holds one
+//! (`mux::Uncarried::CommentNul`). The vendor string FFmpeg's reader
+//! passes over.
 //!
 //! # Encoding
 //!
@@ -223,6 +225,18 @@ impl<'a> Comment<'a> {
   /// The chapters.
   pub const fn chapters(&self) -> &'a [Chapter<'a>] {
     self.chapters
+  }
+
+  /// Whether a value — a field's, or a chapter's title — holds a NUL,
+  /// which FFmpeg's reader reads a value up to (see [the
+  /// module](self#what-a-comment-cannot-say)).
+  #[cfg(feature = "alloc")]
+  pub(crate) fn holds_nul(&self) -> bool {
+    self.fields.iter().any(|(_, value)| value.contains('\0'))
+      || self
+        .chapters
+        .iter()
+        .any(|chapter| chapter.title.is_some_and(|title| title.contains('\0')))
   }
 
   /// Judges the comment, and answers the bytes its encoding takes.
