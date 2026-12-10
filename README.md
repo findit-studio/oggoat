@@ -34,7 +34,7 @@ Nothing below `io` performs I/O, and nothing below `mux` allocates.
 
 ## Status
 
-The writer is written and held to three readers; nothing is published. Reading is planned ([#1]). Speex is not mapped.
+The writer is written and held to five readers; nothing is published. Reading is planned ([#1]). Speex is not mapped.
 
 ## Example
 
@@ -108,7 +108,7 @@ A page's CRC-32 (polynomial `0x04C11DB7`, not reflected) is folded by carry-less
 
 ## Tests
 
-The laws in `tests/` read what was written back through FFmpeg's Ogg demuxer, [symphonia] and the [`ogg`] crate, none of them a dependency of the library. Those that need FFmpeg look for `ffmpeg` and `ffprobe` on the `PATH`, or where `OGGOAT_FFMPEG` and `OGGOAT_FFPROBE` point, and one that finds no program, or a build without the encoder it needs, is skipped and says why. With `OGGOAT_READERS=required` a law that does not run fails: CI's `readers` lane sets it, over a pinned FFmpeg with every encoder the laws are about. Which reader checks what, of which codec, is tabled at the head of `tests/readers.rs`.
+The laws in `tests/` read what was written back through FFmpeg's Ogg demuxer, opusfile, libvorbisfile, [symphonia] and the [`ogg`] crate, none of them a dependency of the library. Those that need FFmpeg look for `ffmpeg` and `ffprobe` on the `PATH`, or where `OGGOAT_FFMPEG` and `OGGOAT_FFPROBE` point, and one that finds no program, or a build without the encoder it needs, is skipped and says why. opusfile and libvorbisfile are read through two small programs, `ci/readers/`, which `ci/readers.sh` builds against the libraries and which `OGGOAT_OPUSFILE` and `OGGOAT_VORBISFILE` point to; a law skips their reading, and says why, where they are not named. With `OGGOAT_READERS=required` a law that does not run, or skips a reader, fails: CI's `readers` lane sets it, over a pinned FFmpeg with every encoder the laws are about and the two readers built. Which reader checks what, of which codec, is tabled at the head of `tests/readers.rs`.
 
 #### License
 

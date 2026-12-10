@@ -27,14 +27,15 @@
 //! | FFmpeg's decoders (`framecrc`) | every frame, beside its own file | same | same | same | same |
 //! | symphonia's demuxer | packets, the pre-skip, the samples spanned | packets, the samples spanned | same as Vorbis | — | — |
 //! | symphonia's decoders | — | every packet, the samples | same as Vorbis | — | — |
+//! | opusfile (`op_open_file`, `op_read_float`) | the stream opened, its header, the samples it plays and decodes, beside its reading of FFmpeg's own file | — | — | — | — |
+//! | libvorbisfile (`ov_fopen`, `ov_read_float`) | — | the same | — | — | — |
 //!
 //! symphonia has no Opus decoder and no video mapping, and opens no file
 //! without a mapping of its own. The `ogg` crate reads Ogg's framing, and
-//! decodes nothing. `OGGOAT_READERS=required` makes an absent FFmpeg a
-//! failure rather than a skip; it does not widen the table. opusfile and
-//! libvorbisfile are not in the suite: what is said of them in the
-//! crate's documentation was read off them by hand, and the source it
-//! cites.
+//! decodes nothing. opusfile and libvorbisfile are read through the
+//! programs of `ci/readers/` (`support::cli`). `OGGOAT_READERS=required`
+//! makes an absent FFmpeg, or an absent opusfile or libvorbisfile reader,
+//! a failure rather than a skip; it does not widen the table.
 
 mod support;
 
@@ -49,7 +50,7 @@ use oggoat::{
 };
 use support::{
   RawStream,
-  cli::{Encoded, EncodedPacket, EncodedStream, ProbedPacket, Tools, number, tools},
+  cli::{Encoded, EncodedPacket, EncodedStream, LibraryRead, ProbedPacket, Tools, number, tools},
   read_with_ogg_crate,
 };
 use symphonia::core::{
@@ -690,8 +691,31 @@ fn hold(tools: &Tools, encoded: &Encoded) {
   every_packet_reads_back(encoded, &ours);
   ffmpeg_reads_it_as_its_own(tools, encoded, &path);
   ffmpeg_decodes_it_as_its_own(tools, encoded, &path);
+  libraries_read_it_as_ffmpegs(tools, encoded, &path);
   symphonia_reads_the_audio(encoded, &ours);
   positions_are_ffmpegs(encoded);
+}
+
+/// **opusfile and libvorbisfile read the file as they read FFmpeg's own
+/// Ogg of the same packets**: each opens it — opusfile its first Opus
+/// stream, libvorbisfile its first Vorbis stream — finds the stream plays
+/// the samples it finds FFmpeg's plays (`op_pcm_total`, `ov_pcm_total`),
+/// of the same header, and decodes every one of them, with no hole.
+fn libraries_read_it_as_ffmpegs(tools: &Tools, encoded: &Encoded, path: &Path) {
+  type Reader = fn(&Tools, &Path) -> Option<LibraryRead>;
+  let readers: [(&str, Reader); 2] = [("opus", Tools::opusfile), ("vorbis", Tools::vorbisfile)];
+  for (codec, read) in readers {
+    if !encoded.streams.iter().any(|stream| stream.codec == codec) {
+      continue;
+    }
+    let (Some(ours), Some(theirs)) = (read(tools, path), read(tools, &encoded.ffmpeg_ogg)) else {
+      continue;
+    };
+    assert!(!ours.contains_key("refused"), "{codec}: {ours:?}");
+    assert_eq!(ours, theirs, "{codec}: ours, then FFmpeg's");
+    assert_eq!(ours["decoded"], ours["pcm_total"], "{codec}: {ours:?}");
+    assert_eq!((ours["holes"], ours["error"]), (0, 0), "{codec}: {ours:?}");
+  }
 }
 
 /// **Opus, as libopus encodes it, reads back by every reader**: the
@@ -2400,7 +2424,8 @@ fn vorbis_is_read_at_the_times_and_samples_offered() {
 /// **A Vorbis track of one packet is reported**: libvorbis's first
 /// packet alone, offered at the encoder's time and 47 872 samples later
 /// cut short to 64, as a stream that begins late does. A decoder makes
-/// no sample of a stream's first packet, and FFmpeg decodes none; its
+/// no sample of a stream's first packet: FFmpeg decodes none, and
+/// libvorbisfile finds the stream plays none; FFmpeg's
 /// demuxer reads the packet at another time than offered — at zero, and
 /// as its whole block — and the report names the track
 /// ([`Uncarried::VorbisOnePacket`]). Of two packets, nothing is
@@ -2448,6 +2473,14 @@ fn a_vorbis_track_of_one_packet_is_reported() {
     );
     let (frames, _) = tools.decode(&path);
     assert_eq!(frames, "", "{offered:?}: no sample");
+    // libvorbisfile finds it plays nothing, and decodes nothing.
+    if let Some(read) = tools.vorbisfile(&path) {
+      assert_eq!(
+        (read.get("pcm_total"), read.get("decoded")),
+        (Some(&0), Some(&0)),
+        "{offered:?}: {read:?}"
+      );
+    }
   }
   let two = first(2);
   let (_, report) = write_at(

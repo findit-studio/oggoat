@@ -10,19 +10,37 @@
 //! lacks the encoder the law is about; and where
 //! `OGGOAT_READERS` is `required` — the lane of CI that has the pinned
 //! FFmpeg and exists to run these laws — a skip is a failure.
+//!
+//! Beside them, opusfile's and libvorbisfile's readers: two small programs
+//! of `ci/readers/`, which `ci/readers.sh` builds against the libraries,
+//! found at `OGGOAT_OPUSFILE` and `OGGOAT_VORBISFILE`. A law skips the
+//! reading of one that is not named, as it skips a law, and fails for it
+//! where `OGGOAT_READERS` is `required`.
 
 use std::{
+  collections::BTreeMap,
   path::{Path, PathBuf},
   process::Command,
 };
 
 use serde_json::Value;
 
-/// The two programs.
+/// The programs, for one law.
 pub struct Tools {
   pub ffmpeg: PathBuf,
   pub ffprobe: PathBuf,
+  /// opusfile's reader, where `OGGOAT_OPUSFILE` names it.
+  opusfile: Option<PathBuf>,
+  /// libvorbisfile's reader, where `OGGOAT_VORBISFILE` names it.
+  vorbisfile: Option<PathBuf>,
+  /// The law, named where it skips a reader.
+  law: String,
 }
+
+/// What opusfile's or libvorbisfile's reader prints of a file: each
+/// `name value` line of `ci/readers/*.c` — `refused` alone where it does
+/// not open the file.
+pub type LibraryRead = BTreeMap<String, i64>;
 
 /// Says why a law did not run; where `OGGOAT_READERS` is `required`, a
 /// law that does not run has failed.
@@ -86,7 +104,14 @@ pub fn tools(law: &str) -> Option<Tools> {
     );
     return None;
   }
-  Some(Tools { ffmpeg, ffprobe })
+  let named = |variable: &str| std::env::var_os(variable).map(PathBuf::from);
+  Some(Tools {
+    ffmpeg,
+    ffprobe,
+    opusfile: named("OGGOAT_OPUSFILE"),
+    vorbisfile: named("OGGOAT_VORBISFILE"),
+    law: law.to_owned(),
+  })
 }
 
 impl Tools {
@@ -420,6 +445,48 @@ impl Tools {
       .collect::<Vec<_>>()
       .join("\n");
     (frames, String::from_utf8_lossy(&output.stderr).into_owned())
+  }
+
+  /// What opusfile reads of `path` — its first Opus stream — or `None`,
+  /// the reading skipped, where `OGGOAT_OPUSFILE` names no reader.
+  pub fn opusfile(&self, path: &Path) -> Option<LibraryRead> {
+    self.library(self.opusfile.as_deref(), "OGGOAT_OPUSFILE", path)
+  }
+
+  /// What libvorbisfile reads of `path`, or `None`, the reading skipped,
+  /// where `OGGOAT_VORBISFILE` names no reader.
+  pub fn vorbisfile(&self, path: &Path) -> Option<LibraryRead> {
+    self.library(self.vorbisfile.as_deref(), "OGGOAT_VORBISFILE", path)
+  }
+
+  fn library(&self, program: Option<&Path>, variable: &str, path: &Path) -> Option<LibraryRead> {
+    let Some(program) = program else {
+      skip(
+        &self.law,
+        &format!("`{variable}` names no reader program (`ci/readers.sh` builds one)"),
+      );
+      return None;
+    };
+    let output = Command::new(program)
+      .arg(path)
+      .output()
+      .expect("the reader program runs");
+    assert!(
+      output.status.success(),
+      "{} failed on {}: {}",
+      program.display(),
+      path.display(),
+      String::from_utf8_lossy(&output.stderr)
+    );
+    Some(
+      String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| {
+          let (name, value) = line.split_once(' ').expect("a name and a value");
+          (name.to_owned(), value.parse().expect("a number"))
+        })
+        .collect(),
+    )
   }
 
   /// FFmpeg's own Ogg of the packets FFmpeg's demuxer reads of `path`,
