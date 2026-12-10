@@ -64,7 +64,12 @@
 //!   back from its own position ([`PacketRefusal::GapAfterFirstFrame`]),
 //!   or is itself after a gap, and must open its page
 //!   ([`PacketRefusal::GapAfterGap`]), no layout of the two has the gap
-//!   read, and the frame is refused by name;
+//!   read, and the frame is refused by name; so is a frame after a gap
+//!   longer than the page holds beside the end of the frame before it,
+//!   [`super::GAP_FRAME_BYTES_MAX`] bytes
+//!   ([`PacketRefusal::GapFrameTooLarge`]) — a packet of no bytes at the
+//!   tick before it, which repeats the frame before, takes the gap
+//!   instead;
 //! - the stream **ends on a page of no packet**, after the page of its
 //!   last frame: no page of frames is the last, which the reader would
 //!   time forward, and read a gap on a tick early (see [the
@@ -253,7 +258,13 @@ impl Timeline {
       return Err(unrepresentable);
     }
     let position = GranulePosition::new(from << self.shift | since).ok_or(unrepresentable)?;
-    let placement = frame_placement(self.last.map(|(_, _, before)| before), key, gap, pts)?;
+    let placement = frame_placement(
+      self.last.map(|(_, _, before)| before),
+      key,
+      gap,
+      pts,
+      packet.data().len(),
+    )?;
     Ok((
       Self {
         key: Some(from),
@@ -487,7 +498,9 @@ pub(crate) mod tests {
   /// the page's position; the frames after it in step share it too, and
   /// a key frame after a gap has the frame after it open the next. Where
   /// the frame before is the stream's first, or itself after a gap, no
-  /// page does, and the frame is refused by name.
+  /// page does, and the frame is refused by name; so is a frame after a
+  /// gap longer than the page holds beside the end of the one before,
+  /// whose gap a packet of no bytes at the tick before it takes.
   #[test]
   fn a_frame_after_a_gap_shares_a_page_with_the_frame_before_it() {
     let place =
@@ -512,8 +525,28 @@ pub(crate) mod tests {
       (placed.position.get(), placed.placement),
       (10 << 6, Placement::WithPrevious)
     );
-    let (_, placed) = place(timeline, INTER, 10).expect("in step");
+    let (timeline, placed) = place(timeline, INTER, 10).expect("in step");
     assert_eq!(placed.placement, Placement::Opening);
+    // A frame after a gap as long as the page holds beside the frame
+    // before it, and one a byte longer.
+    let mut large = INTER.to_vec();
+    large.resize(super::super::GAP_FRAME_BYTES_MAX, 0);
+    let (_, placed) = place(timeline, &large, 13).expect("a frame as long as it may be");
+    assert_eq!(placed.placement, Placement::WithPrevious);
+    large.push(0);
+    assert_eq!(
+      place(timeline, &large, 13),
+      Err(PacketRefusal::GapFrameTooLarge {
+        pts: 13,
+        bytes: 64_770,
+        most: 64_769
+      })
+    );
+    // A packet of no bytes at the tick before takes the gap.
+    let (timeline, placed) = place(timeline, &[], 12).expect("a repeated frame");
+    assert_eq!(placed.placement, Placement::WithPrevious);
+    let (_, placed) = place(timeline, &large, 13).expect("in step");
+    assert_eq!(placed.placement, Placement::Shared);
   }
 
   /// **What the field cannot state is refused by name**: a header among

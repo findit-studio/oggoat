@@ -94,7 +94,10 @@
 //! whose first frame shown is presented before zero. The reader times
 //! the page after it back from its own position, as it does the
 //! stream's first, and the frame would be read a tick after the one
-//! before it ([`PacketRefusal::GapAfterFirstFrame`]).
+//! before it ([`PacketRefusal::GapAfterFirstFrame`]). And a frame after a
+//! gap ends on the page the frame before it ends on, as Theora's does:
+//! one longer than that page holds beside it is refused by name
+//! ([`PacketRefusal::GapFrameTooLarge`], [`super::GAP_FRAME_BYTES_MAX`]).
 
 use super::{
   Before, HeaderRefusal, Packet, PacketRefusal, Placed, TickRate, end_of, frame_placement,
@@ -308,7 +311,13 @@ impl Timeline {
     let position = GranulePosition::new(position).ok_or(PacketRefusal::Vp8FrameCount {
       end: i64::from(frames),
     })?;
-    let placement = frame_placement(self.last.map(|(_, before)| before), key, gap, pts)?;
+    let placement = frame_placement(
+      self.last.map(|(_, before)| before),
+      key,
+      gap,
+      pts,
+      packet.data().len(),
+    )?;
     Ok((
       Self {
         last: Some((

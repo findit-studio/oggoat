@@ -67,7 +67,7 @@
 //! Theora's, is not written, as FFmpeg's writer does not write it
 //! (`ogg_init`, `oggenc.c` 582–604).
 
-use crate::page::{GranulePosition, Placement};
+use crate::page::{GranulePosition, Placement, SEGMENT_BYTES, SEGMENTS_MAX};
 
 pub mod flac;
 pub mod opus;
@@ -579,6 +579,24 @@ pub enum PacketRefusal {
     /// The frame's presentation time.
     pts: i64,
   },
+  /// Theora or VP8: a frame shown after a gap longer than a page holds
+  /// beside the end of the frame before it ([`GAP_FRAME_BYTES_MAX`]).
+  /// FFmpeg's reader reads the gap only where the frame ends on the page
+  /// the frame before it ends on (see [`theora`](self::theora#the-page)).
+  /// A frame at the tick before it takes the gap instead, and leaves it
+  /// none — of Theora, a packet of no bytes, which repeats the frame
+  /// before it.
+  #[error(
+    "a frame of {bytes} bytes at {pts} ticks after a gap: it must end on the page of the frame before it, which holds {most} at most beside that one's end"
+  )]
+  GapFrameTooLarge {
+    /// The frame's presentation time.
+    pts: i64,
+    /// Its length.
+    bytes: usize,
+    /// The longest a frame after a gap can be.
+    most: usize,
+  },
   /// FLAC: the stream's first frame is presented elsewhere than at zero.
   /// RFC 9639 lets a stream begin later (section 10.1), but FFmpeg's
   /// reader times a FLAC stream's first frame at zero whatever its page
@@ -673,14 +691,22 @@ pub(crate) struct Before {
   pub(crate) key: bool,
 }
 
-/// Where a Theora or VP8 packet lies, by the packet before it — `None`
-/// before the stream's first — whether it is a key frame, and whether it
-/// is a frame shown after a gap (see [`theora`](self::theora#the-page)).
+/// The longest Theora or VP8 frame after a gap: it ends on the page the
+/// frame before it ends on (see [`theora`](self::theora#the-page)), which
+/// holds at least that frame's last lacing value — 253 lacing values of
+/// 255 bytes and one below, of a page's 255.
+pub const GAP_FRAME_BYTES_MAX: usize = (SEGMENTS_MAX - 2) * SEGMENT_BYTES + SEGMENT_BYTES - 1;
+
+/// Where a Theora or VP8 packet of `len` bytes lies, by the packet before
+/// it — `None` before the stream's first — whether it is a key frame, and
+/// whether it is a frame shown after a gap (see
+/// [`theora`](self::theora#the-page)).
 pub(crate) const fn frame_placement(
   before: Option<Before>,
   key: bool,
   gap: bool,
   pts: i64,
+  len: usize,
 ) -> Result<Placement, PacketRefusal> {
   let Some(before) = before else {
     return Ok(Placement::Alone);
@@ -691,6 +717,13 @@ pub(crate) const fn frame_placement(
     }
     if before.gap {
       return Err(PacketRefusal::GapAfterGap { pts });
+    }
+    if len > GAP_FRAME_BYTES_MAX {
+      return Err(PacketRefusal::GapFrameTooLarge {
+        pts,
+        bytes: len,
+        most: GAP_FRAME_BYTES_MAX,
+      });
     }
     return Ok(Placement::WithPrevious);
   }

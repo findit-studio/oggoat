@@ -792,6 +792,21 @@ fn a_refused_call_changes_nothing() {
     }
     assert_eq!(muxer.is_ended(0), Some(true));
     assert_eq!(muxer.is_ended(1), Some(false));
+    if with_refusals {
+      // A frame after a gap, longer than a page holds beside the frame
+      // before it.
+      assert_eq!(
+        refused(&mut muxer, 1, &synth::theora_frame(false, 3, 64_770), 5, 1),
+        MuxRefusal::Packet {
+          track: 1,
+          refusal: PacketRefusal::GapFrameTooLarge {
+            pts: 5,
+            bytes: 64_770,
+            most: 64_769
+          }
+        }
+      );
+    }
     write(
       &mut muxer,
       1,
@@ -2710,6 +2725,86 @@ fn a_page_of_video_is_handed_out_once_the_frame_before_its_last_is_a_span_old() 
         spanned,
         "{context}: the frames of the page the fourth begins"
       );
+    }
+  }
+}
+
+/// **A frame after a gap is as long as a page holds beside the frame
+/// before it**: of VP8 and of Theora, a frame of 64 769 bytes after a gap
+/// ([`oggoat::mapping::GAP_FRAME_BYTES_MAX`]) is taken, and ends on the
+/// page the frame before it ends on, where FFmpeg's reader times it back
+/// from that page's position; one of 64 770 is refused by name, and a
+/// frame at the tick before it — of Theora, a packet of no bytes, which
+/// repeats the frame before — takes the gap, and the long frame then
+/// follows it. Every frame of VP8 is read at its time.
+#[test]
+fn a_frame_after_a_gap_is_as_long_as_a_page_holds_beside_the_one_before() {
+  let material = Material::new();
+  for video in [Kind::Vp8, Kind::Theora] {
+    let frame = |key: bool, seed: u64, len: usize| match video {
+      Kind::Vp8 => synth::vp8_frame(key, true, seed, len),
+      _ => synth::theora_frame(key, seed, len),
+    };
+    for len in [oggoat::mapping::GAP_FRAME_BYTES_MAX, 64_770] {
+      let context = format!("{video:?}, {len} bytes");
+      let mut out = Vec::new();
+      let mut muxer = opened(&material, &[video], Options::default(), &mut out);
+      let mut times = Vec::new();
+      for pts in 0..3 {
+        write(
+          &mut muxer,
+          0,
+          &frame(pts == 0, pts as u64, 200),
+          pts,
+          1,
+          &mut out,
+        );
+        times.push(pts);
+      }
+      let long = frame(false, 9, len);
+      if len > oggoat::mapping::GAP_FRAME_BYTES_MAX {
+        assert_eq!(
+          muxer.write(0, Packet::new(&long, 6, 1)).map(|_| ()),
+          Err(MuxRefusal::Packet {
+            track: 0,
+            refusal: PacketRefusal::GapFrameTooLarge {
+              pts: 6,
+              bytes: 64_770,
+              most: 64_769
+            }
+          }),
+          "{context}"
+        );
+        let repeat = match video {
+          Kind::Vp8 => frame(false, 8, 20),
+          _ => Vec::new(),
+        };
+        write(&mut muxer, 0, &repeat, 5, 1, &mut out);
+        times.push(5);
+      }
+      write(&mut muxer, 0, &long, 6, 1, &mut out);
+      times.push(6);
+      drain(muxer.finish().expect("an end"), &mut out);
+      let streams = read_back(&out);
+      let stream = &streams[0];
+      let frames = &stream.packets[if video == Kind::Vp8 { 2 } else { 3 }..];
+      assert_eq!(frames.len(), times.len(), "{context}");
+      assert_eq!(frames[frames.len() - 1].data, long, "{context}");
+      // The frame after the gap ends on the page of the frame before it.
+      let gap = frames.len()
+        - if len > oggoat::mapping::GAP_FRAME_BYTES_MAX {
+          2
+        } else {
+          1
+        };
+      assert_eq!(
+        frames[gap].last_page,
+        frames[gap - 1].last_page,
+        "{context}"
+      );
+      if video == Kind::Vp8 {
+        assert_eq!(vp8_read_times(stream), times, "{context}");
+      }
     }
   }
 }
