@@ -636,12 +636,13 @@ fn a_packets_placement_is_kept() {
 }
 
 /// **A packet placed with the one before it shares that one's page**: the
-/// page held is ended before the packet before it, which begins the next
-/// page beside it — whole where the two fit a page, or else by its last
-/// lacing value, the page before ending inside it — and above the
-/// placement and the target that would have closed the page after it.
-/// Where nothing is held to join, or the two cannot share a page, it is
-/// refused by name and nothing is written.
+/// page held is ended before the packet before it — or, where that one
+/// was placed with the packets before it, before the first of them —
+/// which begins the next page beside it: whole where they fit a page, or
+/// else by its last lacing value, the page before ending inside it; and
+/// above the placement and the target that would have closed the page
+/// after it. Where nothing is held to join, or they cannot share a page,
+/// it is refused by name and nothing is written.
 #[test]
 fn a_packet_placed_with_the_one_before_shares_its_page() {
   let mut out = Vec::new();
@@ -684,11 +685,10 @@ fn a_packet_placed_with_the_one_before_shares_its_page() {
     push(&mut stream, b"f", 12, Placement::WithPrevious, &mut out),
     1
   );
+  // One placed with "f" joins "e" too, which begins the page.
   assert_eq!(
-    stream
-      .push(b"x", position(12), Placement::WithPrevious)
-      .map(|_| ()),
-    Err(PageRefusal::JoinAfterJoin)
+    push(&mut stream, b"x", 12, Placement::WithPrevious, &mut out),
+    0
   );
   // One that does not fit beside the whole of the packet before it
   // takes that one's last lacing value with it, and the page before
@@ -714,25 +714,71 @@ fn a_packet_placed_with_the_one_before_shares_its_page() {
     push(&mut stream, &joining, 14, Placement::WithPrevious, &mut out),
     1
   );
+  // A run of three: the two before the last fit a page whole; the last
+  // fits beside the end of the first alone, which the page before ends
+  // inside; and one more does not fit even so.
+  let g = noise(100 * 255 + 7, 4);
+  let h = noise(100 * 255, 5);
+  let i = noise(60 * 255, 6);
+  assert_eq!(push(&mut stream, &g, 15, Placement::Shared, &mut out), 1);
+  assert_eq!(
+    push(&mut stream, &h, 16, Placement::WithPrevious, &mut out),
+    0
+  );
+  assert_eq!(
+    push(&mut stream, &i, 17, Placement::WithPrevious, &mut out),
+    1
+  );
+  let before = out.len();
+  assert_eq!(
+    stream
+      .push(&noise(200 * 255, 7), position(18), Placement::WithPrevious)
+      .map(|_| ()),
+    Err(PageRefusal::JoinTooLarge {
+      bytes: 200 * 255,
+      // Of 255 lacing values, the end of "g" takes one, "h" 101 and "i"
+      // 61.
+      most: (255 - 163 - 1) * 255 + 254
+    })
+  );
+  assert_eq!(out.len(), before);
   finish(&mut stream, &mut out);
   let read = read_back(&out);
   assert_eq!(
     read.data(),
-    [&b"first"[..], b"d", b"e", b"f", &long, &joining]
+    [
+      &b"first"[..],
+      b"d",
+      b"e",
+      b"f",
+      b"x",
+      &long,
+      &joining,
+      &g,
+      &h,
+      &i
+    ]
   );
   let segments: Vec<usize> = read.pages.iter().map(|page| page.segments.len()).collect();
   let granules: Vec<u64> = read.pages.iter().map(|page| page.granule).collect();
-  // The first page; "d", the page split before "e"; "e" and "f"; the
-  // long packet but its last lacing value, which no packet ends on; that
-  // value and the packet that joined it, the last page.
-  assert_eq!(segments, [1, 1, 2, 254, 1 + 201]);
-  assert_eq!(granules, [0, 10, 12, NO_POSITION, 14]);
-  assert!(read.pages[4].is_continued() && read.pages[4].is_last());
+  // The first page; "d", the page split before "e"; "e", "f" and "x";
+  // the long packet but its last lacing value, which no packet ends on;
+  // that value and the packet that joined it; "g" but its last lacing
+  // value; that value, "h" and "i", the last page.
+  assert_eq!(segments, [1, 1, 3, 254, 1 + 201, 100, 1 + 101 + 61]);
+  assert_eq!(granules, [0, 10, 12, NO_POSITION, 14, NO_POSITION, 17]);
+  assert!(read.pages[4].is_continued());
+  assert!(read.pages[6].is_continued() && read.pages[6].is_last());
   assert_eq!(
-    (read.packets[4].first_page, read.packets[4].last_page),
+    (read.packets[5].first_page, read.packets[5].last_page),
     (3, 4)
   );
-  assert_eq!(read.packets[5].first_page, 4);
+  assert_eq!(read.packets[6].first_page, 4);
+  assert_eq!(
+    (read.packets[7].first_page, read.packets[7].last_page),
+    (5, 6)
+  );
+  assert_eq!(read.packets[9].last_page, 6);
 }
 
 /// **A page target closes a page after the packet that reaches it**, and
@@ -867,30 +913,43 @@ struct Written {
   after_flush: bool,
 }
 
-/// The refusal a packet of `len` bytes placed with the one before it
-/// (`previous`) meets, if any: none is held to join where that one is
-/// the stream's first or a flush handed it out, it was itself placed
-/// with the one before it, or the two do not fit a page with it reduced
-/// to its last lacing value.
+/// The first of the packets the packet after `written` would join, placed
+/// with the one before it: the last packet, and those before it placed
+/// so, back to the first not placed so.
+fn run_start(written: &[Written]) -> usize {
+  (1..written.len())
+    .rev()
+    .find(|&index| written[index].placement != Placement::WithPrevious)
+    .unwrap_or(0)
+}
+
+/// The refusal a packet of `len` bytes placed with the one before it —
+/// the last of `written` — meets, if any: none is held to join where
+/// that one is the stream's first or a flush handed it out, or the
+/// packet does not fit a page beside the packets it joins, the first of
+/// them reduced to its last lacing value.
 fn join_refusal(
-  previous: &Written,
-  first: bool,
+  written: &[Written],
   flushed: bool,
   len: usize,
   capacity: usize,
 ) -> Option<PageRefusal> {
-  if first || flushed {
+  if written.len() == 1 || flushed {
     return Some(PageRefusal::NoPacketToJoin);
   }
-  if previous.placement == Placement::WithPrevious {
-    return Some(PageRefusal::JoinAfterJoin);
+  let start = run_start(written);
+  let mut segments = 1;
+  let mut bytes = written[start].data.len() % 255;
+  for packet in &written[start + 1..] {
+    segments += packet.data.len() / 255 + 1;
+    bytes += packet.data.len();
   }
-  let previous_len = previous.data.len();
-  let last = previous_len % 255;
-  let fits = len / 255 < SEGMENTS_MAX - 1 && len <= capacity - last;
+  let fits = len / 255 < SEGMENTS_MAX - segments && len <= capacity - bytes;
+  let free = SEGMENTS_MAX - segments;
+  let most = if free == 0 { 0 } else { (free - 1) * 255 + 254 };
   (!fits).then(|| PageRefusal::JoinTooLarge {
     bytes: len,
-    most: ((SEGMENTS_MAX - 2) * 255 + 254).min(capacity - last),
+    most: most.min(capacity - bytes),
   })
 }
 
@@ -903,9 +962,10 @@ proptest! {
   /// position, by both readers; and the pages keep every rule of the
   /// module: no packet continued that a page could hold, placements
   /// kept, the target kept, the counts true, the end marked. A packet
-  /// placed with the one before it shares a page with that one's end,
-  /// which begins the page, above every other rule; where it cannot, it
-  /// is refused by name and nothing is written.
+  /// placed with the one before it shares a page with that one's end —
+  /// and with the packets that one was placed with, back to the first
+  /// not placed so, which begins the page — above every other rule;
+  /// where it cannot, it is refused by name and nothing is written.
   #[test]
   #[cfg_attr(miri, ignore = "the lengths this draws take Miri hours")]
   fn whatever_is_written_reads_back_as_written(
@@ -935,9 +995,8 @@ proptest! {
           let at = last + step;
           let data = noise(len, index as u64 + 1);
           if placement == Placement::WithPrevious {
-            let previous = written.len() - 1;
             let capacity = buffer.min(BODY_BYTES_MAX);
-            if let Some(refusal) = join_refusal(&written[previous], previous == 0, flushed, len, capacity) {
+            if let Some(refusal) = join_refusal(&written, flushed, len, capacity) {
               let before = out.len();
               prop_assert_eq!(stream.push(&data, position(at), placement).map(|_| ()), Err(refusal));
               prop_assert_eq!(out.len(), before);
@@ -1005,10 +1064,15 @@ proptest! {
         }
         Placement::Opening => prop_assert!(read_packet.begins_page, "packet {}", index),
         Placement::WithPrevious => {
-          let previous = &read.packets[index - 1];
-          prop_assert_eq!(previous.last_page, read_packet.first_page, "packet {}", index);
+          // Every packet it joins ends on its page, and the first of them
+          // begins that page or is carried into it.
+          let start = run_start(&written[..index]);
+          for joined in &read.packets[start..index] {
+            prop_assert_eq!(joined.last_page, read_packet.first_page, "packet {}", index);
+          }
           prop_assert_eq!(read_packet.first_page, read_packet.last_page, "packet {}", index);
-          prop_assert!(previous.first_page != previous.last_page || previous.begins_page, "packet {}", index);
+          let first = &read.packets[start];
+          prop_assert!(first.first_page != first.last_page || first.begins_page, "packet {}", index);
         }
       }
       if packet.after_flush {
@@ -1072,9 +1136,9 @@ proptest! {
         Ok(pages) => {
           drain(pages, &mut out);
         }
-        // Where the packet before it was the first, placed with the one
-        // before it, or too long to share a page with it.
-        Err(PageRefusal::NoPacketToJoin | PageRefusal::JoinAfterJoin | PageRefusal::JoinTooLarge { .. }) => continue,
+        // Where the packet before it was the first, or it is too long to
+        // share a page with the packets it joins.
+        Err(PageRefusal::NoPacketToJoin | PageRefusal::JoinTooLarge { .. }) => continue,
         Err(refusal) => panic!("{refusal}"),
       }
       written[index].push((data, at));

@@ -58,8 +58,8 @@
 //! | [`opus`] | `OpusHead` alone on the first page; `OpusTags` from the second, ending its page (RFC 7845, section 3) | the samples at 48 kHz through its end, the pre-skip among them: the position before it and the samples its own first byte states, the first packet's as stated, a last packet's cut short as stated (section 4) | shared |
 //! | [`vorbis`] | the identification header alone on the first page; the comment and setup headers from the second, the setup ending its page (the Vorbis I specification, appendix A.2) | the samples through its end: the position before it and a quarter of its block and of the block before it, the first packet's as stated, a last packet's cut short as stated | shared |
 //! | [`flac`] | `0x7F FLAC`, the mapping's version, the count of the headers after it, `fLaC` and the STREAMINFO block, alone on the first page; the comment block from the second, the last block, ending its page (RFC 9639, section 10.1) | the samples through its end: the position before it and the block size its frame header states | shared |
-//! | [`theora`] | the identification header alone on the first page; the comment and setup headers from the second, the setup ending its page (the Theora specification, appendix A.2) | its key frame's count above the stream's shift, the frames since below it (appendix A.2.3) | a key frame, and a frame after a gap, alone |
-//! | [`vp8`] | `OVP80` and the stream's dimensions and rates alone on the first page; the comment from the second, ending its page | the frames through its end above bit 32 — an invisible frame's those through the end of the frame shown after it — at bit 30 three on a frame shown and zero on an invisible one, the frames since the key frame at bit 3 | a key frame, and a frame after a gap, alone |
+//! | [`theora`] | the identification header alone on the first page; the comment and setup headers from the second, the setup ending its page (the Theora specification, appendix A.2) | its key frame's count above the stream's shift, the frames since below it (appendix A.2.3) | a key frame alone; a frame after a gap ending on the page of the frame before it |
+//! | [`vp8`] | `OVP80` and the stream's dimensions and rates alone on the first page; the comment from the second, ending its page | the frames through its end above bit 32 — an invisible frame's those through the end of the frame shown after it — at bit 30 three on a frame shown and on an invisible one the invisible frames before it since the last shown, 0 to 3, as FFmpeg's writer counts them, the frames since the key frame at bit 3 | a key frame alone; a frame after a gap, or after an invisible frame its run's second or later, ending on the page of the frame before it |
 //!
 //! The comment header is this crate's own in every mapping, made of the
 //! caller's [`Comment`](crate::comment::Comment) behind the mapping's
@@ -585,7 +585,12 @@ pub enum PacketRefusal {
   /// the frame before it ends on (see [`theora`](self::theora#the-page)).
   /// A frame at the tick before it takes the gap instead, and leaves it
   /// none — of Theora, a packet of no bytes, which repeats the frame
-  /// before it.
+  /// before it. Of VP8, a frame after the second invisible frame of a
+  /// run or later shares its page with more of the run, and the framing
+  /// refuses one that does not fit beside them
+  /// ([`PageRefusal::JoinTooLarge`]).
+  ///
+  /// [`PageRefusal::JoinTooLarge`]: crate::page::PageRefusal::JoinTooLarge
   #[error(
     "a frame of {bytes} bytes at {pts} ticks after a gap: it must end on the page of the frame before it, which holds {most} at most beside that one's end"
   )]
@@ -620,16 +625,44 @@ pub enum PacketRefusal {
     /// The packet's presentation time.
     pts: i64,
   },
-  /// VP8: an invisible key frame right after another invisible frame.
-  /// Both are counted with the frame shown after them, and a key frame's
-  /// position counts no frame since a key frame: its position would not
-  /// climb past the one before it (see [`vp8`](self::vp8#the-position)).
-  /// No encoder is known to make one: libvpx shows every key frame.
+  /// VP8: a key frame inside a run of invisible frames — an invisible
+  /// one right after another invisible frame, or one shown right after
+  /// the second, third or fourth invisible frame of a run. A key frame
+  /// has its page to itself, and a page that ended on either frame would
+  /// end on a count at bit 30 that FFmpeg's reader takes no tick from:
+  /// the frame read after it would be read a tick late (see
+  /// [`vp8`](self::vp8#the-page)). No encoder is known to make one:
+  /// libvpx shows every key frame, and makes runs of one.
   #[error(
-    "an invisible VP8 key frame at {pts} ticks right after another invisible frame: its position would not climb"
+    "a VP8 key frame at {pts} ticks inside a run of invisible frames: a page would end on the run's second frame or later, which FFmpeg's reader reads a tick late"
   )]
-  Vp8InvisibleKeyInRun {
+  Vp8KeyInRun {
     /// The frame's stated presentation time.
+    pts: i64,
+  },
+  /// VP8: a fifth invisible frame in a row. A position counts a run at
+  /// bit 30 as FFmpeg's writer does — 0, 1, 2 and 3, and then 0 again —
+  /// and the fifth's position would go back below the fourth's (see
+  /// [`vp8`](self::vp8#the-position)). No encoder is known to make one:
+  /// libvpx makes runs of one.
+  #[error(
+    "a fifth invisible VP8 frame in a row at {pts} ticks: its count at bit 30 wraps to zero, and its position would go back"
+  )]
+  Vp8RunTooLong {
+    /// The frame's stated presentation time.
+    pts: i64,
+  },
+  /// VP8: a frame shown after a gap, right after a frame shown after the
+  /// second, third or fourth invisible frame of a run. That frame ends on
+  /// the page of the invisible frame before it, which no page may end on,
+  /// so it does not begin its page; and FFmpeg's reader reads a gap only
+  /// into a frame whose page begins with the frame before it, or with
+  /// invisible frames before that one (see [`vp8`](self::vp8#the-page)).
+  #[error(
+    "a VP8 frame at {pts} ticks after a gap, right after a frame shown after a run of invisible frames: FFmpeg's reader would time one of them wrong"
+  )]
+  Vp8GapAfterRun {
+    /// The frame's presentation time.
     pts: i64,
   },
   /// VP8: the packet is empty: its first byte says whether it is a key
@@ -683,12 +716,18 @@ pub enum EndRefusal {
 /// it (see [`theora`](self::theora#the-page)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Before {
-  /// It is the stream's first packet, alone on the first data page.
+  /// It is the stream's first packet, alone on the first data page, or
+  /// the page that would end before it is read at zero.
   pub(crate) first: bool,
   /// It is a frame shown after a gap.
   pub(crate) gap: bool,
   /// It is a key frame, which ends its page.
   pub(crate) key: bool,
+  /// VP8: no page may end on it — an invisible frame its run's second,
+  /// third or fourth — and the frame after it ends on its page.
+  pub(crate) unended: bool,
+  /// VP8: it is a frame shown that ends on the page of such a frame.
+  pub(crate) after_run: bool,
 }
 
 /// The longest Theora or VP8 frame after a gap: it ends on the page the
@@ -700,7 +739,7 @@ pub const GAP_FRAME_BYTES_MAX: usize = (SEGMENTS_MAX - 2) * SEGMENT_BYTES + SEGM
 /// Where a Theora or VP8 packet of `len` bytes lies, by the packet before
 /// it — `None` before the stream's first — whether it is a key frame, and
 /// whether it is a frame shown after a gap (see
-/// [`theora`](self::theora#the-page)).
+/// [`theora`](self::theora#the-page) and [`vp8`](self::vp8#the-page)).
 pub(crate) const fn frame_placement(
   before: Option<Before>,
   key: bool,
@@ -718,12 +757,23 @@ pub(crate) const fn frame_placement(
     if before.gap {
       return Err(PacketRefusal::GapAfterGap { pts });
     }
+    if before.after_run {
+      return Err(PacketRefusal::Vp8GapAfterRun { pts });
+    }
     if len > GAP_FRAME_BYTES_MAX {
       return Err(PacketRefusal::GapFrameTooLarge {
         pts,
         bytes: len,
         most: GAP_FRAME_BYTES_MAX,
       });
+    }
+    return Ok(Placement::WithPrevious);
+  }
+  if before.unended {
+    // A key frame has its page to itself: the page before it would end
+    // on the frame before it.
+    if key {
+      return Err(PacketRefusal::Vp8KeyInRun { pts });
     }
     return Ok(Placement::WithPrevious);
   }

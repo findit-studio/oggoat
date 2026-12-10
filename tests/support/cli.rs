@@ -421,6 +421,39 @@ impl Tools {
       .join("\n");
     (frames, String::from_utf8_lossy(&output.stderr).into_owned())
   }
+
+  /// FFmpeg's own Ogg of the packets FFmpeg's demuxer reads of `path`,
+  /// copied and written with a page ended at every packet where time has
+  /// passed (`-page_duration 1`), and what FFmpeg complained of.
+  pub fn remux_each(&self, path: &Path) -> (Vec<u8>, String) {
+    let to = path.with_extension("ffmpeg_each.ogg");
+    let output = Command::new(&self.ffmpeg)
+      .args(["-v", "warning", "-y", "-i"])
+      .arg(path)
+      .args([
+        "-map",
+        "0",
+        "-c",
+        "copy",
+        "-page_duration",
+        "1",
+        "-f",
+        "ogg",
+      ])
+      .arg(&to)
+      .output()
+      .expect("ffmpeg runs");
+    assert!(
+      output.status.success(),
+      "ffmpeg could not copy {}: {}",
+      path.display(),
+      String::from_utf8_lossy(&output.stderr)
+    );
+    (
+      std::fs::read(&to).expect("FFmpeg's file"),
+      String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+  }
 }
 
 /// One encoder run's packets.

@@ -122,7 +122,9 @@
 //!   headers are the STREAMINFO block and the comment.
 //! - **The times an invisible VP8 frame states**
 //!   ([`Uncarried::InvisibleFrameTimes`]). Such a frame is counted with
-//!   the frame shown after it, whatever it states ([`vp8`]).
+//!   the frame shown after it, whatever it states ([`vp8`]) — and a track
+//!   that ends on a run of them, from its second, ends where that frame
+//!   would.
 //! - **A video frame's duration other than a tick**
 //!   ([`Uncarried::FrameDurations`]). A frame is counted where it is
 //!   presented, and shown until the next one; no page states how long the
@@ -546,8 +548,10 @@ pub enum Uncarried {
   },
   /// The times a VP8 track's invisible frames state: such a frame is
   /// counted with the frame shown after it, and its own presentation time
-  /// and duration are not read ([`vp8`]). Reported once a track, at the
-  /// first such frame written.
+  /// and duration are not read ([`vp8`]). A track that ends on a run's
+  /// second invisible frame or later is read to end where the frame shown
+  /// after the run would, a tick past its last frame shown. Reported once
+  /// a track, at the first such frame written.
   InvisibleFrameTimes {
     /// The track.
     track: usize,
@@ -758,6 +762,18 @@ impl Timeline {
       Self::Flac(_) => false,
     }
   }
+
+  /// Whether the track's last packet is one no page may end on, which
+  /// leaves on a page of its own with the packets it ends on one page
+  /// with: a VP8 track's invisible frame, its run's second or later (see
+  /// [`vp8`](crate::mapping::vp8#the-page)). FFmpeg's reader would time
+  /// the frames shown before it on that page a tick late.
+  const fn ends_unended(&self) -> bool {
+    match self {
+      Self::Vp8(timeline) => timeline.ends_unended(),
+      _ => false,
+    }
+  }
 }
 
 /// One track's state.
@@ -773,6 +789,10 @@ struct Stream {
   page_start: i64,
   /// The time the last packet began at.
   last_start: i64,
+  /// The time the packets that end on one page with the last begin at:
+  /// the last packet's, or — where it was placed with the packet before
+  /// it — that one's.
+  chain_start: i64,
   /// The time the packet before the last began at, where there was one:
   /// of video, no later than the end of all a page held hands out
   /// without its last frame.
@@ -799,7 +819,13 @@ impl Stream {
   fn last_pages(&self) -> u64 {
     let first_page_held = self.pages.counts().pages == self.data_from;
     if self.end.is_some() && self.pages.holds() && self.timeline.ends_apart(first_page_held) {
-      2
+      // And the page held before the packets the last ends on one page
+      // with, where it leaves apart from them.
+      if self.timeline.ends_unended() && self.pages.leaves_before_last() {
+        3
+      } else {
+        2
+      }
     } else {
       1
     }
@@ -964,6 +990,7 @@ impl Muxer {
         header_count,
         page_start: 0,
         last_start: 0,
+        chain_start: 0,
         previous_start: None,
         end: None,
         data_from: 0,
@@ -1100,9 +1127,10 @@ impl Muxer {
       .place(&packet)
       .map_err(|refusal| MuxRefusal::Packet { track, refusal })?;
     let len = packet.data().len();
-    let page_start = if placed.placement == Placement::WithPrevious {
-      // The page begins with the packet before it.
-      stream.last_start
+    let joins = placed.placement == Placement::WithPrevious;
+    let page_start = if joins {
+      // The page begins with the packets before it that it joins.
+      stream.chain_start
     } else if stream.pages.begins_page(len, placed.placement) {
       placed.start
     } else {
@@ -1129,6 +1157,9 @@ impl Muxer {
     stream.page_start = page_start;
     stream.previous_start = stream.end.map(|_| stream.last_start);
     stream.last_start = placed.start;
+    if !joins {
+      stream.chain_start = placed.start;
+    }
     stream.end = Some(placed.end);
     stream.cut = placed.ends;
     let at = stream.rate.nanos(placed.start);
@@ -1470,13 +1501,22 @@ impl Muxer {
     }
   }
 
-  /// Ends `track` a page at a time: the page held, where its last packet
-  /// leaves apart from the last page, then the last page.
+  /// Ends `track` a page at a time: the page held before the packets its
+  /// last packet ends on one page with, where they leave apart from it;
+  /// the page held, where its last packet leaves apart from the last
+  /// page; then the last page.
   fn next_end(&mut self, track: usize, stage: &mut EndStage) -> Result<Option<Handed>, Cut> {
     loop {
       let stream = &mut self.streams[track];
       match stage {
         EndStage::Start => {
+          *stage = EndStage::Held;
+          if stream.last_pages() == 3 {
+            stream.pages.seal_before_last().map_err(|_| Cut)?;
+            return Ok(Some(Handed::Held));
+          }
+        }
+        EndStage::Held => {
           *stage = EndStage::Last;
           if stream.last_pages() == 2 {
             stream.pages.seal_held().map_err(|_| Cut)?;
@@ -1513,15 +1553,15 @@ impl Muxer {
 
   /// Hands out what `track`'s page held may leave without the packets
   /// after it: all of it, or — of video, whose frame after a gap shares a
-  /// page with the frame before it — all but its last packet. Answers
-  /// whether a page was.
+  /// page with the frame before it — all but its last packet and those it
+  /// ends on one page with. Answers whether a page was.
   fn release(&mut self, track: usize) -> Result<bool, Cut> {
     let stream = &mut self.streams[track];
     if stream.timeline.is_video() {
       let released = stream.pages.seal_before_last().map_err(|_| Cut)?;
       if released {
-        // The frame carried begins the next page, and its span.
-        stream.page_start = stream.last_start;
+        // The frames carried begin the next page, and its span.
+        stream.page_start = stream.chain_start;
       }
       Ok(released)
     } else {
@@ -1559,8 +1599,11 @@ impl Muxer {
 /// How far a track's end has come.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EndStage {
-  /// The page held is to leave, where the last packet leaves apart.
+  /// The page held before the packets the last ends on one page with is
+  /// to leave, where they leave apart from it.
   Start,
+  /// The page held is to leave, where the last packet leaves apart.
+  Held,
   /// The last page is to leave.
   Last,
   /// The track has ended.

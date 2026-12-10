@@ -178,12 +178,14 @@ pub enum Placement {
   Alone,
   /// It begins a fresh page, which the packets after it may share.
   Opening,
-  /// It shares a page with the packet laid before it, which begins that
-  /// page: the page held is ended before that packet — or before its
-  /// last lacing value, where the two do not fit a page together — and
-  /// the packet is carried to the next page with this one. Refused where
-  /// no packet is held to carry ([`PageRefusal::NoPacketToJoin`]) or
-  /// the two do not fit ([`PageRefusal::JoinTooLarge`]).
+  /// It shares a page with the packet laid before it — and with every
+  /// packet that one shares a page with so, back to the first not placed
+  /// so, which begins that page: the page held is ended before that
+  /// first packet — or before its last lacing value, where they do not
+  /// fit a page together — and the packets are carried to the next page
+  /// with this one. Refused where no packet is held to carry
+  /// ([`PageRefusal::NoPacketToJoin`]) or they do not fit
+  /// ([`PageRefusal::JoinTooLarge`]).
   WithPrevious,
 }
 
@@ -225,19 +227,18 @@ pub enum PageRefusal {
   /// stream's first, which has its page to itself.
   #[error("no packet is held for this one to share a page with")]
   NoPacketToJoin,
-  /// A packet placed with the one before it, where that one was placed
-  /// with the packet before it too: the page cannot begin with both.
-  #[error("a packet is placed with the one before it, which was placed with the one before that")]
-  JoinAfterJoin,
   /// A packet placed with the one before it does not fit a page beside
-  /// that packet's last lacing value.
+  /// that packet's last lacing value — or, where that one was placed
+  /// with the packets before it, beside the last lacing value of the
+  /// first of them and the whole of the others.
   #[error(
-    "a packet of {bytes} bytes does not fit a page beside the packet before it: {most} at most"
+    "a packet of {bytes} bytes does not fit a page beside the packets before it: {most} at most"
   )]
   JoinTooLarge {
     /// The packet's bytes.
     bytes: usize,
-    /// The most that fits.
+    /// The most that fits: zero where the packets before it leave the
+    /// page no lacing value, and none fits.
     most: usize,
   },
   /// The stream has ended ([`LogicalStream::finish`]).
@@ -504,12 +505,12 @@ pub struct LogicalStream<B> {
   position: Option<GranulePosition>,
   /// The position a page states where no packet ends on it.
   unended: u64,
-  /// Where the last packet's part on the open page begins.
-  part: Part,
   /// What the page being handed out leaves to the next.
   carry: Option<Carry>,
-  /// Whether the last packet laid was placed with the one before it.
-  joined: bool,
+  /// Where the packets that end on one page with the last begin on the
+  /// open page: the last packet's part, or — where it was placed with the
+  /// packet before it — where that one's begin.
+  chain: Part,
   /// Whether the open page begins inside a packet.
   continued: bool,
   /// Whether the open page is closed: nothing more is laid into it.
@@ -542,13 +543,12 @@ impl<B: PageBuffer> LogicalStream<B> {
       filled: 0,
       position: None,
       unended: NO_POSITION,
-      part: Part {
+      carry: None,
+      chain: Part {
         segment: 0,
         byte: 0,
         before: None,
       },
-      carry: None,
-      joined: false,
       continued: false,
       closed: false,
       handed: false,
@@ -681,13 +681,16 @@ impl<B: PageBuffer> LogicalStream<B> {
       if open.segments == 0 || self.sequence == 0 {
         return Err(PageRefusal::NoPacketToJoin);
       }
-      if self.joined {
-        return Err(PageRefusal::JoinAfterJoin);
-      }
       if self.split_for(len).is_none() {
-        let last = usize::from(self.header[open.end - 1]);
-        let most =
-          ((SEGMENTS_MAX - 2) * SEGMENT_BYTES + SEGMENT_BYTES - 1).min(self.capacity - last);
+        // What is carried at the least: the first packet's last lacing
+        // value, and the others whole.
+        let (segment, byte) = self.chain_tail(&open);
+        let free = SEGMENTS_MAX - (open.segments - segment);
+        let most = match free {
+          0 => 0,
+          free => (free - 1) * SEGMENT_BYTES + SEGMENT_BYTES - 1,
+        };
+        let most = most.min(self.capacity - (open.filled - byte));
         return Err(PageRefusal::JoinTooLarge { bytes: len, most });
       }
     }
@@ -720,26 +723,41 @@ impl<B: PageBuffer> LogicalStream<B> {
   }
 
   /// Where the open page is split for a packet of `len` bytes to lie
-  /// beside the packet before it: the lacing value and the byte the part
-  /// carried to the next page begins at — the whole of that packet on
-  /// the page where the two fit, or else its last lacing value — or
-  /// `None` where neither fits.
+  /// beside the packets before it that end on one page with the last
+  /// (`chain`): the lacing value and the byte the part carried
+  /// to the next page begins at — the whole of the first of them on the
+  /// page where they fit, or else its last lacing value — or `None` where
+  /// neither fits.
   fn split_for(&self, len: usize) -> Option<(usize, usize)> {
     let open = self.open();
     if open.segments == 0 {
       return None;
     }
-    let fits = |segments: usize, bytes: usize| {
-      len / SEGMENT_BYTES < SEGMENTS_MAX - segments && len <= self.capacity - bytes
+    let fits = |segment: usize, byte: usize| {
+      len / SEGMENT_BYTES < SEGMENTS_MAX - (open.segments - segment)
+        && len <= self.capacity - (open.filled - byte)
     };
-    if fits(
-      open.segments - open.part.segment,
-      open.filled - open.part.byte,
-    ) {
-      return Some((open.part.segment, open.part.byte));
+    if fits(open.chain.segment, open.chain.byte) {
+      return Some((open.chain.segment, open.chain.byte));
     }
-    let last = usize::from(self.header[open.end - 1]);
-    fits(1, last).then_some((open.segments - 1, open.filled - last))
+    let (segment, byte) = self.chain_tail(&open);
+    fits(segment, byte).then_some((segment, byte))
+  }
+
+  /// The last lacing value of the first packet that ends on one page
+  /// with the last, on the open page, and the byte its part there
+  /// begins at: each lacing value before it is a whole segment.
+  fn chain_tail(&self, open: &Open) -> (usize, usize) {
+    let mut segment = open.chain.segment;
+    // Every packet on the page is whole by now: one of its lacing values
+    // ends it.
+    while segment + 1 < open.segments
+      && usize::from(self.header[open.base + segment]) == SEGMENT_BYTES
+    {
+      segment += 1;
+    }
+    let byte = open.chain.byte + (segment - open.chain.segment) * SEGMENT_BYTES;
+    (segment, byte)
   }
 
   /// Whether nothing was ever laid: the next packet is the stream's first.
@@ -762,8 +780,8 @@ impl<B: PageBuffer> LogicalStream<B> {
       return Open {
         segments: self.segments,
         filled: self.filled,
-        part: self.part,
-        end: HEADER_BYTES + self.segments,
+        chain: self.chain,
+        base: HEADER_BYTES,
         closed: self.closed,
       };
     }
@@ -774,12 +792,12 @@ impl<B: PageBuffer> LogicalStream<B> {
     Open {
       segments: segments - segment,
       filled: filled - byte,
-      part: Part {
+      chain: Part {
         segment: 0,
         byte: 0,
         before: None,
       },
-      end: HEADER_BYTES + segments,
+      base: HEADER_BYTES + segment,
       closed: false,
     }
   }
@@ -796,9 +814,9 @@ impl<B: PageBuffer> LogicalStream<B> {
           if laying.placement == Placement::WithPrevious {
             // From here it lies as any packet that shares its page.
             laying.placement = Placement::Shared;
-            // [`Self::begin`] judged that the two fit: where the packet
-            // before it begins the page, the page stays open, closed or
-            // not, and this one ends on it.
+            // [`Self::begin`] judged that they fit: where the packets
+            // before it that it joins begin the page, the page stays
+            // open, closed or not, and this one ends on it.
             if let Some((segment, byte)) = self.split_for(rest.len())
               && segment > 0
             {
@@ -813,11 +831,13 @@ impl<B: PageBuffer> LogicalStream<B> {
               return Some(Handed::Held);
             }
           }
-          self.part = Part {
-            segment: self.segments,
-            byte: self.filled,
-            before: self.position,
-          };
+          if !laying.joins {
+            self.chain = Part {
+              segment: self.segments,
+              byte: self.filled,
+              before: self.position,
+            };
+          }
           laying.step = Step::Lay;
         }
         Step::Lay => {
@@ -864,7 +884,6 @@ impl<B: PageBuffer> LogicalStream<B> {
           self.position = Some(laying.position);
           self.last = laying.position;
           self.counts.packets += 1;
-          self.joined = laying.joins;
           self.closed = matches!(laying.placement, Placement::Closing | Placement::Alone)
             || self.segments == SEGMENTS_MAX
             || self.filled >= self.target;
@@ -926,20 +945,29 @@ impl<B: PageBuffer> LogicalStream<B> {
   }
 
   /// Makes ready to hand out what the open page holds before the last
-  /// packet's part on it, which is carried to the next page, and answers
-  /// whether anything was ([`Self::held`] is it): a page the packet after
-  /// may still be laid beside ([`Placement::WithPrevious`]) leaves all
-  /// but that packet. A packet placed with the one before it keeps that
-  /// one, which begins the page: nothing is handed out.
+  /// packet's part on it — and before the packets that end on one page
+  /// with it ([`Placement::WithPrevious`]) — which are carried to the next
+  /// page, and answers whether anything was ([`Self::held`] is it): a page
+  /// the packet after may still be laid beside leaves all but those.
+  /// Where they begin the page, nothing is handed out.
   #[cfg(feature = "alloc")]
   pub(crate) fn seal_before_last(&mut self) -> Result<bool, PageRefusal> {
     self.live()?;
     self.turn();
-    if self.segments == 0 || self.part.segment == 0 || self.joined {
+    if self.segments == 0 || self.chain.segment == 0 {
       return Ok(false);
     }
-    self.seal_split(self.part.segment, self.part.byte);
+    self.seal_split(self.chain.segment, self.chain.byte);
     Ok(true)
+  }
+
+  /// Whether [`Self::seal_before_last`] hands out a page: the open page
+  /// holds something before the packets that end on one page with the
+  /// last.
+  #[cfg(feature = "alloc")]
+  pub(crate) const fn leaves_before_last(&self) -> bool {
+    let open = self.open();
+    open.segments > 0 && open.chain.segment > 0
   }
 
   /// Ends the stream, and makes its last page ready to hand out
@@ -976,7 +1004,7 @@ impl<B: PageBuffer> LogicalStream<B> {
       self.segments = 0;
       self.filled = 0;
       self.position = None;
-      self.part = Part {
+      self.chain = Part {
         segment: 0,
         byte: 0,
         before: None,
@@ -989,19 +1017,21 @@ impl<B: PageBuffer> LogicalStream<B> {
         self.buffer.bytes().copy_within(carry.byte..carry.filled, 0);
         self.segments = carry.segments - carry.segment;
         self.filled = carry.filled - carry.byte;
-        // The packet carried is the last laid, and it ends on this page.
+        // The packets carried are the last laid, and they end on this
+        // page.
         self.position = Some(self.last);
       }
     }
   }
 
   /// Makes what the open page holds before lacing value `segment` and
-  /// byte `byte` ready to hand out, and leaves the rest — the last
-  /// packet's part, or the end of it — to the next page.
+  /// byte `byte` ready to hand out, and leaves the rest — the packets
+  /// that end on one page with the last (`chain`), or the end of
+  /// the first of them and the others — to the next page.
   fn seal_split(&mut self, segment: usize, byte: usize) {
-    // Where the split falls inside the packet, the next page begins
+    // Where the split falls inside the first packet, the next page begins
     // inside it.
-    let inside = segment > self.part.segment;
+    let inside = segment > self.chain.segment;
     self.carry = Some(Carry {
       segment,
       byte,
@@ -1010,8 +1040,9 @@ impl<B: PageBuffer> LogicalStream<B> {
     });
     self.segments = segment;
     self.filled = byte;
-    // The last packet the page ends is the one before the packet carried.
-    self.position = self.part.before;
+    // The last packet the page ends is the one before the packets
+    // carried.
+    self.position = self.chain.before;
     self.seal(0, inside);
   }
 
@@ -1083,9 +1114,9 @@ impl<B> fmt::Debug for LogicalStream<B> {
   }
 }
 
-/// Where the last packet's part on the open page begins: its first
-/// lacing value and byte, and the position of the packet the page ends
-/// before it, `None` where none.
+/// Where a packet's part on the open page begins: its first lacing value
+/// and byte, and the position of the packet the page ends before it,
+/// `None` where none.
 #[derive(Debug, Clone, Copy)]
 struct Part {
   segment: usize,
@@ -1100,15 +1131,15 @@ struct Open {
   segments: usize,
   /// Its body bytes.
   filled: usize,
-  /// Where the last packet's part on it begins.
-  part: Part,
-  /// Where in the header its lacing values end.
-  end: usize,
+  /// Where the packets on it that end on one page with the last begin.
+  chain: Part,
+  /// Where in the header its lacing values begin.
+  base: usize,
   /// Whether it is closed: the next packet begins a fresh page.
   closed: bool,
 }
 
-/// What a page split before its last packet leaves to the next: the
+/// What a page split before its last packets leaves to the next: the
 /// lacing values and the bytes from where it was split to where the page
 /// held ended.
 #[derive(Debug, Clone, Copy)]

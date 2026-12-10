@@ -286,6 +286,8 @@ impl Timeline {
             first: self.last.is_none(),
             gap,
             key,
+            unended: false,
+            after_run: false,
           },
         )),
         ..*self

@@ -231,10 +231,10 @@ fn a_muxers_memory_is_asked_for_once_at_open() {
   assert_eq!(asked.reallocations, 0);
   // The page buffers, the header packets — the setup headers' 3000 bytes
   // twice, and what else the mappings open with — the table and the
-  // report.
+  // report: some kilobytes of each track's state.
   let buffers = tracks.len() * BODY_BYTES_MAX;
   assert!(
-    (buffers + 6000..buffers + 6000 + 4096).contains(&asked.bytes),
+    (buffers + 6000..buffers + 6000 + 6144).contains(&asked.bytes),
     "{} bytes",
     asked.bytes
   );

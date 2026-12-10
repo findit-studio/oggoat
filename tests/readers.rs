@@ -1402,6 +1402,164 @@ fn vp8_fields(position: u64) -> (u64, u64, u64) {
   )
 }
 
+/// **A run of invisible VP8 frames is counted as FFmpeg's writer counts
+/// it, and read at its times**: libvpx's alternate references, each
+/// given one to four times in a row, the stream whole or ended on the
+/// first run. Packet for packet where both end a page, the positions are
+/// those FFmpeg's own writer gives the same packets — the frames, the
+/// count of the run at bit 30, 0 to 3, and the distance — and this
+/// writer ends no page on a run's second frame or later, which FFmpeg's
+/// reader would read a tick late (`vp8_gptopts`), but the track's last.
+/// FFmpeg's demuxer reads every frame shown at the time its encoder
+/// stated, and every invisible frame at the time of the frame shown
+/// after it; a track ended on a run's second frame or later ends, as
+/// FFmpeg reads it, where the frame shown after the run would, a tick
+/// past its last frame shown — its invisible frames' times reported as
+/// not carried.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn vp8_runs_are_counted_as_ffmpegs_writer_counts_them() {
+  let law = "vp8_runs_are_counted_as_ffmpegs_writer_counts_them";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["libvpx"]) {
+    return;
+  }
+  let encoded = tools.encode_two_pass(
+    PICTURES_LONG,
+    &[
+      "-c:v",
+      "libvpx",
+      "-b:v",
+      "100k",
+      "-g",
+      "30",
+      "-auto-alt-ref",
+      "1",
+      "-lag-in-frames",
+      "16",
+    ],
+  );
+  let shown = |packet: &EncodedPacket| packet.data[0] & 0x10 != 0;
+  let first = encoded
+    .packets
+    .iter()
+    .position(|packet| !shown(packet))
+    .expect("an alternate reference");
+  for run in 1..=4 {
+    let mut packets = Vec::new();
+    for packet in &encoded.packets {
+      let times = if shown(packet) { 1 } else { run };
+      packets.extend(std::iter::repeat_n(packet.clone(), times));
+    }
+    for end in [packets.len(), first + run] {
+      let context = format!("runs of {run}, ended at {end}");
+      let stream = Encoded {
+        streams: encoded.streams.clone(),
+        packets: packets[..end].to_vec(),
+        ffmpeg_ogg: encoded.ffmpeg_ogg.clone(),
+        dir: tempfile::tempdir().expect("a directory"),
+      };
+      let packets = &stream.packets;
+      // The run each frame is of — zero of a frame shown — counted from
+      // one.
+      let mut nth_in_run = Vec::with_capacity(packets.len());
+      for packet in packets {
+        let before = nth_in_run.last().copied().unwrap_or(0);
+        nth_in_run.push(if shown(packet) { 0 } else { before + 1 });
+      }
+
+      // The positions beside FFmpeg's own, wherever both end a page.
+      let (each, report) = mux_reported(
+        &stream,
+        Comment::new(),
+        Options::new().with_page_bytes(1),
+        true,
+      );
+      assert_eq!(
+        report.uncarried(),
+        [Uncarried::InvisibleFrameTimes { track: 0 }],
+        "{context}"
+      );
+      let path = stream.dir.path().join("each.ogg");
+      std::fs::write(&path, &each).expect("the file");
+      let (theirs, complaints) = tools.remux_each(&path);
+      assert_eq!(complaints, "", "{context}");
+      let ours = &read_back(&each)[0].packets[2..];
+      let theirs = &support::streams(&support::pages(&theirs))[0].packets[2..];
+      assert_eq!(ours.len(), packets.len(), "{context}");
+      assert_eq!(theirs.len(), packets.len(), "{context}");
+      let last = packets.len() - 1;
+      let mut compared = [0; 5];
+      for (number, (ours, theirs)) in ours.iter().zip(theirs).enumerate() {
+        assert_eq!(ours.data, theirs.data, "{context}: packet {number}");
+        let nth = nth_in_run[number];
+        // No page ends on a run's second frame or later but the last.
+        assert_eq!(
+          ours.ends_page,
+          nth < 2 || number == last,
+          "{context}: packet {number}"
+        );
+        if ours.ends_page && theirs.ends_page {
+          // FFmpeg's demuxer reads a track's last frame, where it is a
+          // run's third or later — after the first on the run's last
+          // page — a tick past the frame shown before the run (see
+          // below), and its writer counts it from there.
+          let (frames, count, distance) = vp8_fields(theirs.granule);
+          let late = number == last && nth > 2;
+          assert_eq!(
+            vp8_fields(ours.granule),
+            (frames - u64::from(late), count, distance),
+            "{context}: packet {number}"
+          );
+          let (_, count, _) = vp8_fields(ours.granule);
+          assert_eq!(
+            count,
+            if nth == 0 { 3 } else { nth - 1 },
+            "{context}: packet {number}"
+          );
+          compared[nth as usize] += 1;
+        }
+      }
+      // Every run's first frame, and the last packet, are compared.
+      assert!(compared[1] > 0, "{context}: {compared:?}");
+      if end < packets.len() || nth_in_run[last] > 0 {
+        assert!(compared[nth_in_run[last] as usize] > 0, "{context}");
+      }
+
+      // FFmpeg's demuxer, of the file written with the default pages.
+      let (ours, _) = mux_reported(&stream, Comment::new(), Options::default(), true);
+      let path = stream.dir.path().join("oggoat.ogg");
+      std::fs::write(&path, &ours).expect("the file");
+      let probed = tools.probe(&path);
+      assert_eq!(probed.complaints, "", "{context}");
+      let read = probed.packets_of(0);
+      assert_eq!(read.len(), packets.len(), "{context}");
+      let shown_frames = packets.iter().filter(|packet| shown(packet)).count() as i64;
+      let mut frames = 0;
+      for (number, (read, written)) in read.iter().zip(packets).enumerate() {
+        assert_eq!(read.data, written.data, "{context}: packet {number}");
+        if shown(written) {
+          assert_eq!(read.pts, Some(written.pts), "{context}: packet {number}");
+          assert_eq!(read.pts, Some(frames), "{context}: packet {number}");
+          frames += 1;
+        } else if number + nth_in_run.len() > 0 && frames < shown_frames {
+          // At the time of the frame shown after it.
+          assert_eq!(read.pts, Some(frames), "{context}: packet {number}");
+        }
+      }
+      let duration = described(&probed, 0)
+        .get("duration_ts")
+        .and_then(|duration| duration.parse::<i64>().ok());
+      let ends_in_run = nth_in_run[last] > 1;
+      assert_eq!(
+        duration,
+        Some(shown_frames + i64::from(ends_in_run)),
+        "{context}"
+      );
+    }
+  }
+}
+
 /// The decoded frames `framecrc` printed: the time and the checksum of
 /// each.
 fn decoded_frames(frames: &str) -> Vec<(i64, String)> {
