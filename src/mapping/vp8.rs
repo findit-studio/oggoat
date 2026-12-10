@@ -385,15 +385,12 @@ impl Timeline {
             // page before — unless that page states a time of zero, which
             // it takes for none, and times the page back from its own
             // position, as it does the stream's first. No page ends
-            // before a frame that ends on the page of the one before it:
-            // a frame after a gap after it begins its page among the
-            // invisible frames of a run, whose times are not read, or is
-            // refused (`Vp8GapAfterRun`).
-            first: match self.last {
-              Some(_) if joins => false,
-              Some((last, _)) => reads_zero(last),
-              None => true,
-            },
+            // before a frame that ends on the page of the one before it,
+            // and none is read so: that one is a run's, of a count and of
+            // frames past zero. A frame after a gap after it begins its
+            // page among the invisible frames of the run, whose times are
+            // not read, or is refused (`Vp8GapAfterRun`).
+            first: self.last.is_none_or(|(last, _)| reads_zero(last)),
             gap,
             key,
             unended,
