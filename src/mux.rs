@@ -52,15 +52,21 @@
 //! FFmpeg's writer (`oggenc.c` 93–94), or a second where it sets none —
 //! is handed out before that packet's pages. So packets written in the
 //! order of their times give pages in that order as far as one page's
-//! span, whichever tracks stop taking packets, and the muxer holds no
-//! page back but each track's open one: nothing queues, and nothing grows
-//! with the stream. A video track's frame after a gap shares its page
-//! with the frame before it (see [`theora`](crate::mapping::theora#the-page)), so
-//! of video all but the last frame leaves so, and the last stays until
-//! the track has a packet after it or ends: **a caller ends a video track
-//! when its frames end** ([`Muxer::end_track`]), and the frames of the
-//! other tracks keep their order with it. A page holds
-//! [`Options::with_page_bytes`] at most where that is set.
+//! span, and the muxer holds no page back but each track's open one:
+//! nothing queues, and nothing grows with the stream. Two pages of a
+//! track wait for its end, whatever the other tracks do: a video track's
+//! last frame — a frame after a gap shares its page with the frame before
+//! it (see [`theora`](crate::mapping::theora#the-page)), so of video all
+//! but the last frame leaves so, and the last stays until the track has
+//! a packet after it or ends — and every track's last page, which states
+//! where the track ends. So **a caller ends each track when its packets
+//! end** ([`Muxer::end_track`]), and its last pages keep their order
+//! with the other tracks'. A track ended later — by [`Muxer::finish`],
+//! after the others have gone on — has them lie a page's span or more
+//! after pages whose times are later, and the report says so
+//! ([`Uncarried::PagesLate`]): every reader still reads every packet at
+//! its time. A page holds [`Options::with_page_bytes`] at most where that
+//! is set.
 //!
 //! [`Muxer::finish`] ends every track that [`Muxer::end_track`] has not,
 //! in the order of their last packets' times. A track ends on the page of
@@ -114,9 +120,16 @@
 //! - **The times an invisible VP8 frame states**
 //!   ([`Uncarried::InvisibleFrameTimes`]). Such a frame is counted with
 //!   the frame shown after it, whatever it states ([`vp8`]).
+//! - **A video frame's duration other than a tick**
+//!   ([`Uncarried::FrameDurations`]). A frame is counted where it is
+//!   presented, and shown until the next one; no page states how long the
+//!   last one lasts.
 //! - **A track that ends with no packet** ([`Uncarried::NoPackets`]): its
 //!   header pages and its last page are written, and they are a stream no
 //!   reader plays; the file's other streams are read as written.
+//! - **The order of a track's last pages** ([`Uncarried::PagesLate`]),
+//!   where the track is ended a page's span or more after its packets end
+//!   (see [the order of the pages](self#the-order-of-the-pages)).
 //!
 //! Two things are the format's own, of every packet of every stream, and
 //! are not reported track by track. **A packet's presentation time,
@@ -227,7 +240,8 @@ impl Codec<'_> {
       })
     };
     match self {
-      // A track that ends with no packet.
+      // A track that ends with no packet, or one whose pages leave late:
+      // only a track with a packet has a time to be late by.
       Self::Opus(_) => (None, 1),
       Self::Vorbis(headers) => (comment(headers.encoder_comment()), 1),
       // And the frames' durations.
@@ -284,10 +298,11 @@ impl Frame {
 
 /// A track of the table a muxer is opened with: one logical stream.
 ///
-/// A track's place in the table is its place in the output: the streams'
-/// first pages are written in the table's order, and a reader numbers the
-/// streams by them. Where video is muxed with audio, the video track goes
-/// first ([the module](self), on the order of the pages).
+/// A track's place in the table is its number in every call. The
+/// streams' first pages are written in the table's order, but a Theora
+/// track's first, and a reader numbers the streams by them
+/// ([`Muxer::reader_index`]; [the module](self), on the order of the
+/// pages).
 ///
 /// The track's packets state their times in the clock of its codec
 /// ([`Codec::tick_rate`]), which is the stream's and not the encoder's:
@@ -555,6 +570,21 @@ pub enum Uncarried {
     /// The track.
     track: usize,
   },
+  /// A track's pages that lie a page's span or more after a page whose
+  /// time is later — the duration [`Options::with_page_duration`] sets,
+  /// or a second where it sets none. A page of a track that has no
+  /// packet after it stays until the track ends: a video track's last
+  /// frame, and the last page of any track, which states the track's
+  /// last position. A track ended when its packets end
+  /// ([`Muxer::end_track`]) has its last pages leave in time; one that
+  /// [`Muxer::finish`] ends, after the other tracks have gone on, has
+  /// them leave late. Every reader still reads every packet at its time;
+  /// one that keeps the pages it has read until their times come keeps
+  /// that many more. Reported once a track, at the first such page.
+  PagesLate {
+    /// The track.
+    track: usize,
+  },
 }
 
 /// What a muxer's output does not hold of what it was handed: what is
@@ -664,6 +694,19 @@ impl Timeline {
     video && packet.duration().is_some_and(|duration| duration != 1)
   }
 
+  /// The time a page's position states, in the track's ticks: where the
+  /// last packet it completes ends.
+  fn ticks_through(&self, position: GranulePosition) -> i64 {
+    let position = position.get();
+    match self {
+      Self::Opus(timeline) => timeline.ticks_through(position),
+      Self::Vorbis(timeline) => timeline.ticks_through(position),
+      Self::Flac(timeline) => timeline.ticks_through(position),
+      Self::Theora(timeline) => timeline.ticks_through(position),
+      Self::Vp8(timeline) => timeline.ticks_through(position),
+    }
+  }
+
   /// Whether the track is video: its pages are timed back from their
   /// positions after their first packet, which a frame after a gap needs
   /// the packet before it to be (see [`theora`]).
@@ -715,6 +758,8 @@ struct Stream {
   times_reported: bool,
   /// Whether the report says that a frame's duration was not written.
   durations_reported: bool,
+  /// Whether the report says that a page of the track lies late.
+  late_reported: bool,
 }
 
 impl Stream {
@@ -767,6 +812,8 @@ pub struct Muxer {
   /// another track's packets, before it leaves: a page's span, or a
   /// second where no span is set.
   hold_nanos: i128,
+  /// The latest time a page of data handed out states, in nanoseconds.
+  latest: Option<i128>,
   phase: Phase,
 }
 
@@ -793,13 +840,13 @@ impl Muxer {
   /// from zero in the table's order; the header pages are read next
   /// ([`Self::headers`]).
   ///
-  /// # The table's order is a contract
+  /// # The order of the first pages
   ///
-  /// The streams' first pages are written in the order of `tracks`, and
-  /// the muxer does not reorder them: a caller that muxes video with
-  /// audio puts the video track first, as the convention has it (see
-  /// [the module](self), on the order of the pages). A table in another
-  /// order is written as it stands.
+  /// The streams' first pages are written in the order of `tracks`, but
+  /// a Theora track's first, as the Theora specification has them; the
+  /// rest keep the table's order. A reader numbers the streams by them:
+  /// [`Self::reader_index`] names the stream it reads each track as (see
+  /// [the module](self), on the order of the pages).
   ///
   /// What the table holds that no page will is in the report from the
   /// start ([`Self::report`]).
@@ -893,6 +940,7 @@ impl Muxer {
         cut: false,
         times_reported: false,
         durations_reported: false,
+        late_reported: false,
       });
     }
     debug_assert_eq!(out.at, header_bytes);
@@ -906,6 +954,7 @@ impl Muxer {
         // A duration's nanoseconds are within 94 bits.
         nanos => nanos as i128,
       },
+      latest: None,
       phase: Phase::Headers,
     })
   }
@@ -1090,6 +1139,10 @@ impl Muxer {
   /// ([`MuxRefusal::NothingWritten`]), judged first. A track that ends
   /// with no packet among others that have one is ended, and reported
   /// ([`Uncarried::NoPackets`]).
+  ///
+  /// A track is ended when its packets end: its last pages wait for its
+  /// end, and leave late where the other tracks have gone on a page's
+  /// span or more past it ([`Uncarried::PagesLate`]).
   pub fn end_track(&mut self, track: usize) -> Result<Pages<'_, 'static>, MuxRefusal> {
     self.takes_packets()?;
     let tracks = self.streams.len();
@@ -1141,17 +1194,22 @@ impl Muxer {
       .all(|(nth, stream)| stream.end.is_none() && (nth == track || stream.pages.is_ended()))
   }
 
-  /// The file's first Opus track, by the order of the first pages: the
-  /// stream opusfile reads ([`EndRefusal::OpusEmpty`]).
+  /// The file's first Opus track: the stream opusfile reads
+  /// ([`EndRefusal::OpusEmpty`]). The first pages keep the table's order
+  /// but a Theora track's, so it is the table's first Opus track.
   fn first_opus(&self) -> Option<usize> {
-    (0..self.streams.len())
-      .map(|nth| self.track_at(nth))
-      .find(|&track| matches!(self.streams[track].timeline, Timeline::Opus(_)))
+    self
+      .streams
+      .iter()
+      .position(|stream| matches!(stream.timeline, Timeline::Opus(_)))
   }
 
   /// Ends every track still open, and answers their last pages, in the
   /// order of the tracks' last packets' times. After them the muxer takes
-  /// nothing.
+  /// nothing. A track whose packets ended a page's span or more before
+  /// the other tracks' has those pages lie late, and reported
+  /// ([`Uncarried::PagesLate`]): end it when its packets end
+  /// ([`Self::end_track`]).
   ///
   /// Every open track's end is judged first, and one its mapping rules
   /// out is refused by name ([`MuxRefusal::TrackEnd`]) with nothing
@@ -1175,6 +1233,25 @@ impl Muxer {
       }
     }
     Ok(Pages::over(self, Work::Finish(None), Phase::Finished))
+  }
+
+  /// Notes the time the page `track` handed out states, where it states
+  /// one, and reports the track's pages late where that is a page's span
+  /// or more before the time of a page handed out before it
+  /// ([`Uncarried::PagesLate`]).
+  fn timed(&mut self, track: usize) {
+    let stream = &self.streams[track];
+    // A track of no packet has no time, and is reported so.
+    let (Some(position), Some(_)) = (stream.pages.handed_position(), stream.end) else {
+      return;
+    };
+    let time = stream.rate.nanos(stream.timeline.ticks_through(position));
+    let latest = self.latest.map_or(time, |latest| latest.max(time));
+    self.latest = Some(latest);
+    if time.saturating_add(self.hold_nanos) <= latest && !stream.late_reported {
+      self.streams[track].late_reported = true;
+      self.note(Uncarried::PagesLate { track });
+    }
   }
 
   /// Adds an entry to the report, within the capacity [`Self::open`]
@@ -1660,7 +1737,11 @@ impl Pages<'_, '_> {
       Work::Done => return None,
     };
     match handed {
-      Ok(Some(handed)) => return Some(handed),
+      Ok(Some((track, handed))) => {
+        // A header page states zero, before every page of data.
+        muxer.timed(track);
+        return Some((track, handed));
+      }
       // The last page was read: the muxer is whole again.
       Ok(None) => muxer.phase = self.then,
       // The stream is cut: the muxer stays failed.

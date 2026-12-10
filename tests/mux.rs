@@ -2291,110 +2291,140 @@ proptest! {
   }
 }
 
-/// The data pages of `bytes` in the order they lie, each with its track's
-/// serial number and the time its position states, in ticks of 48 kHz —
-/// the Opus tracks' clock, the pre-skip off — or of a VP8 track's frames
-/// at 25 per second, counted at 48 kHz.
-fn data_page_times(bytes: &[u8], vp8: &[u32]) -> Vec<(u32, i64)> {
-  support::pages(bytes)
+/// The tracks — by serial number — of the pages of `bytes` that lie a
+/// span of `hold` ticks or more after a page whose time is later: of
+/// every page that states a position but a header page's, each at the
+/// time its position states, in ticks of 48 kHz — the Opus tracks'
+/// clock, the pre-skip off — or of a VP8 track's frames at 25 per second,
+/// counted at 48 kHz.
+fn late_serials(bytes: &[u8], vp8: &[u32], hold: i64) -> Vec<u32> {
+  let mut late = Vec::new();
+  let mut latest: Option<i64> = None;
+  for page in support::pages(bytes) {
+    if page.granule == 0 || page.granule == u64::MAX {
+      continue;
+    }
+    let time = if vp8.contains(&page.serial) {
+      (page.granule >> 32) as i64 * 48_000 / 25
+    } else {
+      page.granule as i64 - i64::from(PRE_SKIP)
+    };
+    if latest.is_some_and(|latest| latest - time >= hold) {
+      if !late.contains(&page.serial) {
+        late.push(page.serial);
+      }
+    } else if latest.is_none_or(|latest| time > latest) {
+      latest = Some(time);
+    }
+  }
+  late.sort_unstable();
+  late
+}
+
+/// The tracks — by serial number, from 100 — that `report` says have
+/// pages late ([`Uncarried::PagesLate`]).
+fn reported_late(report: &[Uncarried]) -> Vec<u32> {
+  let mut late: Vec<u32> = report
     .iter()
-    .filter(|page| page.completed() > 0 && page.granule != 0)
-    .map(|page| {
-      let time = if vp8.contains(&page.serial) {
-        (page.granule >> 32) as i64 * 48_000 / 25
-      } else {
-        page.granule as i64 - i64::from(PRE_SKIP)
-      };
-      (page.serial, time)
+    .filter_map(|entry| match entry {
+      Uncarried::PagesLate { track } => Some(100 + *track as u32),
+      _ => None,
     })
-    .collect()
+    .collect();
+  late.sort_unstable();
+  late
 }
 
 /// **Pages lie in the order of their times, as far as a page's span,
-/// whichever tracks stop**: thirty Opus tracks written in the order of
-/// their packets' times, each stopping at its own time and the first
-/// after a second, none of them ended before the file is — and VP8 with
-/// Opus, the video stopping early. No page of data lies after a page that
-/// ends a page's span or more after it — a second by default, or the
-/// duration set — but the page of a video track's last frame, which waits
-/// for the track's end.
+/// and a track's that do not are reported**: thirty Opus tracks written
+/// in the order of their packets' times, each stopping at its own time
+/// and the first after a second — and VP8 with Opus, the video stopping
+/// early — each track ended when its packets end, or none before the
+/// file is. Where each is ended so, no page lies a page's span or more
+/// — a second by default, or the duration set — after a page whose time
+/// is later, the last page of no packet among them, and nothing is
+/// reported. Where none is, a track's last pages wait for the file's end
+/// ([`Uncarried::PagesLate`]) — the video's last frame, and the last
+/// pages of the tracks that stop first — and in every case the report
+/// names every track a page of which lies so late, and no other.
 ///
 /// Before this law a track that stopped held its last page to the end of
 /// the file: thirty tracks of Opus put a page ending at a second after
-/// pages ending at nineteen.
+/// pages ending at nineteen. And then the last pages of the tracks not
+/// ended lay up to nineteen seconds late, and nothing said so.
 #[test]
 #[cfg_attr(miri, ignore = "writes thousands of pages")]
-fn pages_lie_in_the_order_of_their_times_whichever_tracks_stop() {
+fn pages_lie_in_the_order_of_their_times_and_pages_late_are_reported() {
   let material = Material::new();
+  let packet = synth::opus_packet(1, 30);
   for page_millis in [1000u64, 0, 200] {
     let options = Options::new().with_page_duration(Duration::from_millis(page_millis));
     let hold = match page_millis {
       0 => 48_000,
       millis => millis as i64 * 48,
     };
-    // Thirty tracks of 20 ms packets, track `n` stopping after `n + 1`
-    // seconds' worth but the first, which stops after one.
-    let kinds = [Kind::Opus; 30];
-    let mut out = Vec::new();
-    let mut muxer = opened(&material, &kinds, options, &mut out);
-    let packet = synth::opus_packet(1, 30);
-    for index in 0..30 * 50 {
-      for track in 0..kinds.len() {
-        if index < (track as i64 + 1) * 50 {
+    for ended in [true, false] {
+      let context = format!("{page_millis} ms, ended {ended}");
+      // Thirty tracks of 20 ms packets, track `n` stopping after `n + 1`
+      // seconds' worth.
+      let kinds = [Kind::Opus; 30];
+      let mut out = Vec::new();
+      let mut muxer = opened(&material, &kinds, options, &mut out);
+      for index in 0..30 * 50 {
+        for track in 0..kinds.len() {
+          let last = (track as i64 + 1) * 50 - 1;
+          if index <= last {
+            let pts = index * 960 - i64::from(PRE_SKIP);
+            write(&mut muxer, track, &packet, pts, 960, &mut out);
+          }
+          if ended && index == last {
+            drain(muxer.end_track(track).expect("an end"), &mut out);
+          }
+        }
+      }
+      drain(muxer.finish().expect("an end"), &mut out);
+      read_back(&out);
+      let late = late_serials(&out, &[], hold);
+      assert_eq!(late, reported_late(muxer.report().uncarried()), "{context}");
+      if ended || page_millis > 0 {
+        assert_eq!(late.is_empty(), ended, "{context}: {late:?}");
+      }
+
+      // VP8 with Opus: the frames stop after a second, the sound goes on
+      // for five.
+      let mut out = Vec::new();
+      let mut muxer = opened(
+        &material,
+        &[Kind::Vp8, Kind::Opus, Kind::Opus],
+        options,
+        &mut out,
+      );
+      for index in 0..250i64 {
+        if index % 2 == 0 && index < 50 {
+          let frame = synth::vp8_frame(index == 0, true, index as u64, 60);
+          write(&mut muxer, 0, &frame, index / 2, 1, &mut out);
+          if ended && index == 48 {
+            drain(muxer.end_track(0).expect("an end"), &mut out);
+          }
+        }
+        for track in 1..3 {
           let pts = index * 960 - i64::from(PRE_SKIP);
           write(&mut muxer, track, &packet, pts, 960, &mut out);
         }
       }
-    }
-    drain(muxer.finish().expect("an end"), &mut out);
-    let pages = data_page_times(&out, &[]);
-    let mut latest = (0, 0);
-    for (number, &(serial, time)) in pages.iter().enumerate() {
-      assert!(
-        latest.1 - time < hold,
-        "{page_millis} ms: page {number}, of {serial}, ends at {time} after one of {} at {}",
-        latest.0,
-        latest.1
-      );
-      if time > latest.1 {
-        latest = (serial, time);
-      }
-    }
-    read_back(&out);
-
-    // VP8 with Opus: the frames stop after a second, the sound goes on
-    // for five.
-    let mut out = Vec::new();
-    let mut muxer = opened(
-      &material,
-      &[Kind::Vp8, Kind::Opus, Kind::Opus],
-      options,
-      &mut out,
-    );
-    for index in 0..250i64 {
-      if index % 2 == 0 && index < 50 {
-        let frame = synth::vp8_frame(index == 0, true, index as u64, 60);
-        write(&mut muxer, 0, &frame, index / 2, 1, &mut out);
-      }
-      for track in 1..3 {
-        let pts = index * 960 - i64::from(PRE_SKIP);
-        write(&mut muxer, track, &packet, pts, 960, &mut out);
-      }
-    }
-    drain(muxer.finish().expect("an end"), &mut out);
-    read_back(&out);
-    let pages = data_page_times(&out, &[100]);
-    // The page of the video's last frame, which waits for its end.
-    let waiting = pages.iter().rposition(|&(serial, _)| serial == 100);
-    let mut latest = 0;
-    for (number, &(serial, time)) in pages.iter().enumerate() {
-      if Some(number) != waiting {
-        assert!(
-          latest - time < hold,
-          "{page_millis} ms: page {number}, of {serial}, at {time} after {latest}"
+      drain(muxer.finish().expect("an end"), &mut out);
+      read_back(&out);
+      let late = late_serials(&out, &[100], hold);
+      assert_eq!(late, reported_late(muxer.report().uncarried()), "{context}");
+      // With no span set, the sound's pages wait to be full, and the
+      // video's last is not late beside them.
+      if ended || page_millis > 0 {
+        assert_eq!(
+          late,
+          if ended { vec![] } else { vec![100] },
+          "{context}: the video's last frame waits for its end"
         );
       }
-      latest = latest.max(time);
     }
   }
 }
@@ -2806,5 +2836,48 @@ fn a_frame_after_a_gap_is_as_long_as_a_page_holds_beside_the_one_before() {
         assert_eq!(vp8_read_times(stream), times, "{context}");
       }
     }
+  }
+}
+
+/// **A page a span late is reported, and one a tick less is not**: two
+/// VP8 tracks at 25 frames a second, pages of 200 ms — five frames. The
+/// first holds its key frame, which ends at the first tick, or that and
+/// the frame after, which ends at the second; the other writes seven
+/// frames, the last of which hands out its page of five, which ends at
+/// the sixth tick. The first track's last pages, at its end, lie five
+/// ticks — a page's span — before that page, and are reported late
+/// ([`Uncarried::PagesLate`]); or four, and are not.
+#[test]
+fn a_page_a_span_late_is_reported_and_one_a_tick_less_is_not() {
+  let material = Material::new();
+  let options = Options::new().with_page_duration(Duration::from_millis(200));
+  for frames in [1u64, 2] {
+    let mut out = Vec::new();
+    let mut muxer = opened(&material, &[Kind::Vp8, Kind::Vp8], options, &mut out);
+    for frame in 0..frames {
+      let data = synth::vp8_frame(frame == 0, true, frame, 40);
+      write(&mut muxer, 0, &data, frame as i64, 1, &mut out);
+    }
+    for frame in 0..7 {
+      let data = synth::vp8_frame(frame == 0, true, frame, 40);
+      write(&mut muxer, 1, &data, frame as i64, 1, &mut out);
+    }
+    drain(muxer.end_track(0).expect("an end"), &mut out);
+    let late = frames == 1;
+    assert_eq!(
+      muxer.report().uncarried(),
+      if late {
+        &[Uncarried::PagesLate { track: 0 }][..]
+      } else {
+        &[]
+      },
+      "{frames} frames"
+    );
+    drain(muxer.finish().expect("an end"), &mut out);
+    read_back(&out);
+    assert_eq!(
+      late_serials(&out, &[100, 101], 5 * 1920),
+      if late { vec![100] } else { vec![] }
+    );
   }
 }

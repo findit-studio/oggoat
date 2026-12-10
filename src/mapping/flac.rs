@@ -241,6 +241,12 @@ pub struct Timeline {
 }
 
 impl Timeline {
+  /// The time a page's position states, in ticks: where the last packet
+  /// it completes ends.
+  pub(crate) fn ticks_through(&self, position: u64) -> i64 {
+    i64::try_from(position).unwrap_or(i64::MAX)
+  }
+
   /// Where `packet` lies, and the timeline after it.
   pub fn place(&self, packet: &Packet<'_>) -> Result<(Self, Placed), PacketRefusal> {
     let samples = u64::from(frame_samples(packet.data()).ok_or(PacketRefusal::FlacNotAFrame)?);
@@ -582,6 +588,7 @@ pub(crate) mod tests {
         assert_eq!((placed.start, placed.end), (at, at + i64::from(samples)));
         at += i64::from(samples);
         assert_eq!(placed.position.get(), at as u64);
+        assert_eq!(timeline.ticks_through(placed.position.get()), at);
         assert_eq!(placed.placement, Placement::Shared);
         timeline = next;
       }

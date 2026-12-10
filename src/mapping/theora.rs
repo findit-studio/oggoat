@@ -213,6 +213,16 @@ pub struct Timeline {
 }
 
 impl Timeline {
+  /// The time a page's position states, in ticks: where the last frame
+  /// it completes ends — the frames it counts, past the key frame and
+  /// since it, each a tick, where a position counts a frame at its end.
+  pub(crate) fn ticks_through(&self, position: u64) -> i64 {
+    let count = (position >> self.shift).saturating_add(position & ((1 << self.shift) - 1));
+    i64::try_from(count)
+      .unwrap_or(i64::MAX)
+      .saturating_add(i64::from(!self.ends))
+  }
+
   /// Where `packet` lies, and the timeline after it.
   pub fn place(&self, packet: &Packet<'_>) -> Result<(Self, Placed), PacketRefusal> {
     let key = is_key_frame(packet.data()).ok_or(PacketRefusal::TheoraNotAFrame)?;
@@ -437,6 +447,7 @@ pub(crate) mod tests {
       assert_eq!(placed.position.get(), position, "frame {index}");
       assert_eq!(placed.placement, placement, "frame {index}");
       assert_eq!(placed.end, index as i64 + 1);
+      assert_eq!(timeline.ticks_through(position), placed.end);
       timeline = next;
     }
   }
@@ -448,10 +459,12 @@ pub(crate) mod tests {
     let timeline = timeline(0, 6);
     let (timeline, placed) = timeline.place(&Packet::new(KEY, 0, 1)).expect("the first");
     assert_eq!(placed.position.get(), 0);
-    let (_, placed) = timeline
+    assert_eq!(timeline.ticks_through(0), placed.end);
+    let (timeline, placed) = timeline
       .place(&Packet::new(INTER, 1, 1))
       .expect("the second");
     assert_eq!(placed.position.get(), 1);
+    assert_eq!(timeline.ticks_through(1), placed.end);
   }
 
   /// **A frame is counted where it is presented**: one that states no

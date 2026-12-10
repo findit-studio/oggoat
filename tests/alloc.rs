@@ -273,8 +273,14 @@ fn writing_allocates_nothing() {
   });
   assert_eq!(written, NOTHING);
 
-  // An invisible frame's times are passed over, and reported: within the
-  // room the report was opened with.
+  // The tracks' packets, a round at a time, are not in the order of their
+  // times: FLAC's frames run ahead of the others, whose pages are
+  // reported late as they leave — within the room the report was opened
+  // with. An invisible frame's times are passed over, and reported so too.
+  let late: Vec<Uncarried> = [0, 1, 3, 4]
+    .map(|track| Uncarried::PagesLate { track })
+    .into();
+  assert_eq!(muxer.report().uncarried(), late);
   let hidden = synth::vp8_frame(false, false, 8, 300);
   let ((), reported) = watch(|| {
     drain(
@@ -285,10 +291,9 @@ fn writing_allocates_nothing() {
     );
   });
   assert_eq!(reported, NOTHING);
-  assert_eq!(
-    muxer.report().uncarried(),
-    [Uncarried::InvisibleFrameTimes { track: 4 }]
-  );
+  let mut learned = late;
+  learned.push(Uncarried::InvisibleFrameTimes { track: 4 });
+  assert_eq!(muxer.report().uncarried(), learned);
 
   let ((), ended) = watch(|| {
     drain(muxer.end_track(0).expect("a last page"), &mut taken);

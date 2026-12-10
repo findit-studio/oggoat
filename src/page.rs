@@ -898,6 +898,15 @@ impl<B: PageBuffer> LogicalStream<B> {
     Ok(true)
   }
 
+  /// The position the page handed out last states, or `None` where it
+  /// states none.
+  #[cfg(feature = "alloc")]
+  pub(crate) fn handed_position(&self) -> Option<GranulePosition> {
+    let mut bytes = [0; 8];
+    bytes.copy_from_slice(&self.header[6..14]);
+    GranulePosition::new(u64::from_le_bytes(bytes))
+  }
+
   /// Whether a page is held: packets laid on a page not yet handed out —
   /// on the open page, or left to it by the page handed out.
   #[cfg(feature = "alloc")]

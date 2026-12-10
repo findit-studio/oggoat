@@ -827,7 +827,8 @@ fn an_empty_opus_track_beside_another_is_reported_or_refused() {
     .write(0, Packet::new(&first.data, first.pts, first.duration))
     .expect("a packet");
   let (bytes, report) = writer.finish_into_sink().expect("an end");
-  assert!(report.is_empty());
+  // Written after the other track's, its page leaves late: reported.
+  assert_eq!(report.uncarried(), [Uncarried::PagesLate { track: 0 }]);
   let (read, _) = probed_and_decoded("first-mended.opus", &bytes);
   assert_eq!(read.packets_of(0).len(), 1);
   assert_eq!(read.packets_of(1).len(), encoded.packets.len());
@@ -2524,14 +2525,20 @@ fn video_with_sound_in_time_order_is_read_at_the_times_offered() {
           }
         }
         let (bytes, report) = writer.finish_into_sink().expect("an end");
-        assert!(
-          report
-            .uncarried()
-            .iter()
-            .all(|entry| matches!(entry, Uncarried::EncoderComment { .. })),
-          "{context}: {:?}",
-          report.uncarried()
-        );
+        // The video, ended by the file's end, has its last pages leave
+        // late, and they are reported; the sound ends last.
+        let late = report
+          .uncarried()
+          .iter()
+          .filter(|entry| !matches!(entry, Uncarried::EncoderComment { .. }))
+          .copied()
+          .collect::<Vec<_>>();
+        let expected = if ended {
+          Vec::new()
+        } else {
+          vec![Uncarried::PagesLate { track: video }]
+        };
+        assert_eq!(late, expected, "{context}");
         let path = encoded.dir.path().join("in-order.ogg");
         std::fs::write(&path, &bytes).expect("the file");
 
