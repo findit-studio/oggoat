@@ -790,8 +790,11 @@ struct Stream {
   /// The time the last packet began at.
   last_start: i64,
   /// The time the packets that end on one page with the last begin at:
-  /// the last packet's, or — where it was placed with the packet before
-  /// it — that one's.
+  /// the first of them not placed with the packet before it, which
+  /// begins their page and its span. Where the last was placed so, this
+  /// is the packet before it's start too — a VP8 run's invisible frames
+  /// all begin where its first does — but it is kept as the page's own
+  /// start, not read off how a mapping times its runs.
   chain_start: i64,
   /// The time the packet before the last began at, where there was one:
   /// of video, no later than the end of all a page held hands out

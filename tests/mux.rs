@@ -2885,6 +2885,119 @@ fn a_page_of_video_is_handed_out_once_the_frame_before_its_last_is_a_span_old() 
   }
 }
 
+/// **A stall after a frame after a gap leaves its page whole**: VP8 and
+/// Theora with Opus, pages of 200 ms and of a second. Three frames, the
+/// third sharing the second's page; the sound up to a frame after a gap
+/// short of a span from the second, and that frame, which ends on the
+/// third's page: the page held ends before the third, which begins the
+/// next with it, and leaves. Then the sound alone, three spans of it, and
+/// nothing more of the video leaves: the page a stall would hand out
+/// holds only the frames that end on one page with the last. That page
+/// spans from the third frame, so the frame after the gap's next ends
+/// it, and the frame after that begins a page. Every frame of VP8 is
+/// read at its time.
+#[test]
+fn a_stall_after_a_frame_after_a_gap_leaves_its_page_whole() {
+  let material = Material::new();
+  let packet = synth::opus_packet(1, 30);
+  let sound_nanos = |index: i64| index * 20_000_000 - i64::from(PRE_SKIP) * 1_000_000 / 48;
+  for video in [Kind::Vp8, Kind::Theora] {
+    // A frame's length in seconds: 1/25, or 1001/30000.
+    let (num, den) = match video {
+      Kind::Vp8 => (1, 25),
+      _ => (1001, 30_000),
+    };
+    let frame_nanos = |frame: i64| frame * num * 1_000_000_000 / den;
+    for page_millis in [200i64, 1000] {
+      let context = format!("{video:?}, {page_millis} ms");
+      let page_nanos = page_millis * 1_000_000;
+      let options = Options::new().with_page_duration(Duration::from_millis(page_millis as u64));
+      let mut out = Vec::new();
+      let mut muxer = opened(&material, &[video, Kind::Opus], options, &mut out);
+      // Whether the call left a page of video.
+      let picture = |muxer: &mut Muxer, out: &mut Vec<u8>, frame: i64| {
+        let data = match video {
+          Kind::Vp8 => synth::vp8_frame(frame == 0, true, frame as u64, 60),
+          _ => synth::theora_frame(frame == 0, frame as u64, 60),
+        };
+        let from = out.len();
+        write(muxer, 0, &data, frame, 1, out);
+        support::pages(&out[from..])
+          .iter()
+          .any(|page| page.serial == 100)
+      };
+      let sound = |muxer: &mut Muxer, out: &mut Vec<u8>, index: i64| {
+        let from = out.len();
+        write(
+          muxer,
+          1,
+          &packet,
+          index * 960 - i64::from(PRE_SKIP),
+          960,
+          out,
+        );
+        support::pages(&out[from..])
+          .iter()
+          .any(|page| page.serial == 100)
+      };
+      let mut times = Vec::new();
+      for frame in 0..3 {
+        picture(&mut muxer, &mut out, frame);
+        times.push(frame);
+      }
+      // The frame after the gap: the last no sound before it has the
+      // second frame a span old.
+      let after_gap = (4..)
+        .take_while(|&frame| frame_nanos(frame) <= frame_nanos(1) + page_nanos)
+        .last()
+        .expect("a frame after a gap");
+      let mut index = 0;
+      while sound_nanos(index) < frame_nanos(after_gap) {
+        assert!(
+          !sound(&mut muxer, &mut out, index),
+          "{context}: packet of sound {index}"
+        );
+        index += 1;
+      }
+      assert!(
+        picture(&mut muxer, &mut out, after_gap),
+        "{context}: the page before the third"
+      );
+      times.push(after_gap);
+      while sound_nanos(index) < frame_nanos(after_gap) + 3 * page_nanos {
+        assert!(
+          !sound(&mut muxer, &mut out, index),
+          "{context}: packet of sound {index}"
+        );
+        index += 1;
+      }
+      for frame in after_gap + 1..after_gap + 4 {
+        picture(&mut muxer, &mut out, frame);
+        times.push(frame);
+      }
+      drain(muxer.finish().expect("an end"), &mut out);
+      let streams = read_back(&out);
+      let stream = &streams[0];
+      let frames = &stream.packets[if video == Kind::Vp8 { 2 } else { 3 }..];
+      let page = frames[2].first_page;
+      assert!(frames[2].begins_page, "{context}");
+      assert_eq!(frames[1].last_page, page - 1, "{context}");
+      let on_page: Vec<usize> = (0..frames.len())
+        .filter(|&nth| frames[nth].last_page == page)
+        .collect();
+      assert_eq!(
+        on_page,
+        [2, 3, 4],
+        "{context}: the frames the third's page holds"
+      );
+      assert!(frames[5].begins_page, "{context}");
+      if video == Kind::Vp8 {
+        assert_eq!(vp8_read_times(stream), times, "{context}");
+      }
+    }
+  }
+}
+
 /// **A frame after a gap is as long as a page holds beside the frame
 /// before it**: of VP8 and of Theora, a frame of 64 769 bytes after a gap
 /// ([`oggoat::mapping::GAP_FRAME_BYTES_MAX`]) is taken, and ends on the
