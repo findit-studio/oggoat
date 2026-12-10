@@ -708,8 +708,8 @@ fn a_run_of_invisible_vp8_frames_is_read_at_its_times() {
         assert_eq!(
           refused(&mut muxer, false, true, pts),
           named(match index.checked_sub(1).map(|last| frames[last].2) {
-            Some(0) => PacketRefusal::Vp8GapAfterRun { pts },
-            _ => PacketRefusal::GapAfterGap { pts },
+            Some(0) => PacketRefusal::Vp8GapAfterRun { pts, bridge: at },
+            _ => PacketRefusal::GapAfterGap { pts, bridge: at },
           }),
           "{options:?}, before frame {index}"
         );

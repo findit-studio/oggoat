@@ -2687,6 +2687,270 @@ fn video_is_read_at_the_times_offered() {
   }
 }
 
+/// Writes the packets of `encoded`'s one video track a tick apart from
+/// zero, `stills[n]` ticks more before its `n`th frame shown and an
+/// invisible VP8 frame at the time of the frame shown after it, with
+/// `options`, to the file `name` in the run's directory — as a caller
+/// does that, refused a frame after a gap, writes first a frame at the
+/// tick the refusal names: of Theora a packet of no bytes, which repeats
+/// the frame before it, and then the frame refused; of VP8, which has
+/// none, the encoder's frame there, the frame refused, and then its next
+/// frame after the gap. Holds that each refusal names the tick after the
+/// frame shown before it, and that the frame shown after the one refused
+/// is refused the same until a frame is written there.
+fn write_bridged(
+  encoded: &Encoded,
+  stills: &BTreeMap<usize, i64>,
+  options: Options,
+  name: &str,
+) -> Bridged {
+  let theora = encoded.streams[0].codec == "theora";
+  let shown = |data: &[u8]| theora || data[0] & 0x10 != 0;
+  let tracks = [Track::new(
+    Serial::new(serial(0)),
+    codec(&encoded.streams[0]),
+  )];
+  let mut writer = Writer::open(Vec::new(), &tracks, options).expect("a table");
+  let mut written: Vec<(Vec<u8>, i64)> = Vec::new();
+  let mut refusals = Vec::new();
+  // The tick the next frame shown is offered at, and the encoder's frames
+  // shown before it.
+  let mut at = 0;
+  let mut nth = 0;
+  let mut packets = encoded.packets.iter();
+  'packets: while let Some(packet) = packets.next() {
+    let still = stills.get(&nth).copied().unwrap_or(0);
+    if !shown(&packet.data) {
+      writer
+        .write(0, Packet::new(&packet.data, at + still, 0))
+        .unwrap_or_else(|error| panic!("{name}: an invisible frame at {at}: {error}"));
+      written.push((packet.data.clone(), at + still));
+      continue;
+    }
+    at += still;
+    nth += 1;
+    loop {
+      let refusal = match writer.write(0, Packet::new(&packet.data, at, 1)) {
+        Ok(()) => break,
+        Err(WriteError::Refused(MuxRefusal::Packet { track: 0, refusal })) => refusal,
+        Err(error) => panic!("{name}: the frame at {at}: {error}"),
+      };
+      let (bridge, named): (i64, fn(i64, i64) -> PacketRefusal) = match refusal {
+        PacketRefusal::GapAfterFirstFrame { bridge, .. } => (bridge, |pts, bridge| {
+          PacketRefusal::GapAfterFirstFrame { pts, bridge }
+        }),
+        PacketRefusal::GapAfterGap { bridge, .. } => (bridge, |pts, bridge| {
+          PacketRefusal::GapAfterGap { pts, bridge }
+        }),
+        PacketRefusal::Vp8GapAfterRun { bridge, .. } => (bridge, |pts, bridge| {
+          PacketRefusal::Vp8GapAfterRun { pts, bridge }
+        }),
+        refusal => panic!("{name}: the frame at {at}: {refusal}"),
+      };
+      let last_shown = written
+        .iter()
+        .rev()
+        .find(|(data, _)| data.is_empty() || shown(data))
+        .map(|&(_, pts)| pts);
+      assert_eq!(Some(bridge - 1), last_shown, "{name}: {refusal}");
+      assert_eq!(refusal, named(at, bridge), "{name}");
+      let next = packets
+        .clone()
+        .find(|packet| shown(&packet.data))
+        .expect("a frame after the one refused");
+      match writer.write(0, Packet::new(&next.data, at + 1, 1)) {
+        Err(WriteError::Refused(MuxRefusal::Packet { track: 0, refusal })) => {
+          assert_eq!(refusal, named(at + 1, bridge), "{name}");
+        }
+        taken => panic!("{name}: the frame after the one refused: {taken:?}"),
+      }
+      refusals.push(refusal);
+      let bridging: &[u8] = if theora { &[] } else { &packet.data };
+      writer
+        .write(0, Packet::new(bridging, bridge, 1))
+        .unwrap_or_else(|error| panic!("{name}: the frame at {bridge}: {error}"));
+      written.push((bridging.to_vec(), bridge));
+      if !theora {
+        continue 'packets;
+      }
+    }
+    written.push((packet.data.clone(), at));
+    at += 1;
+  }
+  let (bytes, _) = writer.finish_into_sink().expect("an end");
+  let path = encoded.dir.path().join(name);
+  std::fs::write(&path, bytes).expect("the file");
+  Bridged {
+    path,
+    written,
+    refusals,
+  }
+}
+
+/// What [`write_bridged`] wrote.
+struct Bridged {
+  /// The file.
+  path: std::path::PathBuf,
+  /// Each packet written, and its time.
+  written: Vec<(Vec<u8>, i64)>,
+  /// The refusals of frames after a gap.
+  refusals: Vec<PacketRefusal>,
+}
+
+/// **A frame refused after a gap is taken after a frame at the tick its
+/// refusal names**: libtheora's frames, and libvpx's — of one pass, and
+/// of two with alternate references given twice, a run of two invisible
+/// frames — with a still of four ticks after the first frame, two of
+/// three in a row, and, of the runs, one right after the frame shown
+/// after the first run; written with the page rules of
+/// [`timing_options`] by a caller that, refused, writes a frame at the
+/// tick named first ([`write_bridged`]): of Theora a packet of no bytes,
+/// of VP8 the encoder's frame. Each refusal is the one its gap is named
+/// for, the frame after it is refused the same, and then the frame is
+/// taken. FFmpeg's demuxer reads every packet written at the time
+/// written, an invisible VP8 frame at the time of the frame shown after
+/// it; FFmpeg decodes the pictures of its own file of the encoder's
+/// frames, each at the time written, and of a packet of no bytes none:
+/// the picture before it is shown on through its tick.
+///
+/// Before this law a refusal named no tick, and a caller that dropped
+/// the frame refused had every frame after it refused: 59 of 60 frames
+/// after a still right after the first.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn a_frame_refused_after_a_gap_is_taken_after_a_frame_at_the_tick_named() {
+  let law = "a_frame_refused_after_a_gap_is_taken_after_a_frame_at_the_tick_named";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["libtheora", "libvpx"]) {
+    return;
+  }
+  let theora = tools.encode(&[PICTURES_25], &["-c:v", "libtheora", "-g", "12"]);
+  let vp8 = tools.encode(&[PICTURES_25], &["-c:v", "libvpx", "-b:v", "300k"]);
+  let arf = tools.encode_two_pass(
+    PICTURES_LONG,
+    &[
+      "-c:v",
+      "libvpx",
+      "-b:v",
+      "100k",
+      "-g",
+      "30",
+      "-auto-alt-ref",
+      "1",
+      "-lag-in-frames",
+      "16",
+    ],
+  );
+  let shown = |packet: &EncodedPacket| packet.data[0] & 0x10 != 0;
+  assert!(vp8.packets.iter().all(shown), "libvpx's one pass");
+  let mut packets = Vec::new();
+  for packet in &arf.packets {
+    let times = if shown(packet) { 1 } else { 2 };
+    packets.extend(std::iter::repeat_n(packet.clone(), times));
+  }
+  // The frame shown after the first run, by its number among the frames
+  // shown.
+  let after_run = arf
+    .packets
+    .iter()
+    .position(|packet| !shown(packet))
+    .map(|run| {
+      arf.packets[..run]
+        .iter()
+        .filter(|packet| shown(packet))
+        .count()
+    })
+    .expect("an alternate reference");
+  let runs = Encoded {
+    streams: arf.streams.clone(),
+    packets,
+    ffmpeg_ogg: arf.ffmpeg_ogg.clone(),
+    dir: tempfile::tempdir().expect("a directory"),
+  };
+  let stills = BTreeMap::from([(1, 4), (10, 3), (11, 3)]);
+  let cases: [(&Encoded, BTreeMap<usize, i64>, &[&str]); 3] = [
+    (
+      &theora,
+      stills.clone(),
+      &["GapAfterFirstFrame", "GapAfterGap"],
+    ),
+    (&vp8, stills, &["GapAfterFirstFrame", "GapAfterGap"]),
+    (
+      &runs,
+      BTreeMap::from([(after_run + 1, 4)]),
+      &["Vp8GapAfterRun"],
+    ),
+  ];
+  for (encoded, stills, named) in cases {
+    let theora = encoded.streams[0].codec == "theora";
+    let shown = |data: &[u8]| theora || data.first().is_some_and(|byte| byte & 0x10 != 0);
+    let (reference, _) = tools.decode(&encoded.ffmpeg_ogg);
+    let reference = decoded_frames(&reference);
+    for (rule, options) in timing_options().into_iter().enumerate() {
+      let context = format!(
+        "{} of {} packets, rule {rule}",
+        encoded.streams[0].codec,
+        encoded.packets.len()
+      );
+      let Bridged {
+        path,
+        written,
+        refusals,
+      } = write_bridged(encoded, &stills, options, "bridged.ogg");
+      let kinds: Vec<String> = refusals
+        .iter()
+        .map(|refusal| {
+          let debug = format!("{refusal:?}");
+          debug[..debug.find(' ').unwrap_or(debug.len())].to_owned()
+        })
+        .collect();
+      assert_eq!(kinds, named, "{context}");
+      let probed = tools.probe(&path);
+      assert!(
+        only_keyframes_mended(&probed.complaints),
+        "{context}: {}",
+        probed.complaints
+      );
+      let read = probed.packets_of(0);
+      assert_eq!(read.len(), written.len(), "{context}");
+      for (number, (read, (data, pts))) in read.iter().zip(&written).enumerate() {
+        // An invisible frame at the time of the frame shown after it.
+        let at = if data.is_empty() || shown(data) {
+          *pts
+        } else {
+          written[number..]
+            .iter()
+            .find(|(data, _)| shown(data))
+            .map_or(*pts, |&(_, pts)| pts)
+        };
+        assert_eq!(&read.data, data, "{context}: packet {number}");
+        assert_eq!(read.pts, Some(at), "{context}: packet {number}");
+      }
+      // The encoder's pictures at the times written; of a packet of no
+      // bytes none, the picture before it shown on through its tick.
+      let pictures: Vec<i64> = written
+        .iter()
+        .filter(|(data, _)| !data.is_empty() && shown(data))
+        .map(|&(_, pts)| pts)
+        .collect();
+      let (frames, complaints) = tools.decode_at_read_times(&path);
+      assert!(
+        only_keyframes_mended(&complaints),
+        "{context}: {complaints}"
+      );
+      let frames = decoded_frames(&frames);
+      assert_eq!(frames.len(), pictures.len(), "{context}");
+      assert_eq!(reference.len(), pictures.len(), "{context}");
+      for (number, ((ours, theirs), &pts)) in
+        frames.iter().zip(&reference).zip(&pictures).enumerate()
+      {
+        assert_eq!(ours.1, theirs.1, "{context}: picture {number}");
+        assert_eq!(ours.0, pts, "{context}: picture {number}'s time");
+      }
+    }
+  }
+}
+
 /// Sound of twelve seconds, to run under pictures spread by gaps.
 const SOUND_LONG: &str = "aevalsrc=sin(2*PI*(200+30*t)*t):sample_rate=48000:duration=12";
 /// The same at the rate of a compact disc.

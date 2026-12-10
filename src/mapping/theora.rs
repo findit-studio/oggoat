@@ -57,16 +57,18 @@
 //!   the next page; the stream's first frame is alone on the first;
 //! - a frame shown **after a gap** — more than a tick after the frame
 //!   shown before it — is read at its time where it does not open its
-//!   page: it is laid on the page of the frame before it, that page
-//!   closed before that frame, or before the last piece of one laid
-//!   across pages ([`crate::page::Placement::WithPrevious`]). Where the
-//!   frame before it is the stream's first, on a page the reader times
-//!   back from its own position ([`PacketRefusal::GapAfterFirstFrame`]),
-//!   or is itself after a gap, and must open its page
-//!   ([`PacketRefusal::GapAfterGap`]), no layout of the two has the gap
-//!   read, and the frame is refused by name; so is a frame after a gap
-//!   longer than the page holds beside the end of the frame before it,
-//!   [`super::GAP_FRAME_BYTES_MAX`] bytes
+//!   page: it is laid on the page of the frame before it, that page closed
+//!   before that frame, or before the last piece of one laid across pages
+//!   ([`crate::page::Placement::WithPrevious`]). Where the frame before it
+//!   is the stream's first, on a page the reader times back from its own
+//!   position ([`PacketRefusal::GapAfterFirstFrame`]), or is itself after
+//!   a gap, and must open its page ([`PacketRefusal::GapAfterGap`]), no
+//!   layout of the two has the gap read, and the frame is refused by name,
+//!   with the tick after the frame before it: a packet of no bytes there,
+//!   which repeats that frame, is in step with it, and the frame is taken
+//!   after it — until one is written, every frame after the gap is refused
+//!   the same. So is a frame after a gap longer than the page holds beside
+//!   the end of the frame before it, [`super::GAP_FRAME_BYTES_MAX`] bytes
 //!   ([`PacketRefusal::GapFrameTooLarge`]) — a packet of no bytes at the
 //!   tick before it, which repeats the frame before, takes the gap
 //!   instead;
@@ -269,11 +271,15 @@ impl Timeline {
       return Err(unrepresentable);
     }
     let position = GranulePosition::new(from << self.shift | since).ok_or(unrepresentable)?;
+    // A frame a tick after the last is in step with it: no gap. The last
+    // ends past its start, so the tick after it is a time.
+    let bridge = self.last.map_or(pts, |(last, _, _)| last + 1);
     let placement = frame_placement(
       self.last.map(|(_, _, before)| before),
       key,
       gap,
       pts,
+      bridge,
       packet.data().len(),
     )?;
     Ok((
@@ -516,23 +522,40 @@ pub(crate) mod tests {
   /// the frame before is the stream's first, or itself after a gap, no
   /// page does, and the frame is refused by name; so is a frame after a
   /// gap longer than the page holds beside the end of the one before,
-  /// whose gap a packet of no bytes at the tick before it takes.
+  /// whose gap a packet of no bytes at the tick before it takes. A
+  /// refusal of the first two names the tick after the frame before it,
+  /// and every frame after the gap is refused the same until a packet of
+  /// no bytes there, which repeats that frame, has the frame taken.
   #[test]
   fn a_frame_after_a_gap_shares_a_page_with_the_frame_before_it() {
     let place =
       |timeline: Timeline, data: &[u8], pts: i64| timeline.place(&Packet::new(data, pts, 1));
     let (first, _) = place(timeline(1, 6), KEY, 0).expect("the first");
-    assert_eq!(
-      place(first, INTER, 5),
-      Err(PacketRefusal::GapAfterFirstFrame { pts: 5 })
-    );
+    for pts in 5..9 {
+      assert_eq!(
+        place(first, INTER, pts),
+        Err(PacketRefusal::GapAfterFirstFrame { pts, bridge: 1 })
+      );
+    }
+    let (bridged, _) = place(first, &[], 1).expect("a repeated frame");
+    let (_, placed) = place(bridged, INTER, 5).expect("after the gap it names");
+    assert_eq!(placed.position.get(), 1 << 6 | 5);
+    assert_eq!(placed.placement, Placement::WithPrevious);
     let (timeline, _) = place(first, INTER, 1).expect("in step");
     let (timeline, placed) = place(timeline, INTER, 5).expect("after a gap");
     assert_eq!(placed.position.get(), 1 << 6 | 5);
     assert_eq!(placed.placement, Placement::WithPrevious);
+    for pts in 9..12 {
+      assert_eq!(
+        place(timeline, INTER, pts),
+        Err(PacketRefusal::GapAfterGap { pts, bridge: 6 })
+      );
+    }
+    let (bridged, _) = place(timeline, &[], 6).expect("a repeated frame");
+    let (_, placed) = place(bridged, INTER, 9).expect("after the gap it names");
     assert_eq!(
-      place(timeline, INTER, 9),
-      Err(PacketRefusal::GapAfterGap { pts: 9 })
+      (placed.position.get(), placed.placement),
+      (1 << 6 | 9, Placement::WithPrevious)
     );
     let (timeline, placed) = place(timeline, INTER, 6).expect("in step");
     assert_eq!(placed.placement, Placement::Shared);

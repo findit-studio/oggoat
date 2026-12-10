@@ -108,12 +108,14 @@
 //! second frame or later, before it or on it
 //! ([`PacketRefusal::Vp8KeyInRun`]). A frame after a gap right after a
 //! frame shown that ends on a run's page cannot have the frame before it
-//! begin its page ([`PacketRefusal::Vp8GapAfterRun`]). And a track that
-//! ends on a run's second frame or later ends its last page of frames on
-//! it: the run from its second frame leaves on a page of its own, so that
-//! no frame shown is read late, and the track is read to end where the
-//! frame shown after the run would, a tick past its last frame shown —
-//! of the invisible frames' times, which are reported as not carried
+//! begin its page ([`PacketRefusal::Vp8GapAfterRun`]): a frame shown at
+//! the tick after that one, which begins its page, takes the gap. And a
+//! track that ends on a run's second frame or later ends its last page of
+//! frames on it: the run from its second frame leaves on a page of its
+//! own, so that no frame shown is read late, and the track is read to end
+//! where the frame shown after the run would, a tick past its last frame
+//! shown — of the invisible frames' times, which are reported as not
+//! carried
 //! ([`Uncarried::InvisibleFrameTimes`](crate::mux::Uncarried::InvisibleFrameTimes)).
 //!
 //! One more frame cannot be read at its time: a frame shown after a gap,
@@ -122,10 +124,23 @@
 //! whose first frame shown is presented before zero. The reader times
 //! the page after it back from its own position, as it does the
 //! stream's first, and the frame would be read a tick after the one
-//! before it ([`PacketRefusal::GapAfterFirstFrame`]). And a frame after a
-//! gap ends on the page the frame before it ends on, as Theora's does:
-//! one longer than that page holds beside it is refused by name
-//! ([`PacketRefusal::GapFrameTooLarge`], [`super::GAP_FRAME_BYTES_MAX`]).
+//! before it ([`PacketRefusal::GapAfterFirstFrame`]).
+//!
+//! Each refusal of a frame after a gap names the tick a frame shown is in
+//! step at, after the frame shown before it, and leaves the timeline as
+//! it was: every frame after the gap is refused the same until a frame is
+//! written there. VP8 has no frame of no bytes
+//! ([`PacketRefusal::Vp8Empty`]) to repeat the one before, as Theora's
+//! does: the encoder makes the frame at that tick, before the frame after
+//! the gap. Where that frame is itself one a gap cannot follow — right
+//! after a page read as zero, or after a run's second invisible frame or
+//! later — the frame after the gap is refused once more, at the tick
+//! after it, and a frame there takes the gap.
+//!
+//! And a frame after a gap ends on the page the frame before it ends on,
+//! as Theora's does: one longer than that page holds beside it is refused
+//! by name ([`PacketRefusal::GapFrameTooLarge`],
+//! [`super::GAP_FRAME_BYTES_MAX`]).
 
 use super::{
   Before, HeaderRefusal, Packet, PacketRefusal, Placed, TickRate, end_of, frame_placement,
@@ -374,7 +389,10 @@ impl Timeline {
       end: i64::from(frames),
     })?;
     let before = self.last.map(|(_, before)| before);
-    let placement = frame_placement(before, key, gap, pts, packet.data().len())?;
+    // The frame at the tick after the last shown is counted one past it,
+    // in step: no gap.
+    let bridge = i64::from(self.through);
+    let placement = frame_placement(before, key, gap, pts, bridge, packet.data().len())?;
     let joins = before.is_some_and(|before| before.unended);
     Ok((
       Self {
@@ -433,6 +451,46 @@ mod tests {
   const KEY: &[u8] = &[0x10, 0, 0];
   const INTER: &[u8] = &[0x11, 0, 0];
   const HIDDEN: &[u8] = &[0x01, 0, 0];
+
+  /// Places a frame shown at `pts` as a caller does that, refused after a
+  /// gap, writes a frame shown first at the tick the refusal names —
+  /// holding that each frame after it is refused the same until one is,
+  /// and that two such frames at most are written — and the ticks it
+  /// wrote at.
+  fn bridged(mut timeline: Timeline, pts: i64) -> (Timeline, Placed, [Option<i64>; 2]) {
+    let mut bridges = [None; 2];
+    for written in 0.. {
+      let refusal = match timeline.place(&Packet::new(INTER, pts, 1)) {
+        Ok((timeline, placed)) => return (timeline, placed, bridges),
+        Err(refusal) => refusal,
+      };
+      assert!(written < bridges.len(), "a frame at {pts}: {refusal}");
+      let (bridge, named): (i64, fn(i64, i64) -> PacketRefusal) = match refusal {
+        PacketRefusal::GapAfterFirstFrame { bridge, .. } => (bridge, |pts, bridge| {
+          PacketRefusal::GapAfterFirstFrame { pts, bridge }
+        }),
+        PacketRefusal::GapAfterGap { bridge, .. } => (bridge, |pts, bridge| {
+          PacketRefusal::GapAfterGap { pts, bridge }
+        }),
+        PacketRefusal::Vp8GapAfterRun { bridge, .. } => (bridge, |pts, bridge| {
+          PacketRefusal::Vp8GapAfterRun { pts, bridge }
+        }),
+        other => panic!("a frame at {pts}: {other}"),
+      };
+      for later in pts..pts + 4 {
+        assert_eq!(
+          timeline.place(&Packet::new(INTER, later, 1)),
+          Err(named(later, bridge))
+        );
+      }
+      timeline = timeline
+        .place(&Packet::new(INTER, bridge, 1))
+        .expect("a frame in step")
+        .0;
+      bridges[written] = Some(bridge);
+    }
+    unreachable!("a frame at {pts} refused past every count")
+  }
 
   fn timeline() -> Timeline {
     Header::new(320, 240, (30, 1)).expect("a header").timeline()
@@ -775,11 +833,46 @@ mod tests {
         // ends on the page of the frame before it, of which no page ends
         // before.
         let zero = |frames: u64| opened == 1 && shown == 0 && run <= frames;
+        // Refused, a frame at the tick each refusal names, written first,
+        // has it taken: of a frame there after a page read as zero, or
+        // shown after a run's second frame or later, at the second.
+        let (_, placed, bridges) = bridged(after, at + 5);
+        assert_eq!(placed.placement, Placement::WithPrevious);
+        assert_eq!(
+          bridges,
+          if joins || zero(1) {
+            [Some(at + 1), None]
+          } else {
+            [None; 2]
+          }
+        );
+        let (_, placed, bridges) = bridged(timeline, at + 5);
+        assert_eq!(placed.placement, Placement::WithPrevious);
+        assert_eq!(
+          bridges,
+          if zero(2) {
+            [Some(at), Some(at + 1)]
+          } else {
+            [None; 2]
+          }
+        );
         let gap = after.place(&Packet::new(INTER, at + 5, 1));
         if joins {
-          assert_eq!(gap, Err(PacketRefusal::Vp8GapAfterRun { pts: at + 5 }));
+          assert_eq!(
+            gap,
+            Err(PacketRefusal::Vp8GapAfterRun {
+              pts: at + 5,
+              bridge: at + 1
+            })
+          );
         } else if zero(1) {
-          assert_eq!(gap, Err(PacketRefusal::GapAfterFirstFrame { pts: at + 5 }));
+          assert_eq!(
+            gap,
+            Err(PacketRefusal::GapAfterFirstFrame {
+              pts: at + 5,
+              bridge: at + 1
+            })
+          );
         } else {
           assert_eq!(
             gap.map(|(_, placed)| placed.placement),
@@ -791,7 +884,13 @@ mod tests {
         // the run: their times are not read.
         let gap = timeline.place(&Packet::new(INTER, at + 5, 1));
         if zero(2) {
-          assert_eq!(gap, Err(PacketRefusal::GapAfterFirstFrame { pts: at + 5 }));
+          assert_eq!(
+            gap,
+            Err(PacketRefusal::GapAfterFirstFrame {
+              pts: at + 5,
+              bridge: at
+            })
+          );
         } else {
           assert_eq!(
             gap.map(|(_, placed)| placed.placement),
@@ -885,7 +984,7 @@ mod tests {
     );
     assert_eq!(
       opened.place(&Packet::new(INTER, 7, 1)),
-      Err(PacketRefusal::GapAfterFirstFrame { pts: 7 })
+      Err(PacketRefusal::GapAfterFirstFrame { pts: 7, bridge: 6 })
     );
     let (_, placed) = opened
       .place(&Packet::new(INTER, 6, 1))
@@ -908,11 +1007,42 @@ mod tests {
       }
       assert_eq!(
         timeline.place(&Packet::new(INTER, 4, 1)),
-        Err(PacketRefusal::GapAfterFirstFrame { pts: 4 })
+        Err(PacketRefusal::GapAfterFirstFrame { pts: 4, bridge: 1 })
       );
-      let (timeline, _) = timeline.place(&Packet::new(INTER, 1, 1)).expect("the next");
-      let (_, placed) = timeline.place(&Packet::new(INTER, 4, 1)).expect("a gap");
-      assert_eq!(placed.placement, Placement::WithPrevious);
+      let (_, placed, bridges) = bridged(timeline, 4);
+      assert_eq!(
+        (placed.placement, bridges),
+        (Placement::WithPrevious, [Some(1), None])
+      );
     }
+    // A frame shown at -1 opens a stream on a page read as zero: a frame
+    // after a gap after it is refused twice — after it, and after the
+    // frame at the tick it names — and taken after the frame at the next.
+    let (timeline, _) = self::timeline()
+      .place(&Packet::new(KEY, -1, 1))
+      .expect("the first");
+    let (_, placed, bridges) = bridged(timeline, 4);
+    assert_eq!(
+      (placed.placement, bridges),
+      (Placement::WithPrevious, [Some(0), Some(1)])
+    );
+    // A frame after a gap right after another is taken after a frame at
+    // the tick after that one.
+    let mut timeline = self::timeline();
+    for (data, pts) in [(KEY, 0), (INTER, 1), (INTER, 5)] {
+      timeline = timeline
+        .place(&Packet::new(data, pts, 1))
+        .expect("in order")
+        .0;
+    }
+    assert_eq!(
+      timeline.place(&Packet::new(INTER, 9, 1)),
+      Err(PacketRefusal::GapAfterGap { pts: 9, bridge: 6 })
+    );
+    let (_, placed, bridges) = bridged(timeline, 9);
+    assert_eq!(
+      (placed.placement, bridges),
+      (Placement::WithPrevious, [Some(6), None])
+    );
   }
 }

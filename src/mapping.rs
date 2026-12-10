@@ -560,24 +560,50 @@ pub enum PacketRefusal {
   /// and the first packet of any other page at the position of the page
   /// before: no layout of the two frames has it read the gap (see
   /// [`theora`](self::theora#the-page)).
+  ///
+  /// The refusal leaves the timeline as it was, so every frame after this
+  /// one lies after the same gap and is refused the same, until a frame
+  /// is written at `bridge`, in step with the one before: of Theora, a
+  /// packet of no bytes, which repeats the frame before it; of VP8, which
+  /// has no frame of no bytes ([`PacketRefusal::Vp8Empty`]), a frame its
+  /// encoder makes there. This frame is then taken after it — or, of VP8,
+  /// where the frame at `bridge` is itself one a gap cannot follow, the
+  /// frame shown right after a page read as zero
+  /// ([`vp8`](self::vp8#the-page)) or after a run's second invisible frame
+  /// or later ([`PacketRefusal::Vp8GapAfterRun`]), refused once more,
+  /// naming the tick after it; a frame written there takes the gap.
   #[error(
-    "a frame at {pts} ticks after a gap behind the stream's first frame: FFmpeg's reader would time it a tick after that one"
+    "a frame at {pts} ticks after a gap behind the stream's first frame: FFmpeg's reader would time it a tick after that one; a frame at {bridge} ticks, in step with the one before, is to be written first"
   )]
   GapAfterFirstFrame {
     /// The frame's presentation time.
     pts: i64,
+    /// The tick a frame is in step at, and no gap lies before: the tick
+    /// after the frame shown before this one — of a VP8 stream that opens
+    /// on an invisible key frame and has shown none, the time that one
+    /// states.
+    bridge: i64,
   },
   /// Theora or VP8: a frame shown after a gap, where the packet before it
   /// is a frame shown after a gap too. FFmpeg's reader reads a gap only
   /// into a packet that its page's position times, after the page's
   /// first: each of the two needs the one before it to open its page
   /// (see [`theora`](self::theora#the-page)).
+  ///
+  /// The refusal leaves the timeline as it was, so every frame after this
+  /// one is refused the same, until a frame is written at `bridge`, in
+  /// step with the one before: of Theora, a packet of no bytes, which
+  /// repeats the frame before it; of VP8, a frame its encoder makes there.
+  /// This frame is then taken after it.
   #[error(
-    "a frame at {pts} ticks after a gap, right after another frame after a gap: FFmpeg's reader would time one of them a tick after the frame before it"
+    "a frame at {pts} ticks after a gap, right after another frame after a gap: FFmpeg's reader would time one of them a tick after the frame before it; a frame at {bridge} ticks, in step with the one before, is to be written first"
   )]
   GapAfterGap {
     /// The frame's presentation time.
     pts: i64,
+    /// The tick after the frame before this one, which a frame there is
+    /// in step with.
+    bridge: i64,
   },
   /// Theora or VP8: a frame shown after a gap longer than a page holds
   /// beside the end of the frame before it ([`GAP_FRAME_BYTES_MAX`]).
@@ -663,12 +689,20 @@ pub enum PacketRefusal {
   /// so it does not begin its page; and FFmpeg's reader reads a gap only
   /// into a frame whose page begins with the frame before it, or with
   /// invisible frames before that one (see [`vp8`](self::vp8#the-page)).
+  ///
+  /// The refusal leaves the timeline as it was, so every frame after this
+  /// one is refused the same, until a frame its encoder makes is written
+  /// at `bridge`, in step with the one before, which begins its page.
+  /// This frame is then taken after it.
   #[error(
-    "a VP8 frame at {pts} ticks after a gap, right after a frame shown after a run of invisible frames: FFmpeg's reader would time one of them wrong"
+    "a VP8 frame at {pts} ticks after a gap, right after a frame shown after a run of invisible frames: FFmpeg's reader would time one of them wrong; a frame at {bridge} ticks, in step with the one before, is to be written first"
   )]
   Vp8GapAfterRun {
     /// The frame's presentation time.
     pts: i64,
+    /// The tick after the frame before this one, which a frame there is
+    /// in step with.
+    bridge: i64,
   },
   /// VP8: the packet is empty: its first byte says whether it is a key
   /// frame and whether it is shown.
@@ -748,12 +782,15 @@ pub const GAP_FRAME_BYTES_MAX: usize = (SEGMENTS_MAX - 2) * SEGMENT_BYTES + SEGM
 /// Where a Theora or VP8 packet of `len` bytes lies, by the packet before
 /// it — `None` before the stream's first — whether it is a key frame, and
 /// whether it is a frame shown after a gap (see
-/// [`theora`](self::theora#the-page) and [`vp8`](self::vp8#the-page)).
+/// [`theora`](self::theora#the-page) and [`vp8`](self::vp8#the-page));
+/// `bridge` is the tick a frame shown next is in step at, which a
+/// refusal of the gap names.
 pub(crate) const fn frame_placement(
   before: Option<Before>,
   key: bool,
   gap: bool,
   pts: i64,
+  bridge: i64,
   len: usize,
 ) -> Result<Placement, PacketRefusal> {
   let Some(before) = before else {
@@ -761,13 +798,13 @@ pub(crate) const fn frame_placement(
   };
   if gap {
     if before.first {
-      return Err(PacketRefusal::GapAfterFirstFrame { pts });
+      return Err(PacketRefusal::GapAfterFirstFrame { pts, bridge });
     }
     if before.gap {
-      return Err(PacketRefusal::GapAfterGap { pts });
+      return Err(PacketRefusal::GapAfterGap { pts, bridge });
     }
     if before.after_run {
-      return Err(PacketRefusal::Vp8GapAfterRun { pts });
+      return Err(PacketRefusal::Vp8GapAfterRun { pts, bridge });
     }
     if len > GAP_FRAME_BYTES_MAX {
       return Err(PacketRefusal::GapFrameTooLarge {
