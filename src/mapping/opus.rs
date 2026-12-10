@@ -244,6 +244,7 @@ pub struct Timeline {
 impl Timeline {
   /// The time a page's position states, in ticks: where the last packet
   /// it completes ends, the pre-skip off.
+  #[cfg(any(feature = "alloc", test))]
   pub(crate) fn ticks_through(&self, position: u64) -> i64 {
     i64::try_from(position)
       .unwrap_or(i64::MAX)

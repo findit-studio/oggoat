@@ -216,6 +216,7 @@ impl Timeline {
   /// The time a page's position states, in ticks, as FFmpeg's reader
   /// takes it (`vp8_gptopts`): the frames it counts, a tick off where its
   /// invisible count is zero — through the end of the last frame shown.
+  #[cfg(any(feature = "alloc", test))]
   pub(crate) const fn ticks_through(&self, position: u64) -> i64 {
     (position >> 32) as i64 - (position >> 30 & 3 == 0) as i64
   }

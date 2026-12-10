@@ -216,6 +216,7 @@ impl Timeline {
   /// The time a page's position states, in ticks: where the last frame
   /// it completes ends — the frames it counts, past the key frame and
   /// since it, each a tick, where a position counts a frame at its end.
+  #[cfg(any(feature = "alloc", test))]
   pub(crate) fn ticks_through(&self, position: u64) -> i64 {
     let count = (position >> self.shift).saturating_add(position & ((1 << self.shift) - 1));
     i64::try_from(count)
