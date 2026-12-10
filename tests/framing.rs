@@ -781,6 +781,45 @@ fn a_packet_placed_with_the_one_before_shares_its_page() {
   assert_eq!(read.packets[9].last_page, 6);
 }
 
+/// **The most a packet placed with the one before it is told is what
+/// the buffer holds** where the buffer, not the lacing values, is the
+/// bound: its bytes less the last lacing value carried — and that much
+/// is taken.
+#[test]
+fn a_join_too_large_for_the_buffer_is_told_what_the_buffer_holds() {
+  let mut out = Vec::new();
+  let mut bytes = vec![0; 1000];
+  let mut stream = opened_over(&mut bytes[..], &mut out);
+  // Two lacing values: 255 bytes, then 45.
+  let a = noise(300, 1);
+  assert_eq!(push(&mut stream, &a, 1, Placement::Shared, &mut out), 1);
+  // Too long to fit beside the whole of "a", so it takes the 45 with
+  // it, and 955 of the buffer are left beside them.
+  let before = out.len();
+  assert_eq!(
+    stream
+      .push(&noise(956, 2), position(2), Placement::WithPrevious)
+      .map(|_| ()),
+    Err(PageRefusal::JoinTooLarge {
+      bytes: 956,
+      most: 955
+    })
+  );
+  assert_eq!(out.len(), before);
+  let b = noise(955, 3);
+  assert_eq!(
+    push(&mut stream, &b, 2, Placement::WithPrevious, &mut out),
+    1
+  );
+  finish(&mut stream, &mut out);
+  let read = read_back(&out);
+  assert_eq!(read.data(), [&b"first"[..], &a[..], &b[..]]);
+  let segments: Vec<usize> = read.pages.iter().map(|page| page.segments.len()).collect();
+  let sizes: Vec<usize> = read.pages.iter().map(|page| page.body.len()).collect();
+  assert_eq!(segments, [1, 1, 1 + 4]);
+  assert_eq!(sizes, [5, 255, 1000]);
+}
+
 /// **A page target closes a page after the packet that reaches it**, and
 /// never inside one.
 #[test]
