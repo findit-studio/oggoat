@@ -225,7 +225,31 @@ fn folded(crc: u32, bytes: &[u8]) -> Option<u32> {
   };
   #[cfg(test)]
   FOLDS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+  #[cfg(test)]
+  let lane = marked(lane, bytes);
   Some(finish(lane, bytes))
+}
+
+/// The run a law has marked, by where it lies: its fold's lane is spoiled
+/// by a bit, so that the law sees what `update` answers is what the fold
+/// left — not a scalar sum taken beside it. A run is told apart by its
+/// address, which no other thread's live run shares, so a law marking its
+/// own touches no other.
+#[cfg(test)]
+static MARKED: core::sync::atomic::AtomicPtr<u8> =
+  core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// `lane`, with its first bit turned where `bytes` is the marked run.
+#[cfg(test)]
+#[allow(dead_code)]
+fn marked(mut lane: [u8; 16], bytes: &[u8]) -> [u8; 16] {
+  if core::ptr::eq(
+    MARKED.load(core::sync::atomic::Ordering::Relaxed),
+    bytes.as_ptr(),
+  ) {
+    lane[0] ^= 1;
+  }
+  lane
 }
 
 /// The register after a folded run: the 16 bytes the folding left, which
@@ -579,6 +603,28 @@ mod tests {
       update(0, &bytes[..FOLD_BYTES_MIN - 1]);
       assert_eq!(folds(), 0);
     }
+  }
+
+  /// **What `update` answers is what the fold left**: a run whose fold is
+  /// spoiled by one bit is answered wrong, where the processor folds — so
+  /// a fold run and then passed over for the tables fails this law, which
+  /// the laws of agreement cannot see. A CRC tells every one-bit change,
+  /// so the spoiled answer differs. Where nothing folds, nothing is
+  /// spoiled.
+  #[test]
+  fn what_update_answers_is_what_the_fold_left() {
+    use core::sync::atomic::Ordering::Relaxed;
+    let run = noise(3 * FOLD_BYTES_MIN + 5, 7);
+    let honest = scalar(0, &run);
+    MARKED.store(run.as_ptr().cast_mut(), Relaxed);
+    let answered = update(0, &run);
+    MARKED.store(core::ptr::null_mut(), Relaxed);
+    if the_processors_road() == Road::Scalar {
+      assert_eq!(answered, honest);
+    } else {
+      assert_ne!(answered, honest, "the fold's lane was not the one answered");
+    }
+    assert_eq!(update(0, &run), honest);
   }
 
   /// **Every road answers the definition at every length a page has**:
