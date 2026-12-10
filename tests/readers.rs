@@ -27,8 +27,24 @@
 //! | FFmpeg's decoders (`framecrc`) | every frame, beside its own file | same | same | same | same |
 //! | symphonia's demuxer | packets, the pre-skip, the samples spanned | packets, the samples spanned | same as Vorbis | — | — |
 //! | symphonia's decoders | — | every packet, the samples | same as Vorbis | — | — |
-//! | opusfile (`op_open_file`, `op_read_float`) | the stream opened, its header, the samples it plays and decodes, beside its reading of FFmpeg's own file | — | — | — | — |
+//! | opusfile (`op_open_file`, `op_read_float`) | the stream opened, its header, the samples it plays and decodes — those offered, and those of FFmpeg's own file | — | — | — | — |
 //! | libvorbisfile (`ov_fopen`, `ov_read_float`) | — | the same | — | — | — |
+//!
+//! opusfile and libvorbisfile read more than `hold`'s files: every file a
+//! law writes with an Opus or a Vorbis track, held to what was offered
+//! (`libraries_play`) — fifteen laws. Each library opens a file's first
+//! stream of its codec, and no other: of a file of two Opus tracks
+//! (`an_empty_opus_track_beside_another_is_reported_or_refused`), the
+//! second is read by FFmpeg alone. The other nine laws write no stream
+//! either library opens — FLAC (`flac_reads_back_by_every_reader`,
+//! `a_flac_stream_that_begins_late_is_refused`), Theora
+//! (`theora_reads_back_by_every_reader`,
+//! `a_theora_header_is_as_long_as_ffmpegs_reader_keeps`), VP8
+//! (`vp8_reads_back_by_every_reader`,
+//! `vp8_runs_are_counted_as_ffmpegs_writer_counts_them`,
+//! `vp8_with_invisible_frames_reads_back_by_every_reader`), and both
+//! (`video_is_read_at_the_times_offered`,
+//! `a_frame_refused_after_a_gap_is_taken_after_a_frame_at_the_tick_named`).
 //!
 //! symphonia has no Opus decoder and no video mapping, and opens no file
 //! without a mapping of its own. The `ogg` crate reads Ogg's framing, and
@@ -692,6 +708,7 @@ fn hold(tools: &Tools, encoded: &Encoded) {
   ffmpeg_reads_it_as_its_own(tools, encoded, &path);
   ffmpeg_decodes_it_as_its_own(tools, encoded, &path);
   libraries_read_it_as_ffmpegs(tools, encoded, &path);
+  libraries_play(tools, &path, &encoder_spans(encoded), "the encoder's times");
   symphonia_reads_the_audio(encoded, &ours);
   positions_are_ffmpegs(encoded);
 }
@@ -715,6 +732,100 @@ fn libraries_read_it_as_ffmpegs(tools: &Tools, encoded: &Encoded, path: &Path) {
     assert_eq!(ours, theirs, "{codec}: ours, then FFmpeg's");
     assert_eq!(ours["decoded"], ours["pcm_total"], "{codec}: {ours:?}");
     assert_eq!((ours["holes"], ours["error"]), (0, 0), "{codec}: {ours:?}");
+  }
+}
+
+/// The times a track's packets were offered at, as opusfile and
+/// libvorbisfile count a stream: the first packet's start and end, and
+/// the last packet's end.
+type Span = [i64; 3];
+
+/// The span of packets offered at `times`, each its presentation time
+/// and duration.
+fn span(times: impl IntoIterator<Item = (i64, u64)>) -> Span {
+  let mut times = times.into_iter();
+  let (start, duration) = times.next().expect("a packet");
+  let first_end = start + duration as i64;
+  let end = times
+    .last()
+    .map_or(first_end, |(pts, duration)| pts + duration as i64);
+  [start, first_end, end]
+}
+
+/// The tracks of `encoded`, each its codec and the span of its encoder's
+/// packets at the encoder's times — what [`mux`] writes.
+fn encoder_spans(encoded: &Encoded) -> Vec<(Codec<'_>, Span)> {
+  encoded
+    .streams
+    .iter()
+    .enumerate()
+    .map(|(track, stream)| {
+      let packets = packets_of(encoded, track);
+      (
+        codec(stream),
+        span(packets.iter().map(|packet| (packet.pts, packet.duration))),
+      )
+    })
+    .collect()
+}
+
+/// What opusfile or libvorbisfile reads of a stream of `codec` offered
+/// over `span`, or `None` of another codec: its header, and as many
+/// samples played and decoded, with no hole, as were offered — of Opus,
+/// those after its pre-skip (`op_pcm_total`); of Vorbis, those after its
+/// first packet, whose block a decoder makes no sample of
+/// (`ov_pcm_total`).
+fn plays(codec: &Codec<'_>, [start, first_end, end]: Span) -> Option<(&'static str, LibraryRead)> {
+  let (name, mut read) = match codec {
+    Codec::Opus(head) => (
+      "opus",
+      LibraryRead::from([
+        ("channels".to_owned(), i64::from(head.channels())),
+        ("pre_skip".to_owned(), i64::from(head.pre_skip())),
+        (
+          "pcm_total".to_owned(),
+          end - start - i64::from(head.pre_skip()),
+        ),
+      ]),
+    ),
+    Codec::Vorbis(headers) => (
+      "vorbis",
+      LibraryRead::from([
+        ("channels".to_owned(), i64::from(headers.channels())),
+        ("rate".to_owned(), i64::from(headers.sample_rate())),
+        ("pcm_total".to_owned(), end - first_end),
+      ]),
+    ),
+    _ => return None,
+  };
+  let samples = read["pcm_total"];
+  read.extend([
+    ("decoded".to_owned(), samples),
+    ("holes".to_owned(), 0),
+    ("error".to_owned(), 0),
+  ]);
+  Some((name, read))
+}
+
+/// **opusfile and libvorbisfile play what was offered**: of the file at
+/// `path`, of `tracks` in the table's order, each its codec and the span
+/// its packets were offered over, opusfile opens the first Opus track and
+/// libvorbisfile the first Vorbis one — each library opens its codec's
+/// first stream, and no other — and reads what [`plays`] counts of it.
+fn libraries_play(tools: &Tools, path: &Path, tracks: &[(Codec<'_>, Span)], context: &str) {
+  type Reader = fn(&Tools, &Path) -> Option<LibraryRead>;
+  let readers: [(&str, Reader); 2] = [("opus", Tools::opusfile), ("vorbis", Tools::vorbisfile)];
+  for (name, read) in readers {
+    let Some((_, expected)) = tracks
+      .iter()
+      .filter_map(|(codec, span)| plays(codec, *span))
+      .find(|(codec, _)| *codec == name)
+    else {
+      continue;
+    };
+    if let Some(read) = read(tools, path) {
+      assert_eq!(read, expected, "{context}: {name} of {}", path.display());
+    }
   }
 }
 
@@ -803,6 +914,20 @@ fn an_empty_opus_track_beside_another_is_reported_or_refused() {
   write_all(&mut alone, 0);
   let (alone, _) = alone.finish_into_sink().expect("an end");
   let (alone_read, alone_decoded) = probed_and_decoded("alone.opus", &alone);
+  // opusfile opens a file's first Opus stream, and no other.
+  let full = span(
+    encoded
+      .packets
+      .iter()
+      .map(|packet| (packet.pts, packet.duration)),
+  );
+  let path = |name: &str| encoded.dir.path().join(name);
+  libraries_play(
+    &tools,
+    &path("alone.opus"),
+    &[(codec(stream), full)],
+    "alone",
+  );
 
   // An empty track after it: ended, reported, and read as nothing.
   let mut writer = opened(2);
@@ -828,6 +953,12 @@ fn an_empty_opus_track_beside_another_is_reported_or_refused() {
   assert_eq!(
     decoded, alone_decoded,
     "the other track's sound, and none of it"
+  );
+  libraries_play(
+    &tools,
+    &path("second-empty.opus"),
+    &[(codec(stream), full)],
+    "an empty track after it",
   );
 
   // The empty track first: its end is refused by name, by the track's
@@ -856,6 +987,13 @@ fn an_empty_opus_track_beside_another_is_reported_or_refused() {
   let (read, _) = probed_and_decoded("first-mended.opus", &bytes);
   assert_eq!(read.packets_of(0).len(), 1);
   assert_eq!(read.packets_of(1).len(), encoded.packets.len());
+  let one = span([(first.pts, first.duration)]);
+  libraries_play(
+    &tools,
+    &path("first-mended.opus"),
+    &[(codec(stream), one), (codec(stream), full)],
+    "the first mended",
+  );
   // Refused at the file's end as well.
   let mut writer = opened(2);
   write_all(&mut writer, 1);
@@ -937,6 +1075,12 @@ fn opus_fed_24_khz_reads_at_its_instants_through_mediaios_clock() {
   assert!(report.is_empty());
   let path = encoded.dir.path().join("bridged.opus");
   std::fs::write(&path, &bytes).expect("the file");
+  libraries_play(
+    &tools,
+    &path,
+    &[(codec, span(offered.iter().copied()))],
+    "at 48 kHz",
+  );
   let (ours, theirs) = (tools.probe(&path), tools.probe(&encoded.ffmpeg_ogg));
   assert_eq!(ours.complaints, "");
   let (read, reference) = (ours.packets_of(0), theirs.packets_of(0));
@@ -1105,12 +1249,19 @@ fn every_field_of_a_header_handed_over_reads_back() {
   let plain = mux(&opus, Comment::new(), Options::default());
   let plain_path = opus.dir.path().join("plain.opus");
   std::fs::write(&plain_path, &plain).expect("the file");
+  libraries_play(&tools, &plain_path, &encoder_spans(&opus), "no gain");
   for gain in [-6 * 256i16, 3 * 256 + 1] {
     opus.streams[0].extradata[16..18].copy_from_slice(&gain.to_le_bytes());
     let ours = mux(&opus, Comment::new(), Options::default());
     every_packet_reads_back(&opus, &ours);
     let path = opus.dir.path().join("gain.opus");
     std::fs::write(&path, &ours).expect("the file");
+    libraries_play(
+      &tools,
+      &path,
+      &encoder_spans(&opus),
+      &format!("gain {gain}"),
+    );
     // FFmpeg applies the gain: the sound decoded is not the plain one's.
     assert_ne!(
       tools.decode(&path).0,
@@ -1232,6 +1383,15 @@ fn sound_that_states_no_duration_is_written_as_its_samples() {
     let samples = read[end].granule - before;
     let path = encoded.dir.path().join("bare.ogg");
     std::fs::write(&path, &bare).expect("the file");
+    // Offered from the first packet's time, and read to the last
+    // position.
+    let offered = [first.pts, first.pts + first.duration as i64, samples as i64];
+    libraries_play(
+      &tools,
+      &path,
+      &[(crate::codec(&encoded.streams[0]), offered)],
+      codec,
+    );
     let probed = tools.probe(&path);
     assert_eq!(probed.complaints, "", "{codec}: ffprobe complained");
     let read_by_ffmpeg = probed.packets_of(0);
@@ -1423,6 +1583,7 @@ fn a_comment_past_a_page_decodes_as_a_short_one_does() {
       );
       let path = encoded.dir.path().join(name);
       std::fs::write(&path, &ours).expect("the file");
+      libraries_play(&tools, &path, &encoder_spans(&encoded), name);
       (ours, tools.decode(&path))
     };
     let (_, short) = decoded("p", "short.ogg");
@@ -2006,6 +2167,7 @@ fn metadata_and_chapters_read_back() {
     let ours = mux(&encoded, comment, Options::default());
     let path = encoded.dir.path().join("oggoat.ogg");
     std::fs::write(&path, &ours).expect("the file");
+    libraries_play(&tools, &path, &encoder_spans(&encoded), encoder);
     let probed = tools.probe(&path);
     assert_eq!(probed.complaints, "", "{encoder}");
     for (name, value) in fields {
@@ -2130,6 +2292,7 @@ fn a_chapter_stated_twice_is_refused_and_a_nul_is_read_as_ffmpeg_reads_it() {
   assert_eq!(report.uncarried(), [Uncarried::CommentNul { track: 0 }]);
   let path = encoded.dir.path().join("oggoat.ogg");
   std::fs::write(&path, &ours).expect("the file");
+  libraries_play(&tools, &path, &encoder_spans(&encoded), "a NUL");
   let probed = tools.probe(&path);
   assert_eq!(probed.complaints, "");
   assert_eq!(probed.tag("TITLE"), Some("a"), "FFmpeg reads up to the NUL");
@@ -2193,6 +2356,7 @@ fn the_page_rules_change_the_pages_and_no_packet() {
     let ours = mux(&encoded, Comment::new(), options);
     let path = encoded.dir.path().join(name);
     std::fs::write(&path, &ours).expect("the file");
+    libraries_play(&tools, &path, &encoder_spans(&encoded), name);
     let probed = tools.probe(&path);
     assert_eq!(probed.complaints, "");
     (probed.packets(), support::pages(&ours).len())
@@ -2260,6 +2424,12 @@ fn a_stream_with_no_page_duration_reads_at_the_encoders_times() {
     );
     let path = encoded.dir.path().join("oggoat.ogg");
     std::fs::write(&path, &ours).expect("the file");
+    libraries_play(
+      &tools,
+      &path,
+      &encoder_spans(&encoded),
+      &format!("{arguments:?}"),
+    );
     let probed = tools.probe(&path);
     assert_eq!(probed.complaints, "", "{arguments:?}");
     let read = probed.packets_of(0);
@@ -2390,6 +2560,17 @@ fn vorbis_is_read_at_the_times_and_samples_offered() {
           .collect();
         let context = format!("{} packets at +{offset}, rule {rule}", times.len());
         let (path, _) = write_at(encoded, &times, options, "offered.ogg");
+        let offered = span(
+          times
+            .iter()
+            .map(|&(pts, duration)| (pts, duration.expect("stated"))),
+        );
+        libraries_play(
+          &tools,
+          &path,
+          &[(codec(&encoded.streams[0]), offered)],
+          &context,
+        );
         let probed = tools.probe(&path);
         assert_eq!(probed.complaints, "", "{context}");
         let read = probed.packets_of(0);
@@ -2474,16 +2655,15 @@ fn a_vorbis_track_of_one_packet_is_reported() {
     let (frames, _) = tools.decode(&path);
     assert_eq!(frames, "", "{offered:?}: no sample");
     // libvorbisfile finds it plays nothing, and decodes nothing.
-    if let Some(read) = tools.vorbisfile(&path) {
-      assert_eq!(
-        (read.get("pcm_total"), read.get("decoded")),
-        (Some(&0), Some(&0)),
-        "{offered:?}: {read:?}"
-      );
-    }
+    libraries_play(
+      &tools,
+      &path,
+      &[(codec(&one.streams[0]), span([offered]))],
+      &format!("{offered:?}"),
+    );
   }
   let two = first(2);
-  let (_, report) = write_at(
+  let (path, report) = write_at(
     &two,
     &[(-128, Some(128)), (0, Some(128))],
     Options::default(),
@@ -2493,6 +2673,12 @@ fn a_vorbis_track_of_one_packet_is_reported() {
     !report
       .uncarried()
       .contains(&Uncarried::VorbisOnePacket { track: 0 })
+  );
+  libraries_play(
+    &tools,
+    &path,
+    &[(codec(&two.streams[0]), span([(-128, 128), (0, 128)]))],
+    "two packets",
   );
 }
 
@@ -3082,6 +3268,14 @@ fn video_with_sound_in_time_order_is_read_at_the_times_offered() {
       i128::from(pts) * 1_000_000_000 * i128::from(seconds) / i128::from(ticks)
     };
     let tick_nanos = nanos(video, 1);
+    let spans: Vec<(Codec<'_>, Span)> = codecs
+      .iter()
+      .enumerate()
+      .map(|(track, codec)| {
+        let times = (0..packets[track].len()).map(|nth| offered(track, nth));
+        (*codec, span(times))
+      })
+      .collect();
     // Every packet, in the order of the time it begins at.
     let mut order: Vec<(i128, usize, usize)> = packets
       .iter()
@@ -3136,6 +3330,7 @@ fn video_with_sound_in_time_order_is_read_at_the_times_offered() {
         assert_eq!(late, expected, "{context}");
         let path = encoded.dir.path().join("in-order.ogg");
         std::fs::write(&path, &bytes).expect("the file");
+        libraries_play(&tools, &path, &spans, &context);
 
         let probed = tools.probe(&path);
         assert!(
