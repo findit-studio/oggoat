@@ -709,6 +709,10 @@ pub enum EndRefusal {
   /// Opus stream that ends so ([`Uncarried::NoPackets`]), which opusfile
   /// does not read and FFmpeg's reader reads as a stream of no packet.
   ///
+  /// The track stays open. Write it packets of the pre-skip's samples or
+  /// more — one of silence will do — or open the muxer without it; a
+  /// header that states no pre-skip ends empty, reported.
+  ///
   /// [`Uncarried::NoPackets`]: crate::mux::Uncarried::NoPackets
   #[error("an Opus stream of no packet whose header states a pre-skip of {pre_skip}")]
   OpusEmpty {
