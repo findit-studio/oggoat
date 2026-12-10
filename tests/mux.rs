@@ -2389,7 +2389,17 @@ proptest! {
         if key {
           prop_assert!(packet.begins_page && packet.ends_page, "track {} key frame {}", track, index);
         }
-        if packet.first_page != packet.last_page {
+        // A packet is continued only where a page could not hold it, or
+        // where the packet after it joins its end: here, a VP8 run's
+        // invisible frame of a count past zero, whose page the frame
+        // after it ends on.
+        let joined = model.kind == Kind::Vp8
+          && data[0] & 0x10 == 0
+          && model.written[index].1 >> 30 & 3 != 0
+          && index + 1 < model.written.len();
+        if joined {
+          prop_assert_eq!(packets[index + 1].last_page, packet.last_page, "track {} packet {}", track, index);
+        } else if packet.first_page != packet.last_page {
           prop_assert!(packet.begins_page, "track {} packet {}", track, index);
         }
       }
