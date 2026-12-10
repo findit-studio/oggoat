@@ -483,6 +483,13 @@ mod tests {
           Err(named(later, bridge))
         );
       }
+      // A key frame after the gap no less, where one may be shown.
+      if timeline.run == 0 {
+        assert_eq!(
+          timeline.place(&Packet::new(KEY, pts + 4, 1)),
+          Err(named(pts + 4, bridge))
+        );
+      }
       timeline = timeline
         .place(&Packet::new(INTER, bridge, 1))
         .expect("a frame in step")

@@ -531,9 +531,10 @@ pub(crate) mod tests {
     let place =
       |timeline: Timeline, data: &[u8], pts: i64| timeline.place(&Packet::new(data, pts, 1));
     let (first, _) = place(timeline(1, 6), KEY, 0).expect("the first");
-    for pts in 5..9 {
+    // A key frame after the gap no less: the stream is not begun again.
+    for (data, pts) in [(INTER, 5), (INTER, 6), (KEY, 7), (INTER, 8)] {
       assert_eq!(
-        place(first, INTER, pts),
+        place(first, data, pts),
         Err(PacketRefusal::GapAfterFirstFrame { pts, bridge: 1 })
       );
     }
