@@ -33,6 +33,13 @@
 //! ([`PacketRefusal::FlacNotAFrame`]) — the packet of no bytes FFmpeg's
 //! encoder ends with among them, which carries a STREAMINFO to rewrite
 //! and no frame.
+//!
+//! A stream begins at zero: a first frame presented elsewhere is refused
+//! by name ([`PacketRefusal::FlacStartsElsewhere`]). FFmpeg's reader reads
+//! every FLAC stream from zero, whatever its first page of frames states
+//! — its own writer's file of a stream that begins late among them, as
+//! `a_flac_stream_that_begins_late_is_refused` holds — so that no page
+//! carries a later start to it.
 
 use super::{HeaderRefusal, Packet, PacketRefusal, Placed, TickRate, end_of, follows, position_of};
 use crate::page::Placement;

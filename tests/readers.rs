@@ -990,6 +990,78 @@ fn flac_reads_back_by_every_reader() {
   }
 }
 
+/// **A FLAC stream that begins late is refused, as no page carries its
+/// start to FFmpeg's reader**: FFmpeg's own writer, given FLAC that
+/// begins half a second in, states it — its first page of frames ends
+/// 22 050 samples later than from zero — and FFmpeg's own reader reads
+/// the stream from zero all the same: its FLAC reader times no page back
+/// from its position (`flac_packet`, `oggparseflac.c` 84–108), where its
+/// Vorbis and Opus readers do. This writer refuses the stream's first
+/// frame by name ([`PacketRefusal::FlacStartsElsewhere`]); the same
+/// frames from zero are taken.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn a_flac_stream_that_begins_late_is_refused() {
+  let law = "a_flac_stream_that_begins_late_is_refused";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["flac"]) {
+    return;
+  }
+  let late = tools.encode(&[SOUND_44K], &["-c:a", "flac", "-output_ts_offset", "0.5"]);
+  let first = &late.packets[0];
+  assert_eq!(first.pts, 22_050, "the encoder's packets begin late");
+  // FFmpeg's own file states the start, and its reader reads from zero.
+  let pages = support::pages(&std::fs::read(&late.ffmpeg_ogg).expect("FFmpeg's file"));
+  let first_page_of_frames = pages
+    .iter()
+    .find(|page| page.granule > 0)
+    .expect("a page of frames");
+  let frames_on_it: u64 = late
+    .packets
+    .iter()
+    .take(first_page_of_frames.completed())
+    .map(|packet| packet.duration)
+    .sum();
+  assert_eq!(first_page_of_frames.granule, 22_050 + frames_on_it);
+  let probed = tools.probe(&late.ffmpeg_ogg);
+  assert_eq!(probed.packets_of(0)[0].pts, Some(0));
+  // This writer refuses it by name, and takes it from zero.
+  let tracks = [Track::new(Serial::new(serial(0)), codec(&late.streams[0]))];
+  let mut muxer = Muxer::open(&tracks, Options::default()).expect("a table");
+  let mut pages = muxer.headers().expect("the header pages");
+  while pages.next().is_some() {}
+  drop(pages);
+  assert_eq!(
+    muxer
+      .write(0, Packet::new(&first.data, first.pts, first.duration))
+      .map(|_| ()),
+    Err(MuxRefusal::Packet {
+      track: 0,
+      refusal: PacketRefusal::FlacStartsElsewhere { pts: 22_050 }
+    })
+  );
+  // The frames, without the packet of no bytes FFmpeg's encoder ends
+  // with.
+  let frames = Encoded {
+    streams: late.streams.clone(),
+    packets: late
+      .packets
+      .iter()
+      .filter(|packet| !is_flac_trailer(&late, packet))
+      .cloned()
+      .collect(),
+    ffmpeg_ogg: late.ffmpeg_ogg.clone(),
+    dir: tempfile::tempdir().expect("a directory"),
+  };
+  let times: Vec<(i64, Option<u64>)> = frames
+    .packets
+    .iter()
+    .map(|packet| (packet.pts - 22_050, Some(packet.duration)))
+    .collect();
+  let (path, _) = write_at(&frames, &times, Options::default(), "from_zero.ogg");
+  assert_eq!(tools.probe(&path).packets_of(0)[0].pts, Some(0));
+}
+
 /// **Every field of a header handed over is written as it was handed
 /// over**: libopus's OpusHead with an output gain set — which FFmpeg
 /// applies, so the sound decoded changes with it — and FFmpeg's FLAC

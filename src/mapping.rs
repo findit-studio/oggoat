@@ -605,8 +605,13 @@ pub enum PacketRefusal {
   /// FLAC: the stream's first frame is presented elsewhere than at zero.
   /// RFC 9639 lets a stream begin later (section 10.1), but FFmpeg's
   /// reader times a FLAC stream's first frame at zero whatever its page
-  /// states, and every frame of that page after it from there; no page
-  /// of the stream itself says otherwise to it.
+  /// states, and every frame of that page after it from there: it times
+  /// no page back from its position (`flac_packet`, `oggparseflac.c`
+  /// 84–108), where its Vorbis and Opus readers do. No page of the stream
+  /// itself says otherwise to it — FFmpeg's own file of a stream that
+  /// begins half a second in is read from zero. A caller begins the track
+  /// at zero: with silence before its first frame, or its times moved
+  /// to begin there.
   #[error("a FLAC stream's first frame at {pts} ticks: FFmpeg's reader would time it at zero")]
   FlacStartsElsewhere {
     /// The first frame's presentation time.
