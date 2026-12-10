@@ -377,6 +377,16 @@ pub(crate) mod tests {
       Headers::new(&good, b"\x81theora"),
       Err(HeaderRefusal::TheoraSetup)
     );
+    // A setup header FFmpeg's reader keeps behind its 16-bit length, and
+    // one a byte longer, which it would keep as none.
+    let mut long = b"\x82theora".to_vec();
+    long.resize(HEADER_PACKET_BYTES_MAX, 0);
+    assert!(Headers::new(&good, &long).is_ok());
+    long.push(0);
+    assert_eq!(
+      Headers::new(&good, &long),
+      Err(HeaderRefusal::TheoraHeaderTooLong { bytes: 65_536 })
+    );
     assert_eq!(
       Headers::from_extradata(&[2, 200, 1]),
       Err(HeaderRefusal::XiphHeaders)

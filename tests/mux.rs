@@ -1183,9 +1183,10 @@ fn a_cut_in_an_opus_stream_that_began_late_has_its_page_to_itself() {
 /// **What is not carried is reported** ([`Muxer::report`]): what a
 /// table's headers hold that no page will, from the moment it is opened
 /// and in its order; then what is learned while writing, once each — an
-/// invisible frame's times, a track that ends with no packet. A refusal
-/// reports nothing, and a stream that carries everything reports
-/// nothing.
+/// invisible frame's times, a frame shown that states a duration other
+/// than a tick (and not an invisible frame that does: no time of its own
+/// is written), a track that ends with no packet. A refusal reports
+/// nothing, and a stream that carries everything reports nothing.
 #[test]
 fn what_is_not_carried_is_reported() {
   let material = Material::new();
@@ -1267,14 +1268,19 @@ fn what_is_not_carried_is_reported() {
   // on an inter frame.
   assert!(muxer.write(5, Packet::new(&hidden, 0, 1)).is_err());
   assert_eq!(muxer.report().uncarried(), known);
-  write(&mut muxer, 4, &hidden, 8, 1, &mut out);
+  write(&mut muxer, 4, &hidden, 8, 2, &mut out);
   let mut learned = known.to_vec();
   learned.push(Uncarried::InvisibleFrameTimes { track: 4 });
   assert_eq!(muxer.report().uncarried(), learned);
   write(&mut muxer, 4, &shown(1), 1, 1, &mut out);
-  write(&mut muxer, 4, &hidden, 16, 1, &mut out);
+  write(&mut muxer, 4, &hidden, 16, 0, &mut out);
   write(&mut muxer, 4, &shown(2), 2, 1, &mut out);
-  // Once a track.
+  // Once a track; and an invisible frame's duration is no duration lost.
+  assert_eq!(muxer.report().uncarried(), learned);
+  write(&mut muxer, 4, &shown(3), 3, 2, &mut out);
+  learned.push(Uncarried::FrameDurations { track: 4 });
+  assert_eq!(muxer.report().uncarried(), learned);
+  write(&mut muxer, 4, &shown(4), 5, 3, &mut out);
   assert_eq!(muxer.report().uncarried(), learned);
 
   // A track that ends with no packet: by its own end, and by the

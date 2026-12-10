@@ -1208,8 +1208,12 @@ fn theora_reads_back_by_every_reader() {
 /// one does, and one longer is refused**: FFmpeg hands its decoder the
 /// headers each behind a 16-bit length (`theora_header`,
 /// `oggparsetheora.c` 131–142). A comment header of 65 535 bytes gives
-/// every picture a short one gives, with nothing said of it; of 65 536,
-/// the table is refused by name, and the sink has no byte.
+/// every picture a short one gives, with nothing said of it; a setup
+/// header as long — the encoder's, and zeros after it — gives them too,
+/// the decoder saying only that it left the zeros unread. Of 65 536, the
+/// table is refused by name, and the sink has no byte; a setup header so
+/// long is refused where the headers are made (`theora::Headers::new`,
+/// in its own law).
 #[test]
 #[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
 fn a_theora_header_is_as_long_as_ffmpegs_reader_keeps() {
@@ -1244,7 +1248,37 @@ fn a_theora_header_is_as_long_as_ffmpegs_reader_keeps() {
   );
   let (frames, complaints) = decoded(long, "long.ogv");
   assert_eq!(frames.lines().count(), encoded.packets.len());
-  assert_eq!((frames, complaints.as_str()), (short.0, ""));
+  assert_eq!(
+    (frames.as_str(), complaints.as_str()),
+    (short.0.as_str(), "")
+  );
+
+  let Codec::Theora(headers) = codec(&encoded.streams[0]) else {
+    panic!("a Theora stream")
+  };
+  let mut setup = headers.setup().to_vec();
+  setup.resize(theora::HEADER_PACKET_BYTES_MAX, 0);
+  let padded = theora::Headers::new(headers.identification(), &setup).expect("a setup header");
+  let track = [Track::new(Serial::new(serial(0)), Codec::Theora(padded))];
+  let mut writer = Writer::open(Vec::new(), &track, Options::default()).expect("a table");
+  for packet in &encoded.packets {
+    writer
+      .write(0, Packet::new(&packet.data, packet.pts, packet.duration))
+      .expect("a frame");
+  }
+  let (bytes, _) = writer.finish_into_sink().expect("an end");
+  let path = encoded.dir.path().join("long-setup.ogv");
+  std::fs::write(&path, bytes).expect("the file");
+  let (frames, complaints) = tools.decode(&path);
+  assert_eq!(frames, short.0);
+  // The decoder keeps all of it, and says that the zeros were left over.
+  assert!(
+    !complaints.is_empty()
+      && complaints
+        .lines()
+        .all(|line| line.contains("bits left in packet 82")),
+    "{complaints}"
+  );
 
   let past = value(65_536);
   let fields = [("C", past.as_str())];
