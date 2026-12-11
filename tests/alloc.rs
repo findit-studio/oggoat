@@ -352,6 +352,71 @@ fn writing_allocates_nothing() {
   );
 }
 
+/// **A report of every entry a table opens room for is written with no
+/// allocation**: the review's table (`r6/evidence/cap`) of two Opus
+/// streams, which fills the room `Muxer::open` reserves for its report
+/// exactly — the second stream, which opusfile never opens
+/// ([`Uncarried::NotFirstOfCodec`]), known at open; each stream's pages
+/// late in turn, and each last packet cut to no sample, learned as they
+/// are written. Pages of 20 ms; the first stream writes half its packets,
+/// the second all of its, the first the rest. Nothing is asked of the
+/// allocator from the header pages to the end, and the report holds the
+/// five entries.
+#[test]
+fn a_report_that_fills_its_room_is_written_with_no_allocation() {
+  let head = synth::opus_head(1, 312);
+  let head = opus::Head::parse(&head).expect("an OpusHead");
+  let tracks = [100, 101].map(|serial| Track::new(Serial::new(serial), Codec::Opus(head)));
+  let options = Options::new().with_page_duration(std::time::Duration::from_millis(20));
+  let mut muxer = Muxer::open(&tracks, options).expect("a table");
+  assert_eq!(
+    muxer.report().uncarried(),
+    [Uncarried::NotFirstOfCodec {
+      track: 1,
+      reader: oggoat::mux::Reader::Opusfile
+    }]
+  );
+  let packet = [0xF8, 0xFF, 0xFE];
+  let mut taken = 0u64;
+  let ((), written) = watch(|| {
+    drain(muxer.headers().expect("header pages"), &mut taken);
+    let mut write = |track: usize, index: i64, duration: u64| {
+      let pages = muxer
+        .write(track, Packet::new(&packet, index * 960 - 312, duration))
+        .expect("a packet");
+      drain(pages, &mut taken);
+    };
+    for index in 0..25 {
+      write(0, index, 960);
+    }
+    for index in 0..50 {
+      write(1, index, 960);
+    }
+    for index in 25..50 {
+      write(0, index, 960);
+    }
+    write(0, 50, 0);
+    write(1, 50, 0);
+    drain(muxer.end_track(0).expect("an end"), &mut taken);
+    drain(muxer.end_track(1).expect("an end"), &mut taken);
+    drain(muxer.finish().expect("the end"), &mut taken);
+  });
+  assert_eq!((written.allocations, written.reallocations), (0, 0));
+  assert_eq!(
+    muxer.report().uncarried(),
+    [
+      Uncarried::NotFirstOfCodec {
+        track: 1,
+        reader: oggoat::mux::Reader::Opusfile
+      },
+      Uncarried::PagesLate { track: 1 },
+      Uncarried::PagesLate { track: 0 },
+      Uncarried::CutToNoSample { track: 0 },
+      Uncarried::CutToNoSample { track: 1 },
+    ]
+  );
+}
+
 /// **An allocation that fails is an error the caller sees**: whichever of
 /// a muxer's allocations fails, open answers by name, holds nothing, and
 /// the process goes on — no panic, no abort.
