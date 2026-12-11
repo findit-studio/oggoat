@@ -187,9 +187,9 @@ impl<'a> Picture<'a> {
     }
     let image = Window::new(data);
     let format = Format::of(&image).ok_or(PictureRefusal::Image)?;
-    let (width, height) = ffmpeg_dimensions(format.codec(), &image)
-      .filter(|&(width, height)| size_checked(width, height))
-      .ok_or(PictureRefusal::Image)?;
+    // A size `av_image_check_size2` refuses is FFmpeg's reader's to make 0
+    // by 0: the block is judged below, as a muxer judges it.
+    let (width, height) = ffmpeg_dimensions(format.codec(), &image).ok_or(PictureRefusal::Image)?;
     let [depth, colours] = format
       .depth_and_colours(&image)
       .ok_or(PictureRefusal::Image)?;
@@ -1831,10 +1831,26 @@ pub(crate) mod tests {
       description.push('.');
     };
     assert!(padded.ends_with("=="));
+    // A block whose base64 is of whole groups, which a character after
+    // them leaves no multiple of four long.
+    let mut description = String::from("cover");
+    let grouped = loop {
+      let block = block(
+        3,
+        b"image/png",
+        description.as_bytes(),
+        [1, 1, 16, 0],
+        PNG_1X1,
+      );
+      if block.len() % 3 == 0 {
+        break base64(&block);
+      }
+      description.push('.');
+    };
     let jpeg = jpeg(0xC0, (16, 8), &jpeg_tables());
     let jpeg_block = |size| block(3, b"image/jpeg", b"cover", size, &jpeg);
     let icon = png_of(32, 32);
-    let rows: [(&str, String, Read); 12] = [
+    let rows: [(&str, String, Read); 14] = [
       ("a PNG, padded", base64(&png([1, 1, 24, 0])), RESIZED),
       ("padding, then xyz", format!("{padded}xyz"), REFUSED),
       (
@@ -1883,15 +1899,24 @@ pub(crate) mod tests {
         base64(&block(3, b"image/webp", b"cover", [1, 1, 24, 0], PNG_1X1)),
         STATED,
       ),
+      ("whole groups", grouped.clone(), STATED),
+      (
+        "whole groups, then a character",
+        format!("{grouped}A"),
+        REFUSED,
+      ),
     ];
     for (row, value, read) in &rows {
       assert_eq!(opusfile(value.as_bytes()), *read, "{row}");
     }
-    let refused_by_ffmpeg = "padding, then xyz";
-    assert!(
-      ffmpeg(rows[1].1.as_bytes()).kept,
-      "{refused_by_ffmpeg}: FFmpeg's reader reads it"
-    );
+    // FFmpeg's reader reads what opusfile refuses for its length.
+    for row in [1, 13] {
+      let (name, value, _) = &rows[row];
+      assert!(
+        ffmpeg(value.as_bytes()).kept,
+        "{name}: FFmpeg's reader reads it"
+      );
+    }
     let others: [(&str, Vec<u8>, Read); 16] = [
       ("a PNG of its depth", png([1, 1, 16, 0]), STATED),
       (
@@ -2119,6 +2144,11 @@ pub(crate) mod tests {
       (
         "a GIF of its screen alone",
         Picture::from_image(3, "", &gif((16, 8), 0)[..13]),
+        PictureRefusal::Image,
+      ),
+      (
+        "a GIF of a size FFmpeg's reader makes 0 by 0",
+        Picture::from_image(3, "", &gif((65_535, 65_535), 0x81)),
         PictureRefusal::Image,
       ),
       (

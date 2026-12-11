@@ -33,7 +33,7 @@
 //!
 //! opusfile and libvorbisfile read more than `hold`'s files: every file a
 //! law writes with an Opus or a Vorbis track, held to what was offered
-//! (`libraries_play`) — twenty-three laws. Each library opens a file's
+//! (`libraries_play`) — twenty-six laws. Each library opens a file's
 //! first stream of its codec, and no other, and offers no way to open
 //! another: of a file of two Opus tracks
 //! (`an_empty_opus_track_beside_another_is_reported_or_refused`), the
@@ -63,11 +63,18 @@
 //! `a_frame_refused_after_a_gap_is_taken_after_a_frame_at_the_tick_named`).
 //!
 //! libavformat's API — what an application of FFmpeg's library is handed,
-//! byte for byte, where `ffprobe` prints it as text — reads the tags, the
-//! attached pictures and the chapters of three laws on comments:
+//! byte for byte, where `ffprobe` prints it as text, after
+//! `avformat_find_stream_info` — reads the tags, the attached pictures,
+//! their sizes and the chapters of six laws on comments:
 //! `the_chapters_of_every_track_read_back_as_one_table_or_are_refused`,
-//! `a_picture_ffmpeg_reads_as_its_block_states_is_not_reported` and
-//! `a_name_ffmpeg_renames_is_reported_where_it_meets_another`.
+//! `a_picture_ffmpeg_reads_as_its_block_states_is_not_reported`,
+//! `what_opusfile_hands_out_of_a_picture_is_reported_by_name`,
+//! `the_size_a_reader_hands_out_of_a_picture_is_reported_where_it_is_not_the_blocks`,
+//! `a_picture_made_of_an_images_bytes_reads_as_its_block_states` and
+//! `a_name_ffmpeg_renames_is_reported_where_it_meets_another`. opusfile's
+//! `op_tags` and `opus_picture_tag_parse` — what it hands an application
+//! of a picture — read the pictures of the four laws on pictures among
+//! them.
 //!
 //! symphonia has no Opus decoder and no video mapping, and opens no file
 //! without a mapping of its own. The `ogg` crate reads Ogg's framing, and
@@ -3783,7 +3790,9 @@ fn a_picture_ffmpeg_reads_as_its_block_states_is_not_reported() {
 /// of a depth, a file's icon of the PNG, the PNG of `image/webp` — and
 /// controls opusfile reads as stated: the PNG of its depth, an icon of a
 /// PNG of 32 by 32, and a GIF and a JPEG of FFmpeg's made blocks of their
-/// own ([`Picture::from_image`]). opusfile (`opus_picture_tag_parse`)
+/// own ([`Picture::from_image`]); and a value of whole groups and a
+/// character after them, which FFmpeg's reader reads and opusfile refuses
+/// for its length. opusfile (`opus_picture_tag_parse`)
 /// refuses what the review has it refuse, and hands out each other
 /// picture's width, height, depth and colours, of the image where it
 /// reads them. The report names opusfile's [`CommentLoss::Picture`] where
@@ -3874,6 +3883,19 @@ fn what_opusfile_hands_out_of_a_picture_is_reported_by_name() {
     assert_eq!(value, base64(&block));
     rows.push((block, value));
   }
+  // A value of whole groups and a character after them: FFmpeg's reader
+  // makes no byte of the character, and opusfile refuses a length that is
+  // no multiple of four.
+  let mut description = b"cover".to_vec();
+  let grouped = loop {
+    let block = sized_block(3, b"image/png", &description, [1, 1, 16, 0], PNG_1X1);
+    if block.len() % 3 == 0 {
+      break block;
+    }
+    description.push(b'.');
+  };
+  let value = format!("{}A", base64(&grouped));
+  rows.push((grouped, value));
   let fields: Vec<(&str, &str)> = rows
     .iter()
     .map(|(_, value)| (FIELD, value.as_str()))
@@ -3883,7 +3905,7 @@ fn what_opusfile_hands_out_of_a_picture_is_reported_by_name() {
   let (ffmpeg, opusfile) = (Reader::Ffmpeg, Reader::Opusfile);
   let refused = |reader| CommentLoss::Picture { reader };
   let resized = |reader| CommentLoss::PictureDimensions { reader };
-  let told: [&[CommentLoss]; 16] = [
+  let told: [&[CommentLoss]; 17] = [
     &[resized(opusfile)],
     &[refused(opusfile)],
     &[refused(opusfile)],
@@ -3900,6 +3922,7 @@ fn what_opusfile_hands_out_of_a_picture_is_reported_by_name() {
     &[],
     &[],
     &[],
+    &[refused(opusfile)],
   ];
   let mut expected = vec![Uncarried::CommentNul { track: 0 }];
   for (at, losses) in told.iter().enumerate() {
@@ -3945,6 +3968,7 @@ fn what_opusfile_hands_out_of_a_picture_is_reported_by_name() {
         Some([32, 32, 32, 0]),
         Some([16, 8, 24, 256]),
         jpeg,
+        None,
       ]
     );
     // Each entry of opusfile's, as opusfile hands the picture out.
@@ -4004,6 +4028,7 @@ fn what_opusfile_hands_out_of_a_picture_is_reported_by_name() {
         (32, 32),
         (16, 8),
         jpeg,
+        png,
       ]
     );
     // Each entry of FFmpeg's, as libavformat hands the picture out.
@@ -4171,6 +4196,7 @@ fn the_size_a_reader_hands_out_of_a_picture_is_reported_where_it_is_not_the_bloc
       "{name}"
     );
     std::fs::write(&path, &ours).expect("the file");
+    libraries_play(&tools, &path, &encoder_spans(&encoded), name);
     if let Some(read) = tools.opusfile_pictures(&path) {
       let read = read.expect("opusfile opens the file");
       let mut opusfile = Vec::new();
