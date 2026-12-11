@@ -1338,10 +1338,24 @@ impl Muxer {
     } else {
       placed.placement
     };
+    // A frame after a VP8 run's second invisible frame or later lies on
+    // the run's page, which no frame before it may end: where it does not
+    // fit, the refusal is the mapping's, by name.
+    let after_run = joins && stream.timeline.ends_unended();
     let laying = stream
       .pages
       .begin(len, placed.position, placement)
-      .map_err(|refusal| MuxRefusal::Page { track, refusal })?;
+      .map_err(|refusal| match refusal {
+        PageRefusal::JoinTooLarge { bytes, most } if after_run => MuxRefusal::Packet {
+          track,
+          refusal: PacketRefusal::Vp8RunPastPage {
+            pts: packet.pts(),
+            bytes,
+            most,
+          },
+        },
+        refusal => MuxRefusal::Page { track, refusal },
+      })?;
     // Admitted: only now is anything changed.
     let passed_over = !stream.times_reported && stream.timeline.passes_over_times(&packet);
     let drops_duration = !stream.durations_reported && stream.timeline.drops_duration(&packet);

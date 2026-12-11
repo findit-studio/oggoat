@@ -782,7 +782,7 @@ pub enum PacketRefusal {
   },
   /// VP8: a key frame inside a run of invisible frames — an invisible
   /// one right after another invisible frame, or one shown right after
-  /// the second, third or fourth invisible frame of a run. A key frame
+  /// the second invisible frame of a run or a later one. A key frame
   /// has its page to itself, and a page that ended on either frame would
   /// end on a count at bit 30 that FFmpeg's reader takes no tick from:
   /// the frame read after it would be read a tick late (see
@@ -795,20 +795,30 @@ pub enum PacketRefusal {
     /// The frame's stated presentation time.
     pts: i64,
   },
-  /// VP8: a fifth invisible frame in a row. A position counts a run at
-  /// bit 30 as FFmpeg's writer does — 0, 1, 2 and 3, and then 0 again —
-  /// and the fifth's position would go back below the fourth's (see
-  /// [`vp8`](self::vp8#the-position)). No encoder is known to make one:
-  /// libvpx makes runs of one.
+  /// VP8: a frame — invisible, or the frame shown after them — that does
+  /// not fit the page of the invisible frames of a run before it, from
+  /// the run's second. No page ends on those, which FFmpeg's reader would
+  /// read a tick late, so they lie on one page with the frame shown after
+  /// them — from the last lacing value of the run's second, where that
+  /// one begins on a page before — and a page holds 255 lacing values and
+  /// 65,025 bytes (see [`vp8`](self::vp8#the-page)). The run is too long,
+  /// or its frames too large, for one page: no layout has the reader read
+  /// them at their times, and the encoder shows a frame sooner. No
+  /// encoder is known to make one: libvpx makes runs of one.
   #[error(
-    "a fifth invisible VP8 frame in a row at {pts} ticks: its count at bit 30 wraps to zero, and its position would go back"
+    "a VP8 frame of {bytes} bytes at {pts} ticks does not fit the page of the run of invisible frames before it, which no page may end on, as FFmpeg's reader would read it a tick late: {most} bytes fit"
   )]
-  Vp8RunTooLong {
+  Vp8RunPastPage {
     /// The frame's stated presentation time.
     pts: i64,
+    /// The frame's bytes.
+    bytes: usize,
+    /// The most that fits: zero where the run leaves the page no lacing
+    /// value.
+    most: usize,
   },
   /// VP8: a frame shown after a gap, right after a frame shown after the
-  /// second, third or fourth invisible frame of a run. That frame ends on
+  /// second invisible frame of a run, or a later one. That frame ends on
   /// the page of the invisible frame before it, which no page may end on,
   /// so it does not begin its page; and FFmpeg's reader reads a gap only
   /// into a frame whose page begins with the frame before it, or with
@@ -909,8 +919,8 @@ pub(crate) struct Before {
   pub(crate) gap: bool,
   /// It is a key frame, which ends its page.
   pub(crate) key: bool,
-  /// VP8: no page may end on it — an invisible frame its run's second,
-  /// third or fourth — and the frame after it ends on its page.
+  /// VP8: no page may end on it — an invisible frame its run's second
+  /// or later — and the frame after it ends on its page.
   pub(crate) unended: bool,
   /// VP8: it is a frame shown that ends on the page of such a frame.
   pub(crate) after_run: bool,

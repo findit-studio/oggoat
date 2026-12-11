@@ -176,6 +176,20 @@ impl RawStream {
 ///   does states a position, and positions do not go back;
 /// - every first page lies before any page that is not one.
 pub fn streams(pages: &[RawPage]) -> Vec<RawStream> {
+  streams_where(pages, true)
+}
+
+/// [`streams`], of a stream whose positions may go back: FFmpeg's
+/// writer's of a run of five invisible VP8 frames or more, which counts
+/// the fifth 0 again at bit 30 (`oggenc.c` 739–748). Each position is
+/// read as it is; the rest is held as [`streams`] holds it.
+#[allow(dead_code)]
+pub fn streams_going_back(pages: &[RawPage]) -> Vec<RawStream> {
+  streams_where(pages, false)
+}
+
+/// [`streams`], positions held not to go back where `climbing`.
+fn streams_where(pages: &[RawPage], climbing: bool) -> Vec<RawStream> {
   let mut order = Vec::new();
   let mut by_serial: BTreeMap<u32, Vec<RawPage>> = BTreeMap::new();
   let mut past_first_pages = false;
@@ -197,11 +211,11 @@ pub fn streams(pages: &[RawPage]) -> Vec<RawStream> {
   }
   order
     .into_iter()
-    .map(|serial| stream(serial, by_serial.remove(&serial).unwrap()))
+    .map(|serial| stream(serial, by_serial.remove(&serial).unwrap(), climbing))
     .collect()
 }
 
-fn stream(serial: u32, pages: Vec<RawPage>) -> RawStream {
+fn stream(serial: u32, pages: Vec<RawPage>, climbing: bool) -> RawStream {
   /// A packet whose last segment has not come.
   struct Open {
     data: Vec<u8>,
@@ -247,7 +261,7 @@ fn stream(serial: u32, pages: Vec<RawPage>) -> RawStream {
         "{serial:#x}: no position on a page at {at} that completes a packet"
       );
       assert!(
-        page.granule >= last_granule,
+        !climbing || page.granule >= last_granule,
         "{serial:#x}: the position went back at {at}"
       );
       last_granule = page.granule;

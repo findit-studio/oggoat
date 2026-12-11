@@ -14,7 +14,7 @@ use oggoat::{
   comment::{Chapter, Comment, CommentAt, CommentLoss, CommentRefusal, VENDOR},
   mapping::{EndRefusal, HeaderRefusal, Packet, PacketRefusal, flac, opus, theora, vorbis, vp8},
   mux::{Codec, MuxOpenError, MuxRefusal, Muxer, Options, Pages, Track, Uncarried},
-  page::{BODY_BYTES_MAX, PageRefusal, Serial},
+  page::{BODY_BYTES_MAX, Serial},
 };
 use proptest::prelude::*;
 use support::{RawStream, read_with_ogg_crate, synth};
@@ -611,18 +611,18 @@ fn vp8_read_times(stream: &RawStream) -> Vec<i64> {
 }
 
 /// **A run of invisible VP8 frames is read at its times, wherever it
-/// falls**: one to four invisible frames in a row — after frames shown,
+/// falls**: one to nine invisible frames in a row — after frames shown,
 /// after an invisible key frame that opens the stream, at the stream's
 /// end, with a gap after them or none — counted 0, 1, 2 and 3 at bit 30
-/// as FFmpeg's writer counts them, with whatever page rule. FFmpeg's
-/// reader takes a tick from a page that ends on a count of zero, and from
-/// no other (`vp8_gptopts`): no page ends on another but the track's
-/// last, whose run leaves on a page of its own, and every frame shown is
-/// read at its time by the reader's rule ([`vp8_read_times`]). A key
-/// frame inside a run, a fifth invisible frame in a row, a frame after a
-/// gap right after a frame shown on a run's page, and a frame after a
-/// run's second or later longer than its page holds beside the run are
-/// refused by name.
+/// as FFmpeg's writer counts them, and 3 from then on, with whatever page
+/// rule. FFmpeg's reader takes a tick from a page that ends on a count of
+/// zero, and from no other (`vp8_gptopts`): no page ends on another but
+/// the track's last, whose run leaves on a page of its own, and every
+/// frame shown is read at its time by the reader's rule
+/// ([`vp8_read_times`]). A key frame inside a run, a frame after a gap
+/// right after a frame shown on a run's page, and a frame after a run's
+/// second or later — shown or not — longer than its page holds beside the
+/// run are refused by name.
 #[test]
 fn a_run_of_invisible_vp8_frames_is_read_at_its_times() {
   let material = Material::new();
@@ -643,12 +643,23 @@ fn a_run_of_invisible_vp8_frames_is_read_at_its_times() {
     (false, true, 0),
     (false, true, 0),
     (false, true, 2),
+    // A run of nine.
+    (false, false, 0),
+    (false, false, 0),
+    (false, false, 0),
+    (false, false, 0),
+    (false, false, 0),
     (false, false, 0),
     (false, false, 0),
     (false, false, 0),
     (false, false, 0),
     (false, true, 0),
     (false, true, 0),
+    // And the stream ends on a run of six.
+    (false, false, 0),
+    (false, false, 0),
+    (false, false, 0),
+    (false, false, 0),
     (false, false, 0),
     (false, false, 0),
   ];
@@ -696,13 +707,7 @@ fn a_run_of_invisible_vp8_frames_is_read_at_its_times() {
     };
     let named = |refusal| MuxRefusal::Packet { track: 0, refusal };
     for (index, (key, shown, gap)) in frames.into_iter().enumerate() {
-      if run == 4 {
-        assert_eq!(
-          refused(&mut muxer, false, false, at),
-          named(PacketRefusal::Vp8RunTooLong { pts: at }),
-          "{options:?}, before frame {index}"
-        );
-      } else if run > 0 {
+      if run > 0 {
         assert_eq!(
           refused(&mut muxer, true, false, at),
           named(PacketRefusal::Vp8KeyInRun { pts: at }),
@@ -717,23 +722,24 @@ fn a_run_of_invisible_vp8_frames_is_read_at_its_times() {
         );
         // A frame after it ends on its page, with the run from its
         // second: the end of that one, a lacing value, and each after it
-        // whole, one more.
+        // whole, one more. A frame longer, shown or not, is refused by
+        // name (`a_run_of_invisible_vp8_frames_fills_its_page`).
         let most = (255 - run) * 255 + 254;
-        let long = synth::vp8_frame(false, true, 98, most + 1);
-        assert_eq!(
-          muxer
-            .write(0, Packet::new(&long, at, 1))
-            .map(|_| ())
-            .expect_err("a frame too long"),
-          MuxRefusal::Page {
-            track: 0,
-            refusal: PageRefusal::JoinTooLarge {
+        for shown in [true, false] {
+          let long = synth::vp8_frame(false, shown, 98, most + 1);
+          assert_eq!(
+            muxer
+              .write(0, Packet::new(&long, at, u64::from(shown)))
+              .map(|_| ())
+              .expect_err("a frame too long"),
+            named(PacketRefusal::Vp8RunPastPage {
+              pts: at,
               bytes: most + 1,
               most
-            }
-          },
-          "{options:?}, before frame {index}"
-        );
+            }),
+            "{options:?}, before frame {index}"
+          );
+        }
       }
       if after_run {
         // Of a frame after a gap itself, by that name.
@@ -788,6 +794,94 @@ fn a_run_of_invisible_vp8_frames_is_read_at_its_times() {
       }
     }
   }
+}
+
+/// **A run of invisible VP8 frames fills its page, and a frame past it is
+/// refused by name**: frames of 3,811 bytes — of the libvpx alternate
+/// reference the review repeated, fifteen lacing values each — after a
+/// key frame, as many as a page holds from the run's second: that one's
+/// last lacing value and sixteen whole, eighteen frames. The nineteenth
+/// is refused by name, saying what fits, and the muxer is as it was; a
+/// frame shown after the run one byte longer than that is refused the
+/// same, and one as long is taken, ending the page the run fills to its
+/// 255th lacing value. Each frame shown is read at its time by the
+/// reader's rule ([`vp8_read_times`]).
+#[test]
+fn a_run_of_invisible_vp8_frames_fills_its_page() {
+  let material = Material::new();
+  let mut out = Vec::new();
+  let mut muxer = opened(&material, &[Kind::Vp8], Options::default(), &mut out);
+  write(
+    &mut muxer,
+    0,
+    &synth::vp8_frame(true, true, 0, 50),
+    0,
+    1,
+    &mut out,
+  );
+  let hidden = synth::vp8_frame(false, false, 1, 3811);
+  let mut run = 0;
+  let refusal = loop {
+    match muxer.write(0, Packet::new(&hidden, 1, 0)) {
+      Ok(pages) => {
+        drain(pages, &mut out);
+        run += 1;
+      }
+      Err(refusal) => break refusal,
+    }
+  };
+  let most = 13 * 255 + 254;
+  let past = |bytes| MuxRefusal::Packet {
+    track: 0,
+    refusal: PacketRefusal::Vp8RunPastPage {
+      pts: 1,
+      bytes,
+      most,
+    },
+  };
+  assert_eq!((run, refusal), (18, past(3811)));
+  assert!(refusal.to_string().contains("which no page may end on"));
+  let long = synth::vp8_frame(false, true, 2, most + 1);
+  assert_eq!(
+    muxer.write(0, Packet::new(&long, 1, 1)).map(|_| ()),
+    Err(past(most + 1))
+  );
+  let fits = synth::vp8_frame(false, true, 2, most);
+  write(&mut muxer, 0, &fits, 1, 1, &mut out);
+  write(
+    &mut muxer,
+    0,
+    &synth::vp8_frame(false, true, 3, 50),
+    2,
+    1,
+    &mut out,
+  );
+  drain(muxer.finish().expect("an end"), &mut out);
+
+  let streams = read_back(&out);
+  let stream = &streams[0];
+  let packets = &stream.packets[2..];
+  assert_eq!(packets.len(), 1 + 18 + 2);
+  // The page the frame shown after the run ends: the run from its
+  // second, full.
+  let page = packets[19].last_page;
+  assert_eq!(packets[2].first_page + 1, page);
+  assert!(
+    packets[2..=19]
+      .iter()
+      .all(|packet| packet.last_page == page)
+  );
+  assert_eq!(stream.pages[page].segments.len(), 255);
+  // The page before carried the second's last lacing value to this one;
+  // the run's first frame ends a page before, of a count of zero.
+  assert!(packets[1].last_page < page);
+  assert_eq!(
+    stream.pages[packets[1].last_page].granule,
+    packets[1].granule
+  );
+  assert_eq!(packets[1].granule >> 30 & 3, 0);
+  assert_eq!(vp8_read_times(stream)[19], 1);
+  assert_eq!(vp8_read_times(stream)[20], 2);
 }
 
 /// **A refused call changes nothing, and is named**: before the headers,
@@ -2419,21 +2513,21 @@ impl Model {
         // FFmpeg's writer (`ogg_write_packet_internal`, `oggenc.c`): the
         // frames through this one above bit 32; a shown frame's three at
         // bit 30, an invisible one's the invisible frames before it since
-        // the last shown, 0 to 3; the packets since the key frame at bit
-        // 3. An invisible frame is counted with the frame shown after it
-        // (`vp8_gptopts`, `oggparsevp8.c`), and takes no time: here it
-        // states the times libavcodec gives it, the next frame's. No key
-        // frame comes inside a run, nor a fifth invisible frame in a row:
-        // both are refused.
+        // the last shown, 0 to 3 — this writer's held at 3 from a run's
+        // fourth on, where FFmpeg's counts the fifth 0 again; the packets
+        // since the key frame at bit 3. An invisible frame is counted with
+        // the frame shown after it (`vp8_gptopts`, `oggparsevp8.c`), and
+        // takes no time: here it states the times libavcodec gives it, the
+        // next frame's. No key frame comes inside a run, which is refused.
         let key = (key && self.run < 2) || first;
-        let hidden = long && !key && self.run < 4;
-        // A frame after a run's second or later ends on that one's page,
-        // with the run from its second: of at most three such frames, of
-        // 79 lacing values each, a page holds them all.
-        let len = if self.run >= 2 { len.min(20_000) } else { len };
+        let hidden = long && !key && self.run < 9;
+        // A frame after a run's second or later joins that one's page,
+        // with the run from its second: of at most nine such frames, of
+        // 28 lacing values each, a page holds them all.
+        let len = if self.run >= 2 { len.min(7_000) } else { len };
         self.distance = if key { 0 } else { self.distance + 1 };
         let count = pts as u64 + 1;
-        let invisible = if hidden { self.run } else { 3 };
+        let invisible = if hidden { self.run.min(3) } else { 3 };
         self.run = if hidden { self.run + 1 } else { 0 };
         let position = count << 32 | invisible << 30 | self.distance << 3;
         if hidden {

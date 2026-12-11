@@ -2296,10 +2296,12 @@ fn vp8_fields(position: u64) -> (u64, u64, u64) {
 
 /// **A run of invisible VP8 frames is counted as FFmpeg's writer counts
 /// it, and read at its times**: libvpx's alternate references, each
-/// given one to four times in a row, the stream whole or ended on the
-/// first run. Packet for packet where both end a page, the positions are
-/// those FFmpeg's own writer gives the same packets — the frames, the
-/// count of the run at bit 30, 0 to 3, and the distance — and this
+/// given one to six and nine times in a row, the stream whole, ended on
+/// the first run, or on the frame shown after it. Packet for packet where
+/// both end a page, the positions are those FFmpeg's own writer gives the
+/// same packets — the frames, the count of the run at bit 30, 0 to 3, and
+/// the distance — but past a run's fourth frame, which FFmpeg's writer
+/// counts 0 again, its position going back, and this writer 3; and this
 /// writer ends no page on a run's second frame or later, which FFmpeg's
 /// reader would read a tick late (`vp8_gptopts`), but the track's last.
 /// FFmpeg's demuxer reads every frame shown at the time its encoder
@@ -2337,13 +2339,14 @@ fn vp8_runs_are_counted_as_ffmpegs_writer_counts_them() {
     .iter()
     .position(|packet| !shown(packet))
     .expect("an alternate reference");
-  for run in 1..=4 {
+  let mut went_back = false;
+  for run in [1, 2, 3, 4, 5, 6, 9] {
     let mut packets = Vec::new();
     for packet in &encoded.packets {
       let times = if shown(packet) { 1 } else { run };
       packets.extend(std::iter::repeat_n(packet.clone(), times));
     }
-    for end in [packets.len(), first + run] {
+    for end in [packets.len(), first + run, first + run + 1] {
       let context = format!("runs of {run}, ended at {end}");
       let stream = Encoded {
         streams: encoded.streams.clone(),
@@ -2377,11 +2380,24 @@ fn vp8_runs_are_counted_as_ffmpegs_writer_counts_them() {
       let (theirs, complaints) = tools.remux_each(&path);
       assert_eq!(complaints, "", "{context}");
       let ours = &read_back(&each)[0].packets[2..];
-      let theirs = &support::streams(&support::pages(&theirs))[0].packets[2..];
+      // FFmpeg's writer counts a run's fifth frame 0 again, below the
+      // fourth's 3: its position goes back where the two are counted the
+      // same frames.
+      let theirs = support::streams_going_back(&support::pages(&theirs));
+      let positions: Vec<u64> = theirs[0]
+        .pages
+        .iter()
+        .filter(|page| page.completed() > 0)
+        .map(|page| page.granule)
+        .collect();
+      let goes_back = positions.windows(2).any(|pair| pair[1] < pair[0]);
+      assert!(!goes_back || run > 4, "{context}");
+      went_back |= goes_back;
+      let theirs = &theirs[0].packets[2..];
       assert_eq!(ours.len(), packets.len(), "{context}");
       assert_eq!(theirs.len(), packets.len(), "{context}");
       let last = packets.len() - 1;
-      let mut compared = [0; 5];
+      let mut compared = [0; 10];
       for (number, (ours, theirs)) in ours.iter().zip(theirs).enumerate() {
         assert_eq!(ours.data, theirs.data, "{context}: packet {number}");
         let nth = nth_in_run[number];
@@ -2398,15 +2414,17 @@ fn vp8_runs_are_counted_as_ffmpegs_writer_counts_them() {
           // below), and its writer counts it from there.
           let (frames, count, distance) = vp8_fields(theirs.granule);
           let late = number == last && nth > 2;
-          assert_eq!(
-            vp8_fields(ours.granule),
-            (frames - u64::from(late), count, distance),
-            "{context}: packet {number}"
-          );
-          let (_, count, _) = vp8_fields(ours.granule);
+          // FFmpeg's writer counts a run's fifth frame 0 again; this one
+          // holds the count at 3.
           assert_eq!(
             count,
-            if nth == 0 { 3 } else { nth - 1 },
+            if nth == 0 { 3 } else { (nth - 1) % 4 },
+            "{context}: packet {number}"
+          );
+          let held = if nth == 0 { 3 } else { (nth - 1).min(3) };
+          assert_eq!(
+            vp8_fields(ours.granule),
+            (frames - u64::from(late), held, distance),
             "{context}: packet {number}"
           );
           compared[nth as usize] += 1;
@@ -2450,6 +2468,9 @@ fn vp8_runs_are_counted_as_ffmpegs_writer_counts_them() {
       );
     }
   }
+  // Where this writer is held to a run of five or more, FFmpeg's writer's
+  // position goes back.
+  assert!(went_back);
 }
 
 /// The decoded frames `framecrc` printed: the time and the checksum of
@@ -3858,9 +3879,9 @@ fn only_keyframes_mended(complaints: &str) -> bool {
 /// one frame, and the encoder's frames as they are, later by 100 ticks,
 /// with gaps of two ticks among them and before the last, each frame
 /// stating the time to the next, a tick, or nothing; and for VP8 each
-/// alternate reference given two and three times in a row, a run of
-/// invisible frames, at its times and with gaps — written with the page
-/// rules of [`timing_options`].
+/// alternate reference given two, three, five and nine times in a row, a
+/// run of invisible frames, at its times and with gaps — written with the
+/// page rules of [`timing_options`].
 /// FFmpeg's demuxer reads every frame shown at the time offered, and an
 /// invisible VP8 frame at the time of the frame shown after it; FFmpeg
 /// decodes the pictures of its own file of the encoder's frames, each at
@@ -3906,10 +3927,10 @@ fn video_is_read_at_the_times_offered() {
       dir: tempfile::tempdir().expect("a directory"),
     };
     let one = with_packets(encoded.packets[..1].to_vec());
-    // Runs of two and three invisible frames: each of libvpx's alternate
-    // references, given again.
+    // Runs of two, three, five and nine invisible frames: each of
+    // libvpx's alternate references, given again.
     let runs: Vec<Encoded> = if vp8 {
-      [2, 3]
+      [2, 3, 5, 9]
         .map(|run| {
           let mut packets = Vec::new();
           for packet in &encoded.packets {

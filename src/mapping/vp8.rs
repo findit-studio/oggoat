@@ -27,12 +27,15 @@
 //! byte's bits 0 and 4 (RFC 6386, section 9.1).
 //!
 //! FFmpeg's writer counts the fifth frame of a run 0 again, below the
-//! fourth's 3: its position would go back, and the fifth is refused by
-//! name ([`PacketRefusal::Vp8RunTooLong`]). And it counts a stream that
-//! opens on an invisible frame from the header's position, 1 at bit 30,
-//! where this writer counts it 0, as the first of its run: its reader
-//! reads the page that ends on it — alone, as a key frame lies — at a
-//! count of 1 a tick late (see [the page](self#the-page)).
+//! fourth's 3, and its position goes back. This writer keeps the count at
+//! 3 from the fourth frame on, and the position climbs by the distance
+//! from the key frame: no page ends on a run's second frame or later (see
+//! [the page](self#the-page)), so no reader reads those counts, and each
+//! frame of a run of any length is read at its time. And FFmpeg's writer
+//! counts a stream that opens on an invisible frame from the header's
+//! position, 1 at bit 30, where this writer counts it 0, as the first of
+//! its run: its reader reads the page that ends on it — alone, as a key
+//! frame lies — at a count of 1 a tick late.
 //!
 //! # A frame's time
 //!
@@ -66,8 +69,7 @@
 //! not a key frame ([`PacketRefusal::StartsOnInterFrame`]), a frame past
 //! the 32 bits the frames are counted in
 //! ([`PacketRefusal::Vp8FrameCount`]) or the 27 the distance is
-//! ([`PacketRefusal::KeyFrameDistance`]), and a fifth invisible frame in a
-//! row ([`PacketRefusal::Vp8RunTooLong`]).
+//! ([`PacketRefusal::KeyFrameDistance`]).
 //!
 //! # The page
 //!
@@ -85,22 +87,22 @@
 //! that ends on a zero at bit 30, and from no other (`vp8_gptopts`,
 //! `oggparsevp8.c` 79–99): it reads a page that ends on a run's first
 //! frame at the end of the frame shown before it, and one that ended on
-//! the second, third or fourth a tick later. So no page ends on those:
-//! the frame after each ends on its page, which begins with the run from
-//! its second frame, or with the last lacing value of that one where a
-//! page does not hold them whole
-//! ([`Placement::WithPrevious`](crate::page::Placement::WithPrevious)).
-//! A frame after them that does not fit that page is refused by the
-//! framing
-//! ([`PageRefusal::JoinTooLarge`](crate::page::PageRefusal::JoinTooLarge)):
-//! of at most four frames of a run, the first a page may end on, a page
-//! holds every frame up to some 64 KB.
+//! the second or a later one a tick later. So no page ends on those: the
+//! frame after each ends on its page, which begins with the run from its
+//! second frame, or with the last lacing value of that one where a page
+//! does not hold them whole
+//! ([`Placement::WithPrevious`](crate::page::Placement::WithPrevious)),
+//! and ends on the frame shown after the run. A page holds 255 lacing
+//! values and 65,025 bytes: a frame that does not fit that page beside
+//! the run before it, invisible or shown, is refused by name
+//! ([`PacketRefusal::Vp8RunPastPage`]) — no layout reads it at its time,
+//! and the encoder shows a frame sooner.
 //! No page of frames is the last, which the reader would time forward,
 //! an invisible frame a frame long. So each frame is read at its time, a
 //! run's frames and the frame shown after the run among them, wherever
 //! the pages fall — as `vp8_runs_are_counted_as_ffmpegs_writer_counts_them`
 //! and `video_is_read_at_the_times_offered` hold of libvpx's runs of one
-//! and of runs of two to four made from them.
+//! and of runs of two to nine made from them.
 //!
 //! What no layout lets the reader read is refused by name. A key frame
 //! inside a run — an invisible one after another invisible frame, or one
@@ -161,10 +163,6 @@ const DISTANCE_MAX: u64 = (1 << 27) - 1;
 
 /// The most a term of the aspect ratio states: 24 bits.
 const ASPECT_MAX: u32 = (1 << 24) - 1;
-
-/// The most invisible frames in a row: what the two bits at bit 30
-/// count, 0 to 3, before they wrap.
-const RUN_MAX: u8 = 4;
 
 /// A stream's parameters, judged: what its first packet states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -285,8 +283,7 @@ impl Timeline {
   }
 
   /// Whether the last frame is one no page may end on: an invisible
-  /// frame its run's second, third or fourth (see [the
-  /// page](self#the-page)).
+  /// frame its run's second or later (see [the page](self#the-page)).
   #[cfg(any(feature = "alloc", test))]
   pub(crate) const fn ends_unended(&self) -> bool {
     matches!(self.last, Some((_, before)) if before.unended)
@@ -303,10 +300,10 @@ impl Timeline {
       return Err(PacketRefusal::StartsOnInterFrame);
     }
     let pts = packet.pts();
-    let run = if shown { 0 } else { self.run + 1 };
-    if run > RUN_MAX {
-      return Err(PacketRefusal::Vp8RunTooLong { pts });
-    }
+    // The run is read as one frame or more, and counted to three: where
+    // it stops at 255, a page holds no more of it, from its second frame,
+    // than 255 lacing values.
+    let run = if shown { 0 } else { self.run.saturating_add(1) };
     // An invisible key frame its run's second or later has its page to
     // itself, and that page would end on it.
     if key && run > 1 {
@@ -373,11 +370,11 @@ impl Timeline {
     };
     // Three on a frame shown, and on an invisible one the invisible
     // frames before it since the last shown, as FFmpeg's writer counts
-    // them. The reader takes a tick from the count of a page that ends on
-    // a frame of zero, and from no other (`vp8_gptopts`): no page ends on
-    // an invisible frame of another count, and the frame after it ends on
-    // its page.
-    let invisible = if shown { 3 } else { u64::from(run - 1) };
+    // them, and three past three, where it wraps. The reader takes a tick
+    // from the count of a page that ends on a frame of zero, and from no
+    // other (`vp8_gptopts`): no page ends on an invisible frame of another
+    // count, and the frame after it ends on its page.
+    let invisible = if shown { 3 } else { u64::from(run - 1).min(3) };
     let unended = !shown && invisible != 0;
     let distance = match self.last {
       Some((last, _)) if !key => (last >> 3 & DISTANCE_MAX) + 1,
@@ -766,15 +763,15 @@ mod tests {
   /// **A run of invisible frames is counted as FFmpeg's writer counts it,
   /// and no page ends inside it where its reader would read it late**:
   /// after frames shown, after an invisible key frame that opens the
-  /// stream, and after one that opens a run, a run of one to four —
+  /// stream, and after one that opens a run, a run of one to nine —
   /// whatever times each states — is counted one past the last frame
-  /// shown, 0, 1, 2 and 3 at bit 30 (`oggenc.c` 744–745), and the frame
-  /// shown after it at its own time. FFmpeg's reader takes a tick from a
-  /// page that ends on a count of zero, and from no other
-  /// (`vp8_gptopts`): every frame after a run's second or later ends on
-  /// its page. A key frame there — or an invisible one after any
-  /// invisible frame — is refused by name, as is a fifth frame in a row,
-  /// whose count would wrap and its position go back, and a frame after
+  /// shown, 0, 1, 2 and 3 at bit 30 (`oggenc.c` 744–745) and 3 from then
+  /// on, where FFmpeg's writer wraps to 0, each position above the one
+  /// before it; and the frame shown after it at its own time. FFmpeg's
+  /// reader takes a tick from a page that ends on a count of zero, and
+  /// from no other (`vp8_gptopts`): every frame after a run's second or
+  /// later ends on its page. A key frame there — or an invisible one
+  /// after any invisible frame — is refused by name, as is a frame after
   /// a gap right after a frame shown that ends on a run's page.
   #[test]
   fn a_run_of_invisible_frames_is_counted_as_ffmpegs_writer_counts_it() {
@@ -787,7 +784,7 @@ mod tests {
       (&[KEY, INTER, HIDDEN_KEY], 2, 1),
     ];
     for (lead, shown, opened) in leads {
-      for run in opened.max(1)..=u64::from(RUN_MAX) {
+      for run in opened.max(1)..=9 {
         let at = shown as i64;
         let mut timeline = timeline();
         let mut pts = 0;
@@ -799,6 +796,7 @@ mod tests {
           pts += i64::from(data[0] >> 4 & 1);
         }
         assert_eq!(pts, at);
+        let mut below = 0;
         for nth in opened..run {
           // The run's frame after `nth` of it, and the place the one
           // before it leaves it.
@@ -817,7 +815,8 @@ mod tests {
             let (_, placed) = timeline
               .place(&packet)
               .unwrap_or_else(|refusal| panic!("after {lead:?}, {nth}: {refusal}"));
-            assert_eq!(placed.position.get() >> 30, (shown + 1) << 2 | nth);
+            assert_eq!(placed.position.get() >> 30, (shown + 1) << 2 | nth.min(3));
+            assert!(placed.position.get() > below, "after {lead:?}, {nth}");
             assert_eq!(placed.placement, placement, "after {lead:?}, {nth}");
             // The time FFmpeg's reader takes of a page that ends on it:
             // the end of the frame shown before it — or, where no page
@@ -827,18 +826,15 @@ mod tests {
               at + i64::from(nth != 0)
             );
           }
-          timeline = timeline
+          let placed;
+          (timeline, placed) = timeline
             .place(&Packet::new(HIDDEN, at, 0))
-            .expect("an invisible frame")
-            .0;
+            .expect("an invisible frame");
+          below = placed.position.get();
           assert_eq!(timeline.ends_unended(), nth != 0);
           assert_eq!(
             timeline.place(&Packet::new(HIDDEN_KEY, at, 0)),
-            Err(if nth + 1 == u64::from(RUN_MAX) {
-              PacketRefusal::Vp8RunTooLong { pts: at }
-            } else {
-              PacketRefusal::Vp8KeyInRun { pts: at }
-            })
+            Err(PacketRefusal::Vp8KeyInRun { pts: at })
           );
           // A key frame shown has its page to itself: after the run's
           // first, which a page may end on, and not after the others.
@@ -852,12 +848,6 @@ mod tests {
             assert_eq!(key, Err(PacketRefusal::Vp8KeyInRun { pts: at }));
           }
         }
-        if run == u64::from(RUN_MAX) {
-          assert_eq!(
-            timeline.place(&Packet::new(HIDDEN, at, 0)),
-            Err(PacketRefusal::Vp8RunTooLong { pts: at })
-          );
-        }
         // The frame shown after the run, on the page of the run's last
         // where that one is its second or later; and a frame after a gap
         // after it is refused there, as it cannot begin its page.
@@ -865,6 +855,7 @@ mod tests {
           .place(&Packet::new(INTER, at, 1))
           .expect("the frame shown after the run");
         assert_eq!(placed.position.get() >> 30, (shown + 1) << 2 | 3);
+        assert!(placed.position.get() > below);
         assert_eq!((placed.start, placed.end), (at, at + 1));
         let joins = run > 1;
         assert_eq!(placed.placement == Placement::WithPrevious, joins);
