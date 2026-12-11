@@ -35,13 +35,14 @@
 //! (`libraries_play`) — fifteen laws. Each library opens a file's first
 //! stream of its codec, and no other: of a file of two Opus tracks
 //! (`an_empty_opus_track_beside_another_is_reported_or_refused`), the
-//! second is read by FFmpeg alone. The other ten laws write no stream
+//! second is read by FFmpeg alone. The other eleven laws write no stream
 //! either library opens — FLAC (`flac_reads_back_by_every_reader`,
 //! `a_flac_stream_that_begins_late_is_refused`), Theora
 //! (`theora_reads_back_by_every_reader`,
 //! `a_theora_header_is_as_long_as_ffmpegs_reader_keeps`,
 //! `a_frame_too_long_after_a_gap_is_taken_after_a_frame_at_the_tick_named`), VP8
 //! (`vp8_reads_back_by_every_reader`,
+//! `a_vp8_aspect_ratio_is_read_as_stated_or_refused`,
 //! `vp8_runs_are_counted_as_ffmpegs_writer_counts_them`,
 //! `vp8_with_invisible_frames_reads_back_by_every_reader`), and both
 //! (`video_is_read_at_the_times_offered`,
@@ -1608,6 +1609,61 @@ fn a_comment_past_a_page_decodes_as_a_short_one_does() {
       "{arguments:?}"
     );
     symphonia_reads_the_audio(&encoded, &ours);
+  }
+}
+
+/// **A VP8 pixel aspect ratio is read as stated, or refused**: libvpx's
+/// frames written with a ratio of 4:3, and with none — `0:1`, as FFmpeg
+/// writes one it does not know; FFmpeg's demuxer reads 4:3, and a ratio
+/// not known (`N/A`). A ratio of 2:0 — a numerator over nothing, which
+/// FFmpeg's reader takes for a ratio not known too — is refused by name
+/// ([`HeaderRefusal::Vp8AspectOverZero`]).
+///
+/// Before this law 2:0 was taken, and read as `N/A`: its numerator lost.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn a_vp8_aspect_ratio_is_read_as_stated_or_refused() {
+  let law = "a_vp8_aspect_ratio_is_read_as_stated_or_refused";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["libvpx"]) {
+    return;
+  }
+  let encoded = tools.encode(
+    &["testsrc2=size=160x120:rate=25:duration=0.2"],
+    &["-c:v", "libvpx", "-b:v", "300k"],
+  );
+  let header = vp8::Header::new(160, 120, (25, 1)).expect("a header");
+  assert_eq!(
+    header.with_aspect_ratio(2, 0),
+    Err(HeaderRefusal::Vp8AspectOverZero { numerator: 2 })
+  );
+  // FFprobe's JSON states no ratio it does not know, where its text
+  // prints `N/A`.
+  for ((numerator, denominator), read) in [((4, 3), Some("4:3")), ((0, 1), None)] {
+    let header = header
+      .with_aspect_ratio(numerator, denominator)
+      .expect("a ratio");
+    let tracks = [Track::new(Serial::new(serial(0)), Codec::Vp8(header))];
+    let mut writer = Writer::open(Vec::new(), &tracks, Options::default()).expect("a table");
+    for packet in packets_of(&encoded, 0) {
+      writer
+        .write(0, Packet::new(&packet.data, packet.pts, 1))
+        .expect("a frame");
+    }
+    let (bytes, _) = writer.finish_into_sink().expect("an end");
+    let path = encoded
+      .dir
+      .path()
+      .join(format!("aspect-{numerator}-{denominator}.ogg"));
+    std::fs::write(&path, bytes).expect("the file");
+    let probed = tools.probe(&path);
+    assert_eq!(probed.complaints, "", "{numerator}:{denominator}");
+    assert_eq!(
+      probed.streams()[0]["sample_aspect_ratio"].as_str(),
+      read,
+      "{numerator}:{denominator}"
+    );
+    assert_eq!(probed.packets_of(0).len(), 5, "{numerator}:{denominator}");
   }
 }
 

@@ -381,6 +381,17 @@ pub enum HeaderRefusal {
     /// The denominator.
     denominator: u32,
   },
+  /// VP8: an aspect ratio of a numerator other than zero over a
+  /// denominator of zero, which states no ratio. FFmpeg's reader takes it
+  /// for a ratio not known, as it takes `0:1`, the one a numerator of zero
+  /// states ([`vp8::Header::with_aspect_ratio`]): the numerator is lost.
+  #[error(
+    "a VP8 aspect ratio of {numerator}:0 states no ratio: FFmpeg's reader takes it for one not known"
+  )]
+  Vp8AspectOverZero {
+    /// The numerator.
+    numerator: u32,
+  },
 }
 
 /// A refusal of a packet by its mapping's rule: the stream's positions

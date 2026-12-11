@@ -200,7 +200,8 @@ impl Header {
 
   /// The pixel aspect ratio, each term within 24 bits. A numerator of
   /// zero states none, as FFmpeg writes a stream whose ratio it does not
-  /// know.
+  /// know; another numerator over a denominator of zero states none too,
+  /// and is refused ([`HeaderRefusal::Vp8AspectOverZero`]).
   pub fn with_aspect_ratio(
     mut self,
     numerator: u32,
@@ -211,6 +212,9 @@ impl Header {
         numerator,
         denominator,
       });
+    }
+    if numerator != 0 && denominator == 0 {
+      return Err(HeaderRefusal::Vp8AspectOverZero { numerator });
     }
     self.aspect = (numerator, denominator);
     Ok(self)
@@ -549,6 +553,15 @@ mod tests {
       })
     );
     assert!(header.with_aspect_ratio(ASPECT_MAX, ASPECT_MAX).is_ok());
+    // A numerator over nothing states no ratio; nothing over nothing
+    // states none, as a numerator of zero does.
+    assert_eq!(
+      header.with_aspect_ratio(2, 0),
+      Err(HeaderRefusal::Vp8AspectOverZero { numerator: 2 })
+    );
+    assert!(header.with_aspect_ratio(0, 0).is_ok());
+    assert!(header.with_aspect_ratio(0, 1).is_ok());
+    assert!(header.with_aspect_ratio(4, 3).is_ok());
   }
 
   /// **A position is the frames, the invisible count and the distance**,
