@@ -1452,6 +1452,8 @@ mod tests {
   #[test]
   #[cfg(feature = "alloc")]
   fn a_picture_is_read_as_written_only_where_ffmpegs_reader_reads_all_of_it() {
+    use std::format;
+
     let block = |kind, mime: &[u8], description: &[u8], size, data: &[u8]| {
       picture(kind, mime, description, size, data)
     };
