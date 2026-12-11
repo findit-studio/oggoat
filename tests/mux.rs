@@ -2096,6 +2096,50 @@ fn a_track_a_library_reader_never_opens_is_reported_by_the_reader() {
   assert_eq!(report(&KINDS.map(|kind| material.codec(kind))), []);
   assert_eq!(opusfile.to_string(), "opusfile");
   assert_eq!(vorbisfile.to_string(), "libvorbisfile");
+
+  // A GIF's screen of 16 by 8, stated so: read as stated by both. Of
+  // whole groups of base64 and a character after them, it is no multiple
+  // of four long, which opusfile refuses and FFmpeg's reader reads.
+  let gif = b"GIF89a\x10\x00\x08\x00\x00\x00\x00";
+  let mut description = String::new();
+  let block = loop {
+    let block = synth::sized_block(3, b"image/gif", description.as_bytes(), [16, 8, 24, 0], gif);
+    if block.len().is_multiple_of(3) {
+      break block;
+    }
+    description.push('.');
+  };
+  let good = synth::base64(&block);
+  let refused = format!("{good}A");
+  let pictures = |first: &str, second: &str| {
+    let fields = [
+      [("METADATA_BLOCK_PICTURE", first)],
+      [("METADATA_BLOCK_PICTURE", second)],
+    ];
+    let head = synth::opus_head(2, PRE_SKIP);
+    let head = opus::Head::parse(&head).expect("an OpusHead");
+    let tracks: Vec<Track<'_>> = fields
+      .iter()
+      .enumerate()
+      .map(|(at, field)| {
+        Track::new(Serial::new(at as u32 + 1), Codec::Opus(head))
+          .with_comment(Comment::new().with_fields(field))
+      })
+      .collect();
+    let muxer = Muxer::open(&tracks, Options::default()).expect("a table");
+    muxer.report().uncarried().to_vec()
+  };
+  let refused_by = |track| Uncarried::CommentField {
+    track,
+    at: CommentAt::Field(0),
+    loss: CommentLoss::Picture { reader: opusfile },
+  };
+  assert_eq!(pictures(&good, &good), [never(1, opusfile)]);
+  assert_eq!(pictures(&good, &refused), [never(1, opusfile)]);
+  assert_eq!(
+    pictures(&refused, &good),
+    [refused_by(0), never(1, opusfile)]
+  );
 }
 
 /// **A file with nothing to play is refused, and so is an empty first

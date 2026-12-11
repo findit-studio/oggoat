@@ -109,6 +109,7 @@ use support::{
     number, tools,
   },
   read_with_ogg_crate,
+  synth::{base64, sized_block},
 };
 use symphonia::core::{
   codecs::{CODEC_TYPE_FLAC, CODEC_TYPE_NULL, CODEC_TYPE_OPUS, CODEC_TYPE_VORBIS, DecoderOptions},
@@ -3498,25 +3499,6 @@ fn the_chapters_of_every_track_read_back_as_one_table_or_are_refused() {
   }
 }
 
-/// Base64, padded.
-fn base64(bytes: &[u8]) -> String {
-  const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  let mut text = String::new();
-  for group in bytes.chunks(3) {
-    let bits = group.iter().enumerate().fold(0u32, |bits, (nth, &byte)| {
-      bits | u32::from(byte) << (16 - 8 * nth)
-    });
-    for nth in 0..4 {
-      text.push(if nth <= group.len() {
-        char::from(ALPHABET[(bits >> (18 - 6 * nth) & 63) as usize])
-      } else {
-        '='
-      });
-    }
-  }
-  text
-}
-
 /// A FLAC picture block: its type, MIME type, description, width and
 /// height — a depth of 24 bits, no palette — and data.
 fn picture_block(
@@ -3533,21 +3515,6 @@ fn picture_block(
     [width, height, 24, 0],
     data,
   )
-}
-
-/// A FLAC picture block: its type, MIME type, description, width,
-/// height, depth and count of colours, and data.
-fn sized_block(kind: u32, mime: &[u8], description: &[u8], size: [u32; 4], data: &[u8]) -> Vec<u8> {
-  let mut block = kind.to_be_bytes().to_vec();
-  for text in [mime, description] {
-    block.extend_from_slice(&(text.len() as u32).to_be_bytes());
-    block.extend_from_slice(text);
-  }
-  for word in size.into_iter().chain([data.len() as u32]) {
-    block.extend_from_slice(&word.to_be_bytes());
-  }
-  block.extend_from_slice(data);
-  block
 }
 
 /// The fields of a FLAC picture block, as written: its type, MIME type,
@@ -3968,19 +3935,28 @@ fn a_picture_ffmpeg_reads_as_its_block_states_is_not_reported() {
 /// PNG of 32 by 32, and a GIF and a JPEG of FFmpeg's made blocks of their
 /// own ([`Picture::from_image`]); and a value of whole groups and a
 /// character after them, which FFmpeg's reader reads and opusfile refuses
-/// for its length. opusfile (`opus_picture_tag_parse`)
-/// refuses what the review has it refuse, and hands out each other
-/// picture's width, height, depth and colours, of the image where it
-/// reads them. The report names opusfile's [`CommentLoss::Picture`] where
-/// it refuses a picture or reads other than the block, its
-/// [`CommentLoss::PictureDimensions`] where it hands out another size,
-/// and FFmpeg's where libavformat, after `avformat_find_stream_info`,
-/// hands out another width or height — and of the PNG stated 0 by 0,
-/// which this build hands out so, and a build of a PNG decoder would not
+/// for its length. And the review's (REVIEW-7, 62): the value of whole
+/// groups and `A===`, which FFmpeg's reader reads whole and opusfile
+/// refuses for its padding, and the JPEG of `image/` and of `IMAGE/`
+/// stated 640 by 480, whose image opusfile reads as of no MIME type —
+/// with the JPEG of `image/` stated as it is. opusfile
+/// (`opus_picture_tag_parse`) refuses what the review has it refuse, and
+/// hands out each other picture's width, height, depth and colours, of
+/// the image where it reads them. The report names opusfile's
+/// [`CommentLoss::Picture`] where it refuses a picture or reads other than
+/// the block, its [`CommentLoss::PictureDimensions`] where it hands out
+/// another size, and FFmpeg's: its [`CommentLoss::Picture`] of each
+/// picture libavformat drops — the three of a MIME type it does not know
+/// — and where libavformat, after `avformat_find_stream_info`, hands out
+/// another width or height — and of the PNG stated 0 by 0, which this
+/// build hands out so, and a build of a PNG decoder would not
 /// ([`oggoat::picture`]). Nothing else is reported.
 ///
 /// Before this law the writer reported none of the pictures opusfile
-/// refuses, nor any size a reader hands out.
+/// refuses, nor any size a reader hands out; before REVIEW-7's rows a
+/// writer that did not have opusfile read `image/` as no MIME type, or
+/// that took three `=` after a character for padding opusfile reads,
+/// passed it.
 #[test]
 #[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
 fn what_opusfile_hands_out_of_a_picture_is_reported_by_name() {
@@ -4071,7 +4047,20 @@ fn what_opusfile_hands_out_of_a_picture_is_reported_by_name() {
     description.push(b'.');
   };
   let value = format!("{}A", base64(&grouped));
+  rows.push((grouped.clone(), value));
+  // And the character padded: opusfile refuses three `=`.
+  let value = format!("{}A===", base64(&grouped));
   rows.push((grouped, value));
+  // A JPEG of `image/` or of `IMAGE/`: a MIME type FFmpeg's reader does
+  // not know, and opusfile reads as none, of the image's own size.
+  for (mime, size) in [
+    (&b"image/"[..], [640, 480, 24, 0]),
+    (b"IMAGE/", [640, 480, 24, 0]),
+    // The control: stated as it is.
+    (b"image/", [16, 8, 24, 0]),
+  ] {
+    rows.push(whole(sized_block(3, mime, b"cover", size, &jpeg)));
+  }
   let fields: Vec<(&str, &str)> = rows
     .iter()
     .map(|(_, value)| (FIELD, value.as_str()))
@@ -4081,7 +4070,7 @@ fn what_opusfile_hands_out_of_a_picture_is_reported_by_name() {
   let (ffmpeg, opusfile) = (Reader::Ffmpeg, Reader::Opusfile);
   let refused = |reader| CommentLoss::Picture { reader };
   let resized = |reader| CommentLoss::PictureDimensions { reader };
-  let told: [&[CommentLoss]; 17] = [
+  let told: [&[CommentLoss]; 21] = [
     &[resized(opusfile)],
     &[refused(opusfile)],
     &[refused(opusfile)],
@@ -4099,6 +4088,10 @@ fn what_opusfile_hands_out_of_a_picture_is_reported_by_name() {
     &[],
     &[],
     &[refused(opusfile)],
+    &[refused(opusfile)],
+    &[refused(ffmpeg), resized(opusfile)],
+    &[refused(ffmpeg), resized(opusfile)],
+    &[refused(ffmpeg)],
   ];
   let mut expected = vec![Uncarried::CommentNul { track: 0 }];
   for (at, losses) in told.iter().enumerate() {
@@ -4145,6 +4138,10 @@ fn what_opusfile_hands_out_of_a_picture_is_reported_by_name() {
         Some([16, 8, 24, 256]),
         jpeg,
         None,
+        None,
+        jpeg,
+        jpeg,
+        jpeg,
       ]
     );
     // Each entry of opusfile's, as opusfile hands the picture out.
@@ -4179,7 +4176,12 @@ fn what_opusfile_hands_out_of_a_picture_is_reported_by_name() {
   }
   if let Some(read) = tools.avformat(&path) {
     assert_eq!(read.refused, None);
-    assert_eq!(read.streams.len(), 1 + rows.len());
+    // A stream of each picture but those reported FFmpeg's reader drops.
+    let kept: Vec<usize> = (0..rows.len())
+      .filter(|&at| !reported(at, refused(ffmpeg)))
+      .collect();
+    assert_eq!(kept.len(), rows.len() - 3);
+    assert_eq!(read.streams.len(), 1 + kept.len());
     let sizes: Vec<(i64, i64)> = read.streams[1..]
       .iter()
       .map(|stream| (stream.width, stream.height))
@@ -4205,12 +4207,12 @@ fn what_opusfile_hands_out_of_a_picture_is_reported_by_name() {
         (16, 8),
         jpeg,
         png,
+        png,
       ]
     );
     // Each entry of FFmpeg's, as libavformat hands the picture out.
-    for (at, ((block, _), stream)) in rows.iter().zip(&read.streams[1..]).enumerate() {
-      let stated = Stated::of(block);
-      assert!(!reported(at, refused(ffmpeg)), "{at}");
+    for (&at, stream) in kept.iter().zip(&read.streams[1..]) {
+      let stated = Stated::of(&rows[at].0);
       assert_eq!(stream.picture.as_deref(), Some(&stated.data[..]), "{at}");
       assert_eq!(stream.tag("comment"), Some(type_name(stated.kind)), "{at}");
       assert_eq!(
@@ -4236,7 +4238,11 @@ fn what_opusfile_hands_out_of_a_picture_is_reported_by_name() {
 /// JPEG, a GIF, a BMP and a TIFF of FFmpeg's, of 16 by 8, each stated 16
 /// by 8, 0 by 0, 640 by 480, 0 by 8 and 1 by 1; a PNG of 1 by 1, twelve
 /// bytes of `image/jpeg` that are no image, and a byte of `image/gif`,
-/// each stated of ten sizes from 1 by 1 to 2³² − 1 each way. libavformat,
+/// each stated of ten sizes from 1 by 1 to 2³² − 1 each way; and the
+/// review's BMP whose header states 2147483520 by 1073741696, a size whose
+/// rows at 8 bytes a pixel overflow 64 bits to 0 (REVIEW-7, 62), stated so
+/// and 16 by 8, which this build's decoder refuses and libavformat hands
+/// out as 0 by 0. libavformat,
 /// after `avformat_find_stream_info`, hands out the block's size of each
 /// that is not reported. The report names FFmpeg's
 /// ([`CommentLoss::PictureDimensions`]) of every block that does not state
@@ -4273,6 +4279,23 @@ fn the_size_a_reader_hands_out_of_a_picture_is_reported_where_it_is_not_the_bloc
     (1 << 31, 1),
     (u32::MAX, u32::MAX),
   ];
+  let huge = (2_147_483_520, 1_073_741_696);
+  let too_large: &[(u32, u32)] = &[huge, (16, 8)];
+  // A header of 54 bytes, 24 bits a pixel, and 64 bytes of pixels.
+  let large_bmp = [
+    &b"BM"[..],
+    &(54_u32 + 64).to_le_bytes(),
+    &[0; 4],
+    &54_u32.to_le_bytes(),
+    &40_u32.to_le_bytes(),
+    &u32::to_le_bytes(huge.0),
+    &u32::to_le_bytes(huge.1),
+    &1_u16.to_le_bytes(),
+    &24_u16.to_le_bytes(),
+    &[0; 24],
+    &[0; 64],
+  ]
+  .concat();
   let images = [
     (
       "a JPEG",
@@ -4311,6 +4334,7 @@ fn the_size_a_reader_hands_out_of_a_picture_is_reported_where_it_is_not_the_bloc
       many,
     ),
     ("a byte", "image/gif", b"x".to_vec(), None, many),
+    ("a BMP too large", "image/bmp", large_bmp, None, too_large),
   ];
   // Reported, and handed out as stated by this build: a GIF's size is the
   // block's where it takes it, a PNG's in a build of no PNG decoder, and

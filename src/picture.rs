@@ -1657,6 +1657,12 @@ pub(crate) mod tests {
       ffmpeg_size(Codec::Webp, &webp(false, (16, 8), false)),
       Some((16, 8))
     );
+    // A VP8 frame of its scale bits set: its size is the low 14 bits of
+    // each field, as the decoder reads it (REVIEW-7, 62).
+    let mut scaled = webp(false, (16, 8), false);
+    scaled[27] |= 0x40;
+    scaled[29] |= 0x80;
+    assert_eq!(ffmpeg_size(Codec::Webp, &scaled), Some((16, 8)));
     let mut extended = webp(true, (16, 8), false);
     extended[12..16].copy_from_slice(b"VP8X");
     assert_eq!(ffmpeg_size(Codec::Webp, &extended), None);
@@ -1669,7 +1675,9 @@ pub(crate) mod tests {
 
   /// **The sizes `av_image_check_size2` takes, and no other**: neither 0,
   /// each within 31 bits, and their bytes at 8 a pixel, 128 more each
-  /// way, below 2³¹ − 1.
+  /// way, below 2³¹ − 1 — a row's bytes among them, on their own: of
+  /// 2³¹ − 128 by 2³⁰ − 128, a row's are 2³⁴ and the product 2⁶⁴, which
+  /// no 64 bits hold (REVIEW-7, 62).
   #[test]
   fn the_sizes_ffmpeg_takes_are_told() {
     for (size, taken) in [
@@ -1686,6 +1694,7 @@ pub(crate) mod tests {
       ((i32::MAX as u32, 1), false),
       ((1 << 31, 1), false),
       ((u32::MAX, u32::MAX), false),
+      ((2_147_483_520, 1_073_741_696), false),
     ] {
       assert_eq!(size_checked(size.0, size.1), taken, "{size:?}");
     }
@@ -1782,7 +1791,13 @@ pub(crate) mod tests {
   /// or reads otherwise: of a URL, of a MIME type or description of a
   /// NUL, of a type past 31 bits, of lengths past the block, of a `=`
   /// within, of a value short of 32 bytes. Each as the table has it, and
-  /// a block of the image's own size and depth read as stated.
+  /// a block of the image's own size and depth read as stated. And the
+  /// second review's (REVIEW-7, 62), each beside its control: a last
+  /// group of one character and three `=`, refused, where FFmpeg's reader
+  /// reads the block whole; a JPEG of the MIME type `image/`, in either
+  /// case, whose size opusfile reads of the image; a file's icon of a URL
+  /// of no size, read as stated; a JPEG whose scan comes before its frame
+  /// header, of the block's size.
   #[test]
   #[cfg(feature = "alloc")]
   fn opusfile_reads_a_picture_as_opus_picture_tag_parse_does() {
@@ -1847,10 +1862,30 @@ pub(crate) mod tests {
       }
       description.push('.');
     };
+    // A block and a byte after its data, whose base64 ends in `AA==`.
+    let mut description = String::from("cover");
+    let trailed = loop {
+      let block = [
+        &block(
+          3,
+          b"image/png",
+          description.as_bytes(),
+          [1, 1, 16, 0],
+          PNG_1X1,
+        )[..],
+        &[0],
+      ]
+      .concat();
+      if block.len() % 3 == 1 {
+        break base64(&block);
+      }
+      description.push('.');
+    };
+    assert!(trailed.ends_with("AA=="));
     let jpeg = jpeg(0xC0, (16, 8), &jpeg_tables());
     let jpeg_block = |size| block(3, b"image/jpeg", b"cover", size, &jpeg);
     let icon = png_of(32, 32);
-    let rows: [(&str, String, Read); 14] = [
+    let rows: [(&str, String, Read); 16] = [
       ("a PNG, padded", base64(&png([1, 1, 24, 0])), RESIZED),
       ("padding, then xyz", format!("{padded}xyz"), REFUSED),
       (
@@ -1905,19 +1940,36 @@ pub(crate) mod tests {
         format!("{grouped}A"),
         REFUSED,
       ),
+      ("a byte after the data, padded", trailed.clone(), STATED),
+      (
+        "a byte after the data, its last group a character and ===",
+        format!("{}===", &trailed[..trailed.len() - 3]),
+        REFUSED,
+      ),
     ];
     for (row, value, read) in &rows {
       assert_eq!(opusfile(value.as_bytes()), *read, "{row}");
     }
-    // FFmpeg's reader reads what opusfile refuses for its length.
-    for row in [1, 13] {
+    // FFmpeg's reader reads what opusfile refuses for its length, or for
+    // a `=` short of the end.
+    for row in [1, 13, 15] {
       let (name, value, _) = &rows[row];
       assert!(
         ffmpeg(value.as_bytes()).kept,
         "{name}: FFmpeg's reader reads it"
       );
     }
-    let others: [(&str, Vec<u8>, Read); 16] = [
+    // A JPEG whose scan comes before its frame header, of 16 by 8:
+    // opusfile stops at the scan.
+    let scan_first = [
+      &[0xFF, 0xD8][..],
+      &segment(0xDA, &[1, 1, 0, 0, 0x3F, 0]),
+      &[0, 1, 2],
+      &segment(0xC0, &[8, 0, 8, 0, 16, 1, 1, 0x11, 0]),
+      &[0xFF, 0xD9],
+    ]
+    .concat();
+    let others: [(&str, Vec<u8>, Read); 23] = [
       ("a PNG of its depth", png([1, 1, 16, 0]), STATED),
       (
         "an icon of a PNG of 32 by 32",
@@ -1933,6 +1985,16 @@ pub(crate) mod tests {
         "an icon of a URL",
         block(1, b"-->", b"", [16, 16, 24, 0], b"http://a/b"),
         REFUSED,
+      ),
+      (
+        "an icon of a URL of no size",
+        block(1, b"-->", b"", [0; 4], b"http://a/b"),
+        STATED,
+      ),
+      (
+        "an icon of a URL of 32 by 32",
+        block(1, b"-->", b"", [32, 32, 24, 0], b"http://a/b"),
+        STATED,
       ),
       (
         "a URL",
@@ -1953,6 +2015,16 @@ pub(crate) mod tests {
         "a JPEG of image/",
         block(3, b"image/", b"", [16, 8, 24, 0], &jpeg),
         STATED,
+      ),
+      (
+        "a JPEG of image/ stated 640 by 480",
+        block(3, b"image/", b"", [640, 480, 24, 0], &jpeg),
+        RESIZED,
+      ),
+      (
+        "a JPEG of IMAGE/ stated 640 by 480",
+        block(3, b"IMAGE/", b"", [640, 480, 24, 0], &jpeg),
+        RESIZED,
       ),
       (
         "a JPEG of image/png",
@@ -1993,6 +2065,21 @@ pub(crate) mod tests {
         "no data",
         block(3, b"image/png", b"", [1, 1, 16, 0], b""),
         STATED,
+      ),
+      (
+        "a JPEG of its scan first, stated 640 by 480",
+        block(3, b"image/jpeg", b"", [640, 480, 24, 0], &scan_first),
+        STATED,
+      ),
+      (
+        "a JPEG of its scan first, stated 0 by 0",
+        block(3, b"image/jpeg", b"", [0; 4], &scan_first),
+        STATED,
+      ),
+      (
+        "a JPEG of its frame header first, stated 640 by 480",
+        block(3, b"image/jpeg", b"", [640, 480, 24, 0], &jpeg),
+        RESIZED,
       ),
     ];
     for (row, block, read) in &others {

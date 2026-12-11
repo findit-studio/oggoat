@@ -270,3 +270,43 @@ pub fn vp8_frame(key: bool, shown: bool, seed: u64, len: usize) -> Vec<u8> {
   packet[0] = packet[0] & !0x11 | u8::from(!key) | u8::from(shown) << 4;
   packet
 }
+
+/// Base64, padded.
+pub fn base64(bytes: &[u8]) -> String {
+  const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let mut text = String::new();
+  for group in bytes.chunks(3) {
+    let bits = group.iter().enumerate().fold(0u32, |bits, (nth, &byte)| {
+      bits | u32::from(byte) << (16 - 8 * nth)
+    });
+    for nth in 0..4 {
+      text.push(if nth <= group.len() {
+        char::from(ALPHABET[(bits >> (18 - 6 * nth) & 63) as usize])
+      } else {
+        '='
+      });
+    }
+  }
+  text
+}
+
+/// A FLAC picture block: its type, MIME type, description, width,
+/// height, depth and count of colours, and data.
+pub fn sized_block(
+  kind: u32,
+  mime: &[u8],
+  description: &[u8],
+  size: [u32; 4],
+  data: &[u8],
+) -> Vec<u8> {
+  let mut block = kind.to_be_bytes().to_vec();
+  for text in [mime, description] {
+    block.extend_from_slice(&(text.len() as u32).to_be_bytes());
+    block.extend_from_slice(text);
+  }
+  for word in size.into_iter().chain([data.len() as u32]) {
+    block.extend_from_slice(&word.to_be_bytes());
+  }
+  block.extend_from_slice(data);
+  block
+}
