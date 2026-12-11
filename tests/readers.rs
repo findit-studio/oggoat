@@ -32,7 +32,7 @@
 //!
 //! opusfile and libvorbisfile read more than `hold`'s files: every file a
 //! law writes with an Opus or a Vorbis track, held to what was offered
-//! (`libraries_play`) — eighteen laws. Each library opens a file's first
+//! (`libraries_play`) — nineteen laws. Each library opens a file's first
 //! stream of its codec, and no other: of a file of two Opus tracks
 //! (`an_empty_opus_track_beside_another_is_reported_or_refused`), the
 //! second is read by FFmpeg alone. The other twelve laws write no stream
@@ -1453,6 +1453,81 @@ fn a_flac_stream_is_held_to_the_samples_its_streaminfo_states() {
   assert_eq!(probed.complaints, "");
   assert_eq!(probed.streams()[0]["duration_ts"].as_i64(), Some(1024));
   assert_eq!(decoded(&path).0, 1024);
+}
+
+/// Tones of six channels, in FFmpeg's order of 5.1 — front left and
+/// right, centre, low frequencies, back left and right — each its own.
+const TONES_51: [u32; 6] = [300, 500, 800, 60, 1300, 2100];
+
+/// **Mapped Opus channels read back each in its place**: libopus's 5.1
+/// of a tone a channel ([`TONES_51`]), mapping family 1 — four streams,
+/// two of them coupled, and the channels mapped `[0, 4, 1, 2, 3, 5]`.
+/// The header is written as handed over, map and all, and held to every
+/// reader as FFmpeg's own Ogg of the same packets is (`hold`); and FFmpeg
+/// decodes each channel to its own tone, the strongest of the six in it.
+///
+/// Before this law no law wrote a mapped stream of distinct channels:
+/// a writer that swapped two entries of the map passed every law, and
+/// changed the sound decoded.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn mapped_opus_channels_read_back_each_in_its_place() {
+  let law = "mapped_opus_channels_read_back_each_in_its_place";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["libopus"]) {
+    return;
+  }
+  let tones: Vec<String> = TONES_51
+    .iter()
+    .map(|tone| format!("sin(2*PI*{tone}*t)"))
+    .collect();
+  let sound = format!(
+    "aevalsrc={}:channel_layout=5.1:sample_rate=48000:duration=1",
+    tones.join("|")
+  );
+  let encoded = tools.encode(&[&sound], &["-c:a", "libopus", "-b:a", "256k"]);
+  let extradata = &encoded.streams[0].extradata;
+  // Family 1 of six channels: four streams, two coupled, and the map.
+  assert_eq!(extradata[9], 6);
+  assert_eq!(&extradata[18..], &[1, 4, 2, 0, 4, 1, 2, 3, 5]);
+  hold(&tools, &encoded);
+  let path = encoded.dir.path().join("oggoat.ogg");
+  let written = read_back(&std::fs::read(&path).expect("the file"));
+  assert_eq!(&written[0].packets[0].data, extradata, "the OpusHead");
+  // Each channel decoded is its own tone: by Goertzel's measure of each
+  // of the six frequencies, its own is the strongest.
+  let output = std::process::Command::new(&tools.ffmpeg)
+    .args(["-v", "error", "-i"])
+    .arg(&path)
+    .args(["-c:a", "pcm_s16le", "-f", "s16le", "-"])
+    .output()
+    .expect("ffmpeg runs");
+  assert!(output.status.success(), "{output:?}");
+  let samples: Vec<i16> = output
+    .stdout
+    .chunks_exact(2)
+    .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+    .collect();
+  let frames = samples.len() / 6;
+  assert!(frames >= 40_000, "{frames} frames");
+  let power = |channel: usize, tone: u32| {
+    let coefficient = 2.0 * (2.0 * std::f64::consts::PI * f64::from(tone) / 48_000.0).cos();
+    let (mut before, mut last) = (0.0, 0.0);
+    for frame in 0..frames {
+      let next = f64::from(samples[frame * 6 + channel]) + coefficient * last - before;
+      before = last;
+      last = next;
+    }
+    last * last + before * before - coefficient * last * before
+  };
+  for (channel, &own) in TONES_51.iter().enumerate() {
+    let strongest = TONES_51
+      .iter()
+      .copied()
+      .max_by(|&a, &b| power(channel, a).total_cmp(&power(channel, b)))
+      .expect("a tone");
+    assert_eq!(strongest, own, "channel {channel}");
+  }
 }
 
 /// **Opus of every channel mapping family libopus encodes reads as each
