@@ -2112,9 +2112,11 @@ pub(crate) mod tests {
 
   /// **A picture made of an image is read by every reader as its block
   /// states, and an image no reader would is refused, by name**: of a
-  /// JPEG, a PNG — of a palette too — a GIF, a BMP of each header, a TIFF
-  /// and a WebP of each frame, the MIME type, the size, the depth and the
-  /// colours are the image's, its value is the block's base64, whatever
+  /// JPEG, a JPEG-LS frame, whose depth opusfile does not read and hands
+  /// out of the block (REVIEW-7, 62: the depth is the block's, on disk,
+  /// all the same), a PNG — of a palette too — a GIF, a BMP of each
+  /// header, a TIFF and a WebP of each frame, the MIME type, the size, the
+  /// depth and the colours are the image's, its value is the block's base64, whatever
   /// part a group of three spans, and FFmpeg's reader and opusfile read
   /// it as stated. A type past 20, a description of a NUL, a file's icon
   /// other than a PNG of 32 by 32, and data that is no image this crate
@@ -2125,9 +2127,14 @@ pub(crate) mod tests {
   fn a_picture_made_of_an_image_is_read_as_its_block_states() {
     use crate::comment::tests::base64;
     let bits = [8u16, 8, 8].map(u16::to_le_bytes).concat();
-    let images: [(Vec<u8>, &str, [u32; 4]); 10] = [
+    let images: [(Vec<u8>, &str, [u32; 4]); 11] = [
       (
         jpeg(0xC0, (16, 8), &jpeg_tables()),
+        "image/jpeg",
+        [16, 8, 24, 0],
+      ),
+      (
+        jpeg(0xF7, (16, 8), &jpeg_tables()),
         "image/jpeg",
         [16, 8, 24, 0],
       ),
