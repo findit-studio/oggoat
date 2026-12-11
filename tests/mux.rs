@@ -664,6 +664,12 @@ fn a_run_of_invisible_vp8_frames_is_read_at_its_times() {
     (false, false, 0),
   ];
   let sound = synth::opus_packet(7, 30);
+  // A frame too long for a run's page, shown and not, as long as any
+  // that is refused here: each refusal hands as much of it as it needs,
+  // the first byte, which says what the frame is, among it. Made once:
+  // Miri takes minutes over each 64 KB of noise.
+  let longest = (255 - 2) * 255 + 254 + 1;
+  let too_long = [true, false].map(|shown| synth::vp8_frame(false, shown, 98, longest));
   for (options, with_sound) in [
     (Options::default(), false),
     (Options::new().with_page_duration(Duration::ZERO), false),
@@ -725,11 +731,11 @@ fn a_run_of_invisible_vp8_frames_is_read_at_its_times() {
         // whole, one more. A frame longer, shown or not, is refused by
         // name (`a_run_of_invisible_vp8_frames_fills_its_page`).
         let most = (255 - run) * 255 + 254;
-        for shown in [true, false] {
-          let long = synth::vp8_frame(false, shown, 98, most + 1);
+        for (shown, long) in [true, false].into_iter().zip(&too_long) {
+          let long = &long[..most + 1];
           assert_eq!(
             muxer
-              .write(0, Packet::new(&long, at, u64::from(shown)))
+              .write(0, Packet::new(long, at, u64::from(shown)))
               .map(|_| ())
               .expect_err("a frame too long"),
             named(PacketRefusal::Vp8RunPastPage {
