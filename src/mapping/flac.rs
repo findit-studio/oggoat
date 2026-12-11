@@ -34,6 +34,18 @@
 //! encoder ends with among them, which carries a STREAMINFO to rewrite
 //! and no frame.
 //!
+//! A STREAMINFO block states the samples the stream holds, or zero where
+//! they are not known ([`StreamInfo::total_samples`]): FFmpeg's encoder
+//! hands its block over so, and states them in the block it hands over
+//! at its end, which a file it has finished holds. Other than zero, they
+//! are held to the stream written: a frame that ends past them is refused
+//! by name ([`PacketRefusal::FlacPastTotal`]), and so is the end of a
+//! stream short of them ([`EndRefusal::FlacShortOfTotal`]), which leaves
+//! the track open. A reader takes the stream's length from the block and
+//! plays the samples of its frames, and the block's checksum of the
+//! samples is of every one of them: a stream of other samples than the
+//! block states is one no reader reads as both.
+//!
 //! A stream begins at zero: a first frame presented elsewhere is refused
 //! by name ([`PacketRefusal::FlacStartsElsewhere`]). FFmpeg's reader reads
 //! every FLAC stream from zero, whatever its first page of frames states
@@ -41,7 +53,9 @@
 //! `a_flac_stream_that_begins_late_is_refused` holds — so that no page
 //! carries a later start to it.
 
-use super::{HeaderRefusal, Packet, PacketRefusal, Placed, TickRate, end_of, follows, position_of};
+use super::{
+  EndRefusal, HeaderRefusal, Packet, PacketRefusal, Placed, TickRate, end_of, follows, position_of,
+};
 use crate::page::Placement;
 
 /// The bytes of a STREAMINFO block.
@@ -139,9 +153,28 @@ impl StreamInfo {
     packet
   }
 
+  /// The samples of each channel the stream holds, as the block states
+  /// them: 36 bits from the low four of its fourteenth byte. Zero states
+  /// that they are not known — FFmpeg's encoder hands over its block so,
+  /// and states them when it has ended — and other than zero they are held
+  /// to the stream written ([`PacketRefusal::FlacPastTotal`],
+  /// [`EndRefusal::FlacShortOfTotal`]).
+  pub const fn total_samples(&self) -> u64 {
+    ((self.block[13] & 0x0F) as u64) << 32
+      | u32::from_be_bytes([
+        self.block[14],
+        self.block[15],
+        self.block[16],
+        self.block[17],
+      ]) as u64
+  }
+
   /// The timeline of the stream this block opens.
   pub const fn timeline(&self) -> Timeline {
-    Timeline { last: None }
+    Timeline {
+      last: None,
+      total: self.total_samples(),
+    }
   }
 }
 
@@ -245,6 +278,8 @@ pub const fn is_frame(packet: &[u8]) -> bool {
 pub struct Timeline {
   /// Where the last packet ended, in ticks.
   last: Option<i64>,
+  /// The samples the stream's STREAMINFO states, or zero.
+  total: u64,
 }
 
 impl Timeline {
@@ -253,6 +288,24 @@ impl Timeline {
   #[cfg(any(feature = "alloc", test))]
   pub(crate) fn ticks_through(&self, position: u64) -> i64 {
     i64::try_from(position).unwrap_or(i64::MAX)
+  }
+
+  /// Whether the stream may end where it stands: where its STREAMINFO
+  /// states its samples, once it holds them all
+  /// ([`EndRefusal::FlacShortOfTotal`]).
+  pub const fn end(&self) -> Result<(), EndRefusal> {
+    // A stream begins at zero, so its last end is its samples.
+    let written = match self.last {
+      Some(last) => last as u64,
+      None => 0,
+    };
+    if self.total != 0 && written != self.total {
+      return Err(EndRefusal::FlacShortOfTotal {
+        written,
+        total: self.total,
+      });
+    }
+    Ok(())
   }
 
   /// Where `packet` lies, and the timeline after it.
@@ -280,8 +333,17 @@ impl Timeline {
     };
     let end = end_of(packet.pts(), samples).ok_or(unrepresentable)?;
     let position = position_of(end, 0).ok_or(unrepresentable)?;
+    if self.total != 0 && end as u64 > self.total {
+      return Err(PacketRefusal::FlacPastTotal {
+        end,
+        total: self.total,
+      });
+    }
     Ok((
-      Self { last: Some(end) },
+      Self {
+        last: Some(end),
+        total: self.total,
+      },
       Placed {
         position,
         placement: Placement::Shared,
@@ -603,6 +665,65 @@ pub(crate) mod tests {
     }
   }
 
+  /// **A stream is held to the samples its STREAMINFO states**: of a
+  /// block that states 9216 — in the 36 bits from the low four of its
+  /// fourteenth byte — two frames of 4608, the stream's end refused short
+  /// of them and taken at them, and a third frame refused; of a block
+  /// that states a length past 32 bits, its high bits read; of one that
+  /// states none, any.
+  #[test]
+  fn a_stream_is_held_to_the_samples_its_streaminfo_states() {
+    let mut block = streaminfo(2, 44_100);
+    block[14..18].copy_from_slice(&9216u32.to_be_bytes());
+    let info = StreamInfo::from_extradata(&block).expect("a block");
+    assert_eq!(info.total_samples(), 9216);
+    let frame = frame(4608, 0);
+    let fresh = info.timeline();
+    assert_eq!(
+      fresh.end(),
+      Err(EndRefusal::FlacShortOfTotal {
+        written: 0,
+        total: 9216
+      })
+    );
+    let (one, _) = fresh
+      .place(&Packet::without_duration(&frame, 0))
+      .expect("the first");
+    assert_eq!(
+      one.end(),
+      Err(EndRefusal::FlacShortOfTotal {
+        written: 4608,
+        total: 9216
+      })
+    );
+    let (two, _) = one
+      .place(&Packet::without_duration(&frame, 4608))
+      .expect("the second");
+    assert_eq!(two.end(), Ok(()));
+    assert_eq!(
+      two.place(&Packet::without_duration(&frame, 9216)),
+      Err(PacketRefusal::FlacPastTotal {
+        end: 13_824,
+        total: 9216
+      })
+    );
+    block[13] |= 0x0A;
+    let wide = StreamInfo::from_extradata(&block).expect("a block");
+    assert_eq!(wide.total_samples(), 0xA_0000_2400);
+    assert_eq!(wide.sample_rate(), 44_100);
+    let unknown = StreamInfo::from_extradata(&streaminfo(2, 44_100)).expect("a block");
+    assert_eq!(unknown.total_samples(), 0);
+    let mut timeline = unknown.timeline();
+    assert_eq!(timeline.end(), Ok(()));
+    for nth in 0..3 {
+      timeline = timeline
+        .place(&Packet::without_duration(&frame, nth * 4608))
+        .expect("a frame")
+        .0;
+      assert_eq!(timeline.end(), Ok(()));
+    }
+  }
+
   /// **Times a frame's header contradicts are refused by name**: a
   /// duration that is not its block size — one of zero among them, which
   /// states a frame of no sample — a first frame presented anywhere but
@@ -632,6 +753,7 @@ pub(crate) mod tests {
     }
     let far = Timeline {
       last: Some(i64::MAX - 4607),
+      total: 0,
     };
     assert_eq!(
       far.place(&Packet::without_duration(&frame, i64::MAX - 4607)),
@@ -642,6 +764,7 @@ pub(crate) mod tests {
     );
     let far = Timeline {
       last: Some(i64::MAX - 4608),
+      total: 0,
     };
     assert_eq!(
       far

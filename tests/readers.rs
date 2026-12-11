@@ -35,9 +35,10 @@
 //! (`libraries_play`) — fifteen laws. Each library opens a file's first
 //! stream of its codec, and no other: of a file of two Opus tracks
 //! (`an_empty_opus_track_beside_another_is_reported_or_refused`), the
-//! second is read by FFmpeg alone. The other eleven laws write no stream
+//! second is read by FFmpeg alone. The other twelve laws write no stream
 //! either library opens — FLAC (`flac_reads_back_by_every_reader`,
-//! `a_flac_stream_that_begins_late_is_refused`), Theora
+//! `a_flac_stream_that_begins_late_is_refused`,
+//! `a_flac_stream_is_held_to_the_samples_its_streaminfo_states`), Theora
 //! (`theora_reads_back_by_every_reader`,
 //! `a_theora_header_is_as_long_as_ffmpegs_reader_keeps`,
 //! `a_frame_too_long_after_a_gap_is_taken_after_a_frame_at_the_tick_named`), VP8
@@ -62,7 +63,7 @@ use std::{collections::BTreeMap, io::Cursor, path::Path, time::Duration};
 use oggoat::{
   comment::{Chapter, Comment, VENDOR},
   io::{WriteError, Writer},
-  mapping::{HeaderRefusal, Packet, PacketRefusal, flac, opus, theora, vorbis, vp8},
+  mapping::{EndRefusal, HeaderRefusal, Packet, PacketRefusal, flac, opus, theora, vorbis, vp8},
   mux::{Codec, MuxOpenError, MuxRefusal, MuxReport, Muxer, Options, Track, Uncarried},
   page::Serial,
 };
@@ -1230,6 +1231,150 @@ fn a_flac_stream_that_begins_late_is_refused() {
     .collect();
   let (path, _) = write_at(&frames, &times, Options::default(), "from_zero.ogg");
   assert_eq!(tools.probe(&path).packets_of(0)[0].pts, Some(0));
+}
+
+/// **A FLAC stream is held to the samples its STREAMINFO states**:
+/// FFmpeg's encoder hands its STREAMINFO over stating no length, and
+/// states it — 9261 samples, and their checksum — in the block of the
+/// file it has finished. Written with that finished block, the encoder's
+/// first frame alone is a stream whose end is refused by name
+/// ([`EndRefusal::FlacShortOfTotal`]), the track left open; the rest of
+/// the frames mend it, and a frame past them is refused
+/// ([`PacketRefusal::FlacPastTotal`]). FFmpeg's demuxer reads the whole
+/// stream's 9261 samples, and FFmpeg decodes 9261 samples whose checksum
+/// is the block's. The first frame alone, written with the block the
+/// encoder handed over, which states no length, is taken: FFmpeg reads
+/// its 1024 samples.
+///
+/// Before this law the first frame alone was taken with the finished
+/// block, which FFmpeg's demuxer read as 1024 samples where the block
+/// states 9261 and the checksum of samples the stream does not hold.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn a_flac_stream_is_held_to_the_samples_its_streaminfo_states() {
+  use std::process::Command;
+  let law = "a_flac_stream_is_held_to_the_samples_its_streaminfo_states";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["flac"]) {
+    return;
+  }
+  let sound = "sine=frequency=800:sample_rate=44100:duration=0.21";
+  let arguments = ["-sample_fmt", "s16", "-c:a", "flac"];
+  let encoded = tools.encode(&[sound], &arguments);
+  // The encoder's finished file, whose block states the stream's length.
+  let native = encoded.dir.path().join("native.flac");
+  let output = Command::new(&tools.ffmpeg)
+    .args(["-v", "error", "-y", "-f", "lavfi", "-i", sound])
+    .args(arguments)
+    .arg(&native)
+    .output()
+    .expect("ffmpeg runs");
+  assert!(output.status.success(), "{output:?}");
+  let file = std::fs::read(&native).expect("the encoder's file");
+  assert_eq!(
+    &file[..8],
+    b"fLaC\x00\x00\x00\x22",
+    "a STREAMINFO block first"
+  );
+  let finished = file[8..42].to_vec();
+  let frames = packets_of(&encoded, 0);
+  let samples: u64 = frames.iter().map(|frame| frame.duration).sum();
+  assert_eq!(samples, 9261);
+  let handed = flac::StreamInfo::from_extradata(&encoded.streams[0].extradata).expect("a block");
+  assert_eq!(handed.total_samples(), 0, "the block handed over");
+  let finished = flac::StreamInfo::from_extradata(&finished).expect("the finished block");
+  assert_eq!(finished.total_samples(), samples);
+  let digest: String = file[26..42]
+    .iter()
+    .map(|byte| format!("{byte:02x}"))
+    .collect();
+  let decoded = |path: &Path| {
+    let pcm = |format: &[&str]| {
+      let output = Command::new(&tools.ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-c:a", "pcm_s16le"])
+        .args(format)
+        .arg("-")
+        .output()
+        .expect("ffmpeg runs");
+      assert!(output.status.success(), "{output:?}");
+      output.stdout
+    };
+    let md5 = String::from_utf8(pcm(&["-f", "md5"])).expect("a digest");
+    (
+      pcm(&["-f", "s16le"]).len() / 2,
+      md5.trim().trim_start_matches("MD5=").to_owned(),
+    )
+  };
+  let write = |info: flac::StreamInfo, frames: &[&EncodedPacket], name: &str| {
+    let tracks = [Track::new(Serial::new(serial(0)), Codec::Flac(info))];
+    let mut writer = Writer::open(Vec::new(), &tracks, Options::default()).expect("a table");
+    for frame in frames {
+      writer
+        .write(0, Packet::new(&frame.data, frame.pts, frame.duration))
+        .expect("a frame");
+    }
+    let path = encoded.dir.path().join(name);
+    (writer, path)
+  };
+
+  // The first frame alone, of the finished block: refused, and mended.
+  let (mut writer, path) = write(finished, &frames[..1], "finished.ogg");
+  let refused = writer
+    .end_track(0)
+    .expect_err("a stream short of its block");
+  let WriteError::Refused(refused) = refused else {
+    panic!("{refused}")
+  };
+  assert_eq!(
+    refused,
+    MuxRefusal::TrackEnd {
+      track: 0,
+      refusal: EndRefusal::FlacShortOfTotal {
+        written: 1024,
+        total: 9261
+      }
+    }
+  );
+  for frame in &frames[1..] {
+    writer
+      .write(0, Packet::new(&frame.data, frame.pts, frame.duration))
+      .expect("the rest of the frames");
+  }
+  let past = writer
+    .write(0, Packet::new(&frames[0].data, 9261, 1024))
+    .expect_err("a frame past the block's samples");
+  let WriteError::Refused(past) = past else {
+    panic!("{past}")
+  };
+  assert_eq!(
+    past,
+    MuxRefusal::Packet {
+      track: 0,
+      refusal: PacketRefusal::FlacPastTotal {
+        end: 10_285,
+        total: 9261
+      }
+    }
+  );
+  let (bytes, report) = writer.finish_into_sink().expect("an end");
+  assert!(report.is_empty(), "{report:?}");
+  std::fs::write(&path, bytes).expect("the file");
+  let probed = tools.probe(&path);
+  assert_eq!(probed.complaints, "");
+  assert_eq!(probed.streams()[0]["duration_ts"].as_i64(), Some(9261));
+  assert_eq!(decoded(&path), (9261, digest));
+
+  // The first frame alone, of the block handed over: taken.
+  let (writer, path) = write(handed, &frames[..1], "handed.ogg");
+  let (bytes, report) = writer.finish_into_sink().expect("an end");
+  assert!(report.is_empty(), "{report:?}");
+  std::fs::write(&path, bytes).expect("the file");
+  let probed = tools.probe(&path);
+  assert_eq!(probed.complaints, "");
+  assert_eq!(probed.streams()[0]["duration_ts"].as_i64(), Some(1024));
+  assert_eq!(decoded(&path).0, 1024);
 }
 
 /// **Every field of a header handed over is written as it was handed

@@ -700,14 +700,17 @@ impl Timeline {
   /// Whether the stream may end where it stands, `read` whether it is
   /// the file's first Opus stream: an Opus stream of no packet after it
   /// is one opusfile does not read, and its end is taken and reported
-  /// ([`EndRefusal::OpusEmpty`], [`Uncarried::NoPackets`]).
+  /// ([`EndRefusal::OpusEmpty`], [`Uncarried::NoPackets`]). A FLAC stream
+  /// short of the samples its STREAMINFO states is refused
+  /// ([`EndRefusal::FlacShortOfTotal`]).
   fn end(&self, read: bool) -> Result<(), EndRefusal> {
     match self {
       Self::Opus(timeline) => match timeline.end() {
         Err(EndRefusal::OpusEmpty { .. }) if !read => Ok(()),
         end => end,
       },
-      Self::Vorbis(_) | Self::Flac(_) | Self::Theora(_) | Self::Vp8(_) => Ok(()),
+      Self::Flac(timeline) => timeline.end(),
+      Self::Vorbis(_) | Self::Theora(_) | Self::Vp8(_) => Ok(()),
     }
   }
 
@@ -1197,8 +1200,10 @@ impl Muxer {
   ///
   /// An end the track's mapping rules out is refused by name
   /// ([`MuxRefusal::TrackEnd`]) — an Opus stream shorter than its
-  /// pre-skip, or the file's first Opus stream with no packet and a
-  /// pre-skip ([`EndRefusal::OpusEmpty`]) — and the track stays open; so
+  /// pre-skip, the file's first Opus stream with no packet and a
+  /// pre-skip ([`EndRefusal::OpusEmpty`]), or a FLAC stream short of the
+  /// samples its STREAMINFO states ([`EndRefusal::FlacShortOfTotal`]) —
+  /// and the track stays open; so
   /// is the end of the last track open where no track has a packet
   /// ([`MuxRefusal::NothingWritten`]), judged first. A track that ends
   /// with no packet among others that have one is ended, and reported

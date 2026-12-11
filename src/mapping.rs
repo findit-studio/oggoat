@@ -702,6 +702,22 @@ pub enum PacketRefusal {
     /// The first frame's presentation time.
     pts: i64,
   },
+  /// FLAC: a frame that ends past the samples the stream's STREAMINFO
+  /// states it holds ([`flac::StreamInfo::total_samples`]). A reader takes
+  /// the stream's length from that block — FFmpeg's reader its duration
+  /// — and decodes the samples of its frames, and the two would differ;
+  /// the block's checksum of the samples would not be theirs. A block of
+  /// a stream whose length is not known states zero, and holds no frame
+  /// to it.
+  #[error(
+    "a FLAC frame ends at {end} samples, past the {total} the stream's STREAMINFO states it holds"
+  )]
+  FlacPastTotal {
+    /// Where the frame ends.
+    end: i64,
+    /// The samples the STREAMINFO states.
+    total: u64,
+  },
   /// Vorbis: a short block right after a long one whose end is the
   /// stream's zero. FFmpeg's reader reads a page's first packet against
   /// the block before it unless the page before states zero, when it
@@ -811,6 +827,25 @@ pub enum EndRefusal {
   OpusEmpty {
     /// The pre-skip the stream's header states.
     pre_skip: u16,
+  },
+  /// FLAC: the stream holds fewer samples than its STREAMINFO states
+  /// ([`flac::StreamInfo::total_samples`]): a reader would take its length
+  /// from the block, and decode fewer — FFmpeg's reader states the one and
+  /// plays the other — and the block's checksum of the samples is of
+  /// samples the stream does not hold. Frames past it are refused as they
+  /// come ([`PacketRefusal::FlacPastTotal`]).
+  ///
+  /// The track stays open. Write it the rest of the stream's frames, or
+  /// open the muxer with a block that states the samples written, or
+  /// zero, a length not known.
+  #[error(
+    "a FLAC stream of {written} samples, where its STREAMINFO states {total}: a reader would take its length from the one and play the other"
+  )]
+  FlacShortOfTotal {
+    /// The samples through the stream's last frame's end.
+    written: u64,
+    /// The samples the STREAMINFO states.
+    total: u64,
   },
 }
 
