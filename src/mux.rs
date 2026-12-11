@@ -248,10 +248,11 @@ impl Codec<'_> {
     };
     match self {
       // A track that ends with no packet, or one whose pages leave late:
-      // only a track with a packet has a time to be late by.
-      Self::Opus(_) => (None, 1),
+      // only a track with a packet has a time to be late by; and a last
+      // packet cut to no sample.
+      Self::Opus(_) => (None, 2),
       // And a track of one packet, which has one.
-      Self::Vorbis(headers) => (comment(headers.encoder_comment()), 2),
+      Self::Vorbis(headers) => (comment(headers.encoder_comment()), 3),
       // And the frames' durations.
       Self::Theora(headers) => (comment(headers.encoder_comment()), 2),
       Self::Flac(info) => (
@@ -604,6 +605,22 @@ pub enum Uncarried {
     /// The track.
     track: usize,
   },
+  /// An Opus or a Vorbis track's last packet cut to no sample: a duration
+  /// of zero stated ([`Packet::new`]), which the writer keeps. The last
+  /// page states the end of the packet before it, and opusfile,
+  /// libvorbisfile and FFmpeg's decoders play none of the packet's
+  /// samples, as stated. FFmpeg's demuxer hands the packet over with a
+  /// duration other than the zero stated: an Opus packet's as one sample,
+  /// the least it lets a packet trimmed at the stream's end last
+  /// (`opus_packet`, `oggparseopus.c` 205–214); a Vorbis packet's as
+  /// zero, which an FFmpeg packet takes for a duration not known
+  /// (`vorbis_packet`, `oggparsevorbis.c` 571–587). A caller that remuxes
+  /// what FFmpeg reads has that duration. Reported when the packet is
+  /// written.
+  CutToNoSample {
+    /// The track.
+    track: usize,
+  },
   /// A track's pages that lie a page's span or more after a page whose
   /// time is later — the duration [`Options::with_page_duration`] sets,
   /// or a second where it sets none. A page of a track that has no
@@ -925,7 +942,7 @@ impl Muxer {
     let mut entries = 0usize;
     for (track, entry) in tracks.iter().enumerate() {
       let (known, later) = entry.codec.uncarried(track);
-      // A track gives rise to four entries at most.
+      // A track gives rise to five entries at most.
       entries += usize::from(known.is_some()) + usize::from(entry.comment.holds_nul()) + later;
       if let Some(first) = tracks[..track]
         .iter()
@@ -1159,6 +1176,9 @@ impl Muxer {
     // Admitted: only now is anything changed.
     let passed_over = !stream.times_reported && stream.timeline.passes_over_times(&packet);
     let drops_duration = !stream.durations_reported && stream.timeline.drops_duration(&packet);
+    // A packet cut short ends its track, so one cut to no sample is its
+    // last packet, and reported once.
+    let cut_to_nothing = placed.ends && packet.duration() == Some(0);
     stream.timeline = timeline;
     stream.page_start = page_start;
     stream.previous_start = stream.end.map(|_| stream.last_start);
@@ -1176,6 +1196,9 @@ impl Muxer {
     if drops_duration {
       self.streams[track].durations_reported = true;
       self.note(Uncarried::FrameDurations { track });
+    }
+    if cut_to_nothing {
+      self.note(Uncarried::CutToNoSample { track });
     }
     Ok(Pages::over(
       self,

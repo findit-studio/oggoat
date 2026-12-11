@@ -3129,6 +3129,58 @@ fn a_frame_after_a_gap_is_as_long_as_a_page_holds_beside_the_one_before() {
   }
 }
 
+/// **A packet cut to no sample is reported, and one cut to one is not**:
+/// of Opus and of Vorbis, two packets, the last cut to a duration of
+/// zero — taken, its page stating the end of the packet before it, and
+/// reported ([`Uncarried::CutToNoSample`]) — or to one, taken with
+/// nothing reported.
+#[test]
+fn a_packet_cut_to_no_sample_is_reported() {
+  let material = Material::new();
+  for kind in [Kind::Opus, Kind::Vorbis] {
+    for cut in [0u64, 1] {
+      let mut out = Vec::new();
+      let mut muxer = opened(&material, &[kind], Options::default(), &mut out);
+      let (first, second, length) = match kind {
+        Kind::Opus => (
+          (synth::opus_packet(1, 40), -i64::from(PRE_SKIP)),
+          synth::opus_packet(2, 40),
+          960,
+        ),
+        // Short blocks of 256 samples: a packet's 128.
+        _ => (
+          (synth::vorbis_packet(false, 1, 40), -128),
+          synth::vorbis_packet(false, 2, 40),
+          128,
+        ),
+      };
+      write(&mut muxer, 0, &first.0, first.1, length, &mut out);
+      let at = first.1 + length as i64;
+      write(&mut muxer, 0, &second, at, cut, &mut out);
+      assert_eq!(
+        muxer.report().uncarried(),
+        if cut == 0 {
+          &[Uncarried::CutToNoSample { track: 0 }][..]
+        } else {
+          &[]
+        },
+        "{kind:?}, cut to {cut}"
+      );
+      drain(muxer.finish().expect("an end"), &mut out);
+      let pages = support::pages(&out);
+      let last = pages.last().expect("a page");
+      let end = at
+        + cut as i64
+        + if kind == Kind::Opus {
+          i64::from(PRE_SKIP)
+        } else {
+          0
+        };
+      assert_eq!(last.granule, end as u64, "{kind:?}, cut to {cut}");
+    }
+  }
+}
+
 /// **A page late by a span to the part of a nanosecond is reported, and
 /// one late by less is not**: a VP8 key frame at zero in a track of 30
 /// frames a second, and one in a track of 60, each track ended right

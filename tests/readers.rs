@@ -32,7 +32,7 @@
 //!
 //! opusfile and libvorbisfile read more than `hold`'s files: every file a
 //! law writes with an Opus or a Vorbis track, held to what was offered
-//! (`libraries_play`) — fifteen laws. Each library opens a file's first
+//! (`libraries_play`) — sixteen laws. Each library opens a file's first
 //! stream of its codec, and no other: of a file of two Opus tracks
 //! (`an_empty_opus_track_beside_another_is_reported_or_refused`), the
 //! second is read by FFmpeg alone. The other twelve laws write no stream
@@ -2882,6 +2882,123 @@ fn a_vorbis_track_of_one_packet_is_reported() {
     &[(codec(&two.streams[0]), span([(-128, 128), (0, 128)]))],
     "two packets",
   );
+}
+
+/// The samples FFmpeg decodes of `path`'s first stream, each channel's
+/// counted once.
+fn samples_decoded(tools: &Tools, path: &Path) -> usize {
+  let output = std::process::Command::new(&tools.ffmpeg)
+    .args(["-v", "error", "-i"])
+    .arg(path)
+    .args(["-map", "0:a:0", "-ac", "1", "-f", "s16le", "-"])
+    .output()
+    .expect("ffmpeg runs");
+  assert!(
+    output.status.success(),
+    "ffmpeg could not decode {}: {}",
+    path.display(),
+    String::from_utf8_lossy(&output.stderr)
+  );
+  output.stdout.len() / 2
+}
+
+/// **A packet cut to no sample is reported**: libopus's first three
+/// packets, and libvorbis's three, each written at the encoder's times
+/// with its last packet cut to no sample — a duration of zero stated —
+/// and, beside them, cut to one sample. The cut to none is taken and
+/// reported by name ([`Uncarried::CutToNoSample`]): FFmpeg's demuxer
+/// hands the packet over lasting one sample of Opus, and of Vorbis a
+/// duration not known, where zero was stated; FFmpeg, opusfile and
+/// libvorbisfile decode the samples offered, none of the packet's. The cut
+/// to one is read lasting one, one sample more is decoded, and nothing
+/// is reported.
+///
+/// Before this law the cut to none was taken with nothing reported.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn a_packet_cut_to_no_sample_is_reported() {
+  let law = "a_packet_cut_to_no_sample_is_reported";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["libopus", "libvorbis"]) {
+    return;
+  }
+  let opus = tools.encode(&[SOUND], &["-c:a", "libopus", "-b:a", "64k"]);
+  let vorbis = tools.encode(
+    &["aevalsrc=sin(2*PI*440*t):sample_rate=44100:duration=0.01"],
+    &["-c:a", "libvorbis"],
+  );
+  for (encoded, read_none) in [(&opus, Some(1)), (&vorbis, None)] {
+    let three = Encoded {
+      streams: encoded.streams.clone(),
+      packets: encoded.packets[..3].to_vec(),
+      ffmpeg_ogg: encoded.ffmpeg_ogg.clone(),
+      dir: tempfile::tempdir().expect("a directory"),
+    };
+    let codec_name = &encoded.streams[0].codec;
+    // Where the encoder's second packet ends: the samples a decoder
+    // plays from, after the pre-skip or the first packet's block.
+    let skipped = match codec(&encoded.streams[0]) {
+      Codec::Opus(head) => i64::from(head.pre_skip()),
+      _ => 0,
+    };
+    for cut in [0u64, 1] {
+      let context = format!("{codec_name}, cut to {cut}");
+      let mut times: Vec<(i64, Option<u64>)> = three
+        .packets
+        .iter()
+        .map(|packet| (packet.pts, Some(packet.duration)))
+        .collect();
+      assert!(times[2].1 > Some(1), "{context}: a packet to cut");
+      times[2].1 = Some(cut);
+      let (path, report) = write_at(&three, &times, Options::default(), "cut.ogg");
+      assert_eq!(
+        report
+          .uncarried()
+          .contains(&Uncarried::CutToNoSample { track: 0 }),
+        cut == 0,
+        "{context}: {report:?}"
+      );
+      let probed = tools.probe(&path);
+      assert_eq!(probed.complaints, "", "{context}");
+      let read = probed.packets_of(0);
+      assert_eq!(read.len(), 3, "{context}");
+      for (number, (read, &(pts, duration))) in read.iter().zip(&times).enumerate() {
+        let duration = duration.map(|duration| duration as i64);
+        let duration = if number == 2 && cut == 0 {
+          read_none
+        } else {
+          duration
+        };
+        assert_eq!(
+          (read.pts, read.duration),
+          (Some(pts), duration),
+          "{context}: packet {number}"
+        );
+      }
+      let offered = span(
+        times
+          .iter()
+          .map(|&(pts, duration)| (pts, duration.expect("stated"))),
+      );
+      // Of Opus, from the stream's start less its pre-skip; of Vorbis,
+      // from the first packet's end.
+      let played = match codec(&encoded.streams[0]) {
+        Codec::Opus(_) => offered[2] - offered[0] - skipped,
+        _ => offered[2] - offered[1],
+      };
+      assert_eq!(
+        samples_decoded(&tools, &path) as i64,
+        played,
+        "{context}: FFmpeg's samples"
+      );
+      libraries_play(
+        &tools,
+        &path,
+        &[(codec(&three.streams[0]), offered)],
+        &context,
+      );
+    }
+  }
 }
 
 /// Whether FFmpeg's complaints are only that a key frame shares its page
