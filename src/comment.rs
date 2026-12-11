@@ -1559,6 +1559,17 @@ pub(crate) mod tests {
     // Its last group cut to a character, which the reader passes over:
     // it decodes a group short, and short of the data.
     assert!(!picture_reads(&text.as_bytes()[..text.len() - 3]));
+    // A character left over beside data that states a byte more than the
+    // block holds: the character makes no byte to make up for it, and the
+    // reader drops the picture. Of data that states exactly the bytes the
+    // block holds, beside the same character, it reads.
+    let mut over = whole.clone();
+    let count = over.len() - b"data!".len() - 4;
+    over[count..count + 4].copy_from_slice(&6u32.to_be_bytes());
+    let text = base64(&over);
+    assert!(!picture_reads(format!("{text}A").as_bytes()));
+    let text = base64(&whole);
+    assert!(picture_reads(format!("{text}A").as_bytes()));
   }
 
   /// **A buffer shorter than the comment is refused, and not written**.
