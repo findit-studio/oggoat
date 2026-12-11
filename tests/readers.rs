@@ -29,14 +29,26 @@
 //! | symphonia's decoders | — | every packet, the samples | same as Vorbis | — | — |
 //! | opusfile (`op_open_file`, `op_read_float`) | the stream opened, its header, the samples it plays and decodes — those offered, and those of FFmpeg's own file | — | — | — | — |
 //! | libvorbisfile (`ov_fopen`, `ov_read_float`) | — | the same | — | — | — |
+//! | libFLAC 1.5.0 (`FLAC__stream_decoder_init_ogg_file`, the MD5 check on) | — | — | every FLAC stream, by its serial number: what its STREAMINFO states, every sample decoded — those offered, and those of FFmpeg's own file — and the MD5 the block states checked | — | — |
 //!
 //! opusfile and libvorbisfile read more than `hold`'s files: every file a
 //! law writes with an Opus or a Vorbis track, held to what was offered
-//! (`libraries_play`) — twenty-one laws. Each library opens a file's first
-//! stream of its codec, and no other: of a file of two Opus tracks
+//! (`libraries_play`) — twenty-three laws. Each library opens a file's
+//! first stream of its codec, and no other, and offers no way to open
+//! another: of a file of two Opus tracks
 //! (`an_empty_opus_track_beside_another_is_reported_or_refused`), the
-//! second is read by FFmpeg alone. The other thirteen laws write no stream
-//! either library opens — FLAC (`flac_reads_back_by_every_reader`,
+//! second is read by FFmpeg alone, and reported so
+//! (`Uncarried::NotFirstOfCodec`). libFLAC opens a FLAC stream by its
+//! serial number, and reads every FLAC track a law writes and plays
+//! (`libraries_play`), each sample offered decoded and the MD5 its
+//! STREAMINFO states checked — six laws: `flac_reads_back_by_every_reader`,
+//! `a_flac_stream_is_held_to_the_samples_its_streaminfo_states`,
+//! `sound_that_states_no_duration_is_written_as_its_samples`,
+//! `a_comment_past_a_page_decodes_as_a_short_one_does`,
+//! `metadata_and_chapters_read_back` and
+//! `video_and_sound_read_back_by_every_reader`. The other thirteen laws
+//! write no stream opusfile or libvorbisfile opens, the first two of them
+//! read by libFLAC — FLAC (`flac_reads_back_by_every_reader`,
 //! `a_flac_stream_that_begins_late_is_refused`,
 //! `a_flac_stream_is_held_to_the_samples_its_streaminfo_states`), Theora
 //! (`theora_reads_back_by_every_reader`,
@@ -50,12 +62,19 @@
 //! `a_video_clock_is_read_as_stated_reduced_or_refused`,
 //! `a_frame_refused_after_a_gap_is_taken_after_a_frame_at_the_tick_named`).
 //!
+//! libavformat's API — what an application of FFmpeg's library is handed,
+//! byte for byte, where `ffprobe` prints it as text — reads the tags, the
+//! attached pictures and the chapters of three laws on comments:
+//! `the_chapters_of_every_track_read_back_as_one_table_or_are_refused`,
+//! `a_picture_ffmpeg_reads_as_its_block_states_is_not_reported` and
+//! `a_name_ffmpeg_renames_is_reported_where_it_meets_another`.
+//!
 //! symphonia has no Opus decoder and no video mapping, and opens no file
 //! without a mapping of its own. The `ogg` crate reads Ogg's framing, and
-//! decodes nothing. opusfile and libvorbisfile are read through the
-//! programs of `ci/readers/` (`support::cli`). `OGGOAT_READERS=required`
-//! makes an absent FFmpeg, or an absent opusfile or libvorbisfile reader,
-//! a failure rather than a skip; it does not widen the table.
+//! decodes nothing. opusfile, libvorbisfile, libFLAC and libavformat's API
+//! are read through the programs of `ci/readers/` (`support::cli`).
+//! `OGGOAT_READERS=required` makes an absent FFmpeg, or an absent library
+//! reader, a failure rather than a skip; it does not widen the table.
 
 mod support;
 
@@ -908,6 +927,51 @@ fn libraries_read_it_as_ffmpegs(tools: &Tools, encoded: &Encoded, path: &Path) {
     assert_eq!(ours["decoded"], ours["pcm_total"], "{codec}: {ours:?}");
     assert_eq!((ours["holes"], ours["error"]), (0, 0), "{codec}: {ours:?}");
   }
+  // libFLAC opens each FLAC stream by its serial number: every one of
+  // ours as it reads the one of FFmpeg's in its place, decoded to its
+  // end, its MD5 checked.
+  let theirs = flac_serials(&encoded.ffmpeg_ogg);
+  for (ours, theirs) in flac_serials(path).into_iter().zip(theirs) {
+    let (Some(ours), Some(theirs)) = (
+      tools.flac(path, ours),
+      tools.flac(&encoded.ffmpeg_ogg, theirs),
+    ) else {
+      continue;
+    };
+    assert_eq!(ours, theirs, "flac: ours, then FFmpeg's");
+    assert_eq!(
+      (ours["errors"], ours["ended"], ours["md5_ok"]),
+      (0, 1, 1),
+      "flac: {ours:?}"
+    );
+  }
+}
+
+/// The serial numbers of the FLAC streams of the file at `path`, in the
+/// order of their first pages.
+fn flac_serials(path: &Path) -> Vec<u32> {
+  let bytes = std::fs::read(path).expect("the file");
+  support::pages(&bytes)
+    .iter()
+    .filter(|page| page.is_first() && page.body.starts_with(b"\x7FFLAC"))
+    .map(|page| page.serial)
+    .collect()
+}
+
+/// What libFLAC reads of a FLAC stream of `info` offered over `span`: what
+/// the block states, and every sample offered decoded, with no error, to
+/// the stream's end, of the MD5 the block states, where it states one.
+fn flac_plays(info: &flac::StreamInfo, [start, _, end]: Span) -> LibraryRead {
+  LibraryRead::from([
+    ("total".to_owned(), info.total_samples() as i64),
+    ("channels".to_owned(), i64::from(info.channels())),
+    ("rate".to_owned(), i64::from(info.sample_rate())),
+    ("md5_stated".to_owned(), i64::from(info.md5() != [0; 16])),
+    ("decoded".to_owned(), end - start),
+    ("errors".to_owned(), 0),
+    ("ended".to_owned(), 1),
+    ("md5_ok".to_owned(), 1),
+  ])
 }
 
 /// The times a track's packets were offered at, as opusfile and
@@ -996,12 +1060,23 @@ fn plays(codec: &Codec<'_>, [start, first_end, end]: Span) -> Option<(&'static s
   Some((name, read))
 }
 
-/// **opusfile and libvorbisfile play what was offered**: of the file at
-/// `path`, of `tracks` in the table's order, each its codec and the span
-/// its packets were offered over, opusfile opens the first Opus track and
-/// libvorbisfile the first Vorbis one — each library opens its codec's
-/// first stream, and no other — and reads what [`plays`] counts of it.
+/// **opusfile, libvorbisfile and libFLAC play what was offered**: of the
+/// file at `path`, of `tracks` in the table's order, each its codec and
+/// the span its packets were offered over, opusfile opens the first Opus
+/// track and libvorbisfile the first Vorbis one — each library opens its
+/// codec's first stream, and no other — and reads what [`plays`] counts
+/// of it; libFLAC opens every FLAC track by its serial number, and reads
+/// what [`flac_plays`] counts of it, its MD5 checked.
 fn libraries_play(tools: &Tools, path: &Path, tracks: &[(Codec<'_>, Span)], context: &str) {
+  let flac = tracks.iter().filter_map(|(codec, span)| match codec {
+    Codec::Flac(info) => Some(flac_plays(info, *span)),
+    _ => None,
+  });
+  for (expected, serial) in flac.zip(flac_serials(path)) {
+    if let Some(read) = tools.flac(path, serial) {
+      assert_eq!(read, expected, "{context}: libFLAC of {}", path.display());
+    }
+  }
   type Reader = fn(&Tools, &Path) -> Option<LibraryRead>;
   let readers: [(&str, Reader); 2] = [("opus", Tools::opusfile), ("vorbis", Tools::vorbisfile)];
   for (name, read) in readers {
@@ -1438,10 +1513,21 @@ fn a_flac_stream_that_begins_late_is_refused() {
 /// ([`EndRefusal::FlacShortOfTotal`]), the track left open; the rest of
 /// the frames mend it, and a frame past them is refused
 /// ([`PacketRefusal::FlacPastTotal`]). FFmpeg's demuxer reads the whole
-/// stream's 9261 samples, and FFmpeg decodes 9261 samples whose checksum
-/// is the block's. The first frame alone, written with the block the
-/// encoder handed over, which states no length, is taken: FFmpeg reads
-/// its 1024 samples.
+/// stream's 9261 samples, FFmpeg decodes 9261 samples whose checksum is
+/// the block's, and libFLAC decodes them and finds them of the block's
+/// MD5. The first frame alone, written with the block the encoder handed
+/// over, which states no length, is taken: FFmpeg reads its 1024 samples,
+/// and libFLAC decodes them, the block stating no MD5 to check.
+///
+/// The first frame alone, of the finished block restated as the
+/// refusal's remedy has it ([`flac::StreamInfo::with_total_samples`]) —
+/// 1024 samples, and the MD5 zeroed — is taken, and libFLAC decodes its
+/// 1024 samples and checks no MD5: `md5_ok`. Restated with the finished
+/// MD5 kept, which is not of those samples, it is taken too — this crate
+/// cannot count an MD5 — and libFLAC finds the samples not of it: the
+/// reader checks what the law holds it to. Of no total and the finished
+/// MD5, the block is reported ([`Uncarried::FlacMd5WithoutTotal`]), and
+/// libFLAC fails it the same.
 ///
 /// Before this law the first frame alone was taken with the finished
 /// block, which FFmpeg's demuxer read as 1024 samples where the block
@@ -1562,16 +1648,64 @@ fn a_flac_stream_is_held_to_the_samples_its_streaminfo_states() {
   assert_eq!(probed.complaints, "");
   assert_eq!(probed.streams()[0]["duration_ts"].as_i64(), Some(9261));
   assert_eq!(decoded(&path), (9261, digest));
+  assert_ne!(finished.md5(), [0; 16]);
+  let libflac = |path: &Path| tools.flac(path, serial(0));
+  if let Some(read) = libflac(&path) {
+    assert_eq!(read, flac_plays(&finished, [0, 1024, 9261]));
+  }
 
-  // The first frame alone, of the block handed over: taken.
-  let (writer, path) = write(handed, &frames[..1], "handed.ogg");
-  let (bytes, report) = writer.finish_into_sink().expect("an end");
+  // The first frame alone, of a block, written to the end.
+  let alone = |info: flac::StreamInfo, name: &str| {
+    let (writer, path) = write(info, &frames[..1], name);
+    let (bytes, report) = writer.finish_into_sink().expect("an end");
+    std::fs::write(&path, bytes).expect("the file");
+    let probed = tools.probe(&path);
+    assert_eq!(probed.complaints, "");
+    assert_eq!(probed.streams()[0]["duration_ts"].as_i64(), Some(1024));
+    assert_eq!(decoded(&path).0, 1024);
+    (path, report)
+  };
+  // Of the block handed over: taken.
+  let (path, report) = alone(handed, "handed.ogg");
   assert!(report.is_empty(), "{report:?}");
-  std::fs::write(&path, bytes).expect("the file");
-  let probed = tools.probe(&path);
-  assert_eq!(probed.complaints, "");
-  assert_eq!(probed.streams()[0]["duration_ts"].as_i64(), Some(1024));
-  assert_eq!(decoded(&path).0, 1024);
+  if let Some(read) = libflac(&path) {
+    assert_eq!(read, flac_plays(&handed, [0, 1024, 1024]));
+  }
+  // Of the finished block restated, as the remedy has it: taken, and
+  // libFLAC has no MD5 to find the samples otherwise than.
+  let restated = finished.with_total_samples(1024, None).expect("a total");
+  assert_eq!((restated.total_samples(), restated.md5()), (1024, [0; 16]));
+  let (path, report) = alone(restated, "restated.ogg");
+  assert!(report.is_empty(), "{report:?}");
+  if let Some(read) = libflac(&path) {
+    assert_eq!(read, flac_plays(&restated, [0, 1024, 1024]));
+  }
+  // Restated with the finished MD5 kept: taken, and libFLAC finds the
+  // samples not of it.
+  let stale = finished
+    .with_total_samples(1024, Some(finished.md5()))
+    .expect("a total");
+  let (path, report) = alone(stale, "stale.ogg");
+  assert!(report.is_empty(), "{report:?}");
+  if let Some(read) = libflac(&path) {
+    let mut failed = flac_plays(&stale, [0, 1024, 1024]);
+    failed.insert("md5_ok".to_owned(), 0);
+    assert_eq!(read, failed);
+  }
+  // Of no total and the finished MD5: reported, and failed the same.
+  let unknown = finished
+    .with_total_samples(0, Some(finished.md5()))
+    .expect("a total");
+  let (path, report) = alone(unknown, "unknown.ogg");
+  assert_eq!(
+    report.uncarried(),
+    [Uncarried::FlacMd5WithoutTotal { track: 0 }]
+  );
+  if let Some(read) = libflac(&path) {
+    let mut failed = flac_plays(&unknown, [0, 1024, 1024]);
+    failed.insert("md5_ok".to_owned(), 0);
+    assert_eq!(read, failed);
+  }
 }
 
 /// Tones of six channels, in FFmpeg's order of 5.1 — front left and
@@ -3032,6 +3166,15 @@ fn a_chapter_field_is_refused_where_ffmpeg_drops_one_and_a_nul_is_read_as_ffmpeg
 /// field of the Opus track titles the Theora track's chapter, and is
 /// refused; read before the chapter, as a field of the Theora track, it
 /// is a field, and taken. The same chapter in both reads once, as stated.
+///
+/// A chapter of no title states only its start (the review's cases,
+/// `r5/evidence/c52`, both ways round): the Theora track's chapter 1 at
+/// zero of no title, read first, and the Opus track's of the title "x"
+/// are taken, and libavformat hands an application chapter 1 at zero,
+/// titled "x" — as it does of the Theora track's start field in its
+/// place. The other way round, the Theora track's titled and the Opus
+/// track's of no title, or its start field, are refused: the later start
+/// drops the title, as libavformat reads of the file they would be.
 #[test]
 #[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
 fn the_chapters_of_every_track_read_back_as_one_table_or_are_refused() {
@@ -3116,6 +3259,56 @@ fn the_chapters_of_every_track_read_back_as_one_table_or_are_refused() {
   let (ours, _) = open(chapters(&first), chapters(&first)).expect("a table");
   assert_eq!(chapters_read(&probe(&ours)), [(1, 0, titled("first"))]);
   libraries_play(&tools, &path, &encoder_spans(&encoded), "one chapter twice");
+
+  // A chapter of no title, read first, and one of a title: taken, the
+  // title read; and of a start field in its place, the same.
+  let untitled = [Chapter::new(1, 0)];
+  let x = [Chapter::new(1, 0).with_title("x")];
+  let start = [("CHAPTER001", "00:00:00.000")];
+  let avformat = |bytes: &[u8]| {
+    probe(bytes);
+    tools.avformat(&path).map(|read| {
+      assert_eq!(read.refused, None);
+      read.chapters_ms()
+    })
+  };
+  for theora in [chapters(&untitled), fields(&start)] {
+    let (ours, report) = open(chapters(&x), theora).expect("a table");
+    assert!(
+      !report
+        .uncarried()
+        .iter()
+        .any(|entry| matches!(entry, Uncarried::CommentField { .. }))
+    );
+    if let Some(read) = avformat(&ours) {
+      assert_eq!(read, [(1, 0, titled("x"))]);
+    }
+  }
+  // The other way round: refused, the definition kept the later start.
+  for (opus, kept) in [
+    (chapters(&untitled), CommentAt::Chapter(0)),
+    (fields(&start), CommentAt::Field(0)),
+  ] {
+    assert_eq!(
+      open(opus, chapters(&x)).map(|_| ()),
+      Err(MuxOpenError::ChapterConflict {
+        number: 1,
+        track: 1,
+        at: CommentAt::Chapter(0),
+        kept_track: 0,
+        kept,
+      })
+    );
+  }
+  // The file it would be: the Opus track's chapter 2 of no title made 1.
+  let two = [Chapter::new(2, 0)];
+  let (apart, _) = open(chapters(&two), chapters(&x)).expect("a table");
+  if let Some(read) = avformat(&apart) {
+    assert_eq!(read, [(1, 0, titled("x")), (2, 0, None)]);
+  }
+  if let Some(read) = avformat(&rewritten(&apart, b"CHAPTER002", b"CHAPTER001")) {
+    assert_eq!(read, [(1, 0, None)]);
+  }
 }
 
 /// Base64, padded.
@@ -3324,6 +3517,183 @@ fn what_ffmpegs_reader_does_not_keep_of_a_field_is_reported() {
   assert_eq!(chapters_read(&probed), [(0, 0, Some("zero".into()))]);
   assert_eq!(probed.streams().len(), 2);
   assert_eq!(probed.packets_of(1)[0].data, bmp);
+}
+
+/// **A picture FFmpeg's reader reads as its block states is not
+/// reported, and one it drops is, by its place**: libopus's stream with a
+/// BMP cover of FFmpeg's in the review's three forms that libavformat
+/// reads whole — base64 with letters after its padding, base64 with a `=`
+/// and more after its padding, and a block of five bytes after its data —
+/// and two controls it drops: the cover's base64 broken by a line's end,
+/// which `av_base64_decode` refuses, and a block whose data runs a byte
+/// past it. The report names the two controls alone
+/// ([`CommentLoss::Picture`]). libavformat hands an application three
+/// attached pictures, each the BMP, of its type and its description, and
+/// nothing of the controls.
+///
+/// Before this law the three forms were reported, though FFmpeg's reader
+/// reads each as its block states it.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn a_picture_ffmpeg_reads_as_its_block_states_is_not_reported() {
+  let law = "a_picture_ffmpeg_reads_as_its_block_states_is_not_reported";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["libopus"]) {
+    return;
+  }
+  let encoded = tools.encode(&[SOUND], &["-c:a", "libopus"]);
+  let path = encoded.dir.path().join("oggoat.ogg");
+  let bmp = bmp(&tools);
+  // A description that leaves the block a byte past a group of three, so
+  // that its base64 ends in padding.
+  let mut description = String::from("the cover");
+  let block = loop {
+    let block = picture_block(3, "image/bmp", &description, (2, 2), &bmp);
+    if block.len() % 3 == 1 {
+      break block;
+    }
+    description.push('.');
+  };
+  let cover = base64(&block);
+  assert!(cover.ends_with("=="));
+  let half = cover.len() / 2;
+  let mut past = block.clone();
+  let data = block.len() - bmp.len() - 4;
+  past[data..data + 4].copy_from_slice(&(bmp.len() as u32 + 1).to_be_bytes());
+  let forms = [
+    format!("{cover}xyz"),
+    format!("{cover}=garbage"),
+    base64(&[&block[..], b"trail"].concat()),
+    format!("{}\n{}", &cover[..half], &cover[half..]),
+    base64(&past),
+  ];
+  let fields: Vec<(&str, &str)> = forms
+    .iter()
+    .map(|form| ("METADATA_BLOCK_PICTURE", form.as_str()))
+    .collect();
+  let comment = Comment::new().with_fields(&fields);
+  let (ours, report) = mux_reported(&encoded, comment, Options::default(), true);
+  let lost = |at| Uncarried::CommentField {
+    track: 0,
+    at: CommentAt::Field(at),
+    loss: CommentLoss::Picture,
+  };
+  assert_eq!(report.uncarried(), [lost(3), lost(4)]);
+  std::fs::write(&path, &ours).expect("the file");
+  libraries_play(&tools, &path, &encoder_spans(&encoded), "pictures");
+  let Some(read) = tools.avformat(&path) else {
+    return;
+  };
+  assert_eq!(read.refused, None);
+  assert_eq!(read.streams.len(), 4);
+  assert_eq!(read.streams[0].codec, "opus");
+  for stream in &read.streams[1..] {
+    assert_eq!(stream.codec, "bmp");
+    assert_eq!((stream.width, stream.height), (2, 2));
+    assert_eq!(stream.picture.as_deref(), Some(&bmp[..]));
+    assert_eq!(stream.tag("comment"), Some("Cover (front)"));
+    assert_eq!(stream.tag("title"), Some(description.as_str()));
+  }
+}
+
+/// **A name FFmpeg's reader renames is reported where it meets another,
+/// and a chapter's name of eleven bytes is a field**: libopus's stream
+/// with each of the five names the reader renames
+/// (`ff_vorbiscomment_metadata_conv`) beside a field of the name it
+/// renames it to — `ALBUMARTIST` and `album_artist`, `TRACKNUMBER` and
+/// `track`, `DISCNUMBER` and `disc`, `DISCSUBTITLE` and `disc_subtitle`,
+/// `DESCRIPTION` and `comment` — each pair reported merged, both ways
+/// ([`CommentLoss::Merged`]); and `CHAPTER0010`, of eleven bytes, beside
+/// the stream's chapter 1 at zero: `ogm_chapter` takes a name of ten
+/// bytes at most for a start, and one that ends in `NAME` for a title, so
+/// it is a field, taken, and nothing is reported of it. libavformat hands
+/// an application each pair's values under the one name, the field under
+/// its own, and chapter 1 at zero. The control, each renamed name alone,
+/// is not reported: libavformat hands its value whole, under the name it
+/// gives it.
+///
+/// Before this law a writer that missed `DISCSUBTITLE`'s pair, and one
+/// that took `CHAPTER0010` for chapter 1's start, passed every law.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn a_name_ffmpeg_renames_is_reported_where_it_meets_another() {
+  let law = "a_name_ffmpeg_renames_is_reported_where_it_meets_another";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["libopus"]) {
+    return;
+  }
+  let encoded = tools.encode(&[SOUND], &["-c:a", "libopus"]);
+  let path = encoded.dir.path().join("oggoat.ogg");
+  let renamed = [
+    ("ALBUMARTIST", "album_artist"),
+    ("TRACKNUMBER", "track"),
+    ("DISCNUMBER", "disc"),
+    ("DISCSUBTITLE", "disc_subtitle"),
+    ("DESCRIPTION", "comment"),
+  ];
+  let values: Vec<[String; 2]> = (0..renamed.len())
+    .map(|nth| [format!("native {nth}"), format!("generic {nth}")])
+    .collect();
+  let mut fields: Vec<(&str, &str)> = renamed
+    .iter()
+    .zip(&values)
+    .flat_map(|(&(native, generic), [one, other])| {
+      [(native, one.as_str()), (generic, other.as_str())]
+    })
+    .collect();
+  fields.push(("CHAPTER0010", "00:00:05.000"));
+  let chapters = [Chapter::new(1, 0)];
+  let comment = Comment::new().with_fields(&fields).with_chapters(&chapters);
+  let (ours, report) = mux_reported(&encoded, comment, Options::default(), true);
+  let merged = |at, with| Uncarried::CommentField {
+    track: 0,
+    at: CommentAt::Field(at),
+    loss: CommentLoss::Merged { with },
+  };
+  let told: Vec<Uncarried> = (0..renamed.len())
+    .flat_map(|nth| [merged(2 * nth, 2 * nth + 1), merged(2 * nth + 1, 2 * nth)])
+    .collect();
+  assert_eq!(report.uncarried(), told);
+  std::fs::write(&path, &ours).expect("the file");
+  libraries_play(&tools, &path, &encoder_spans(&encoded), "renamed");
+  let owned = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+    pairs
+      .iter()
+      .map(|&(name, value)| (name.to_owned(), value.to_owned()))
+      .collect()
+  };
+  if let Some(read) = tools.avformat(&path) {
+    assert_eq!(read.refused, None);
+    let mut handed: Vec<(&str, &str)> = renamed
+      .iter()
+      .zip(&values)
+      .flat_map(|(&(_, generic), [one, other])| {
+        [(generic, one.as_str()), (generic, other.as_str())]
+      })
+      .collect();
+    handed.push(("CHAPTER0010", "00:00:05.000"));
+    assert_eq!(read.streams[0].tags, owned(&handed));
+    assert_eq!(read.chapters_ms(), [(1, 0, None)]);
+  }
+
+  // Each alone: kept, under the reader's name.
+  let alone: Vec<(&str, &str)> = renamed
+    .iter()
+    .zip(&values)
+    .map(|(&(native, _), [one, _])| (native, one.as_str()))
+    .collect();
+  let comment = Comment::new().with_fields(&alone);
+  let (ours, report) = mux_reported(&encoded, comment, Options::default(), true);
+  assert_eq!(report.uncarried(), []);
+  std::fs::write(&path, &ours).expect("the file");
+  if let Some(read) = tools.avformat(&path) {
+    let handed: Vec<(&str, &str)> = renamed
+      .iter()
+      .zip(&values)
+      .map(|(&(_, generic), [one, _])| (generic, one.as_str()))
+      .collect();
+    assert_eq!(read.streams[0].tags, owned(&handed));
+  }
 }
 
 /// **The page rules a caller sets change the pages, and no packet**: with

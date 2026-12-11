@@ -11,11 +11,14 @@
 //! `OGGOAT_READERS` is `required` — the lane of CI that has the pinned
 //! FFmpeg and exists to run these laws — a skip is a failure.
 //!
-//! Beside them, opusfile's and libvorbisfile's readers: two small programs
-//! of `ci/readers/`, which `ci/readers.sh` builds against the libraries,
-//! found at `OGGOAT_OPUSFILE` and `OGGOAT_VORBISFILE`. A law skips the
-//! reading of one that is not named, as it skips a law, and fails for it
-//! where `OGGOAT_READERS` is `required`.
+//! Beside them, four readers of libraries, small programs of
+//! `ci/readers/` that `ci/readers.sh` builds: opusfile's and
+//! libvorbisfile's, found at `OGGOAT_OPUSFILE` and `OGGOAT_VORBISFILE`;
+//! libFLAC's, at `OGGOAT_FLAC`, which checks a stream's MD5; and
+//! libavformat's, at `OGGOAT_AVFORMAT`, which prints what FFmpeg's
+//! library hands an application — tags, pictures and chapters — byte for
+//! byte. A law skips the reading of one that is not named, as it skips a
+//! law, and fails for it where `OGGOAT_READERS` is `required`.
 
 use std::{
   collections::BTreeMap,
@@ -33,14 +36,101 @@ pub struct Tools {
   opusfile: Option<PathBuf>,
   /// libvorbisfile's reader, where `OGGOAT_VORBISFILE` names it.
   vorbisfile: Option<PathBuf>,
+  /// libFLAC's reader, where `OGGOAT_FLAC` names it.
+  flac: Option<PathBuf>,
+  /// libavformat's reader, where `OGGOAT_AVFORMAT` names it.
+  avformat: Option<PathBuf>,
   /// The law, named where it skips a reader.
   law: String,
 }
 
-/// What opusfile's or libvorbisfile's reader prints of a file: each
-/// `name value` line of `ci/readers/*.c` — `refused` alone where it does
-/// not open the file.
+/// What opusfile's, libvorbisfile's or libFLAC's reader prints of a
+/// file: each `name value` line of `ci/readers/*.c` — `refused` alone
+/// where it does not open the file.
 pub type LibraryRead = BTreeMap<String, i64>;
+
+/// What libavformat hands an application of a file
+/// (`ci/readers/avformat.c`): its streams and its chapters, each string
+/// as its bytes — or the error it refused the file with.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct AvRead {
+  pub refused: Option<i64>,
+  pub streams: Vec<AvStream>,
+  pub chapters: Vec<AvChapter>,
+}
+
+/// A stream libavformat hands over.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct AvStream {
+  pub codec: String,
+  /// Whether it is an attached picture, and then the picture.
+  pub picture: Option<Vec<u8>>,
+  pub width: i64,
+  pub height: i64,
+  /// Its tags, in the dictionary's order.
+  pub tags: Vec<(String, String)>,
+}
+
+/// A chapter libavformat hands over.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct AvChapter {
+  pub id: i64,
+  pub start: i64,
+  pub time_base: (i64, i64),
+  /// Its tags, in the dictionary's order.
+  pub tags: Vec<(String, String)>,
+}
+
+impl AvStream {
+  /// The value of the tag `name`, in the case it is stored in.
+  pub fn tag(&self, name: &str) -> Option<&str> {
+    let (_, value) = self.tags.iter().find(|(key, _)| key == name)?;
+    Some(value)
+  }
+}
+
+impl AvChapter {
+  /// Its title.
+  pub fn title(&self) -> Option<&str> {
+    let (_, title) = self.tags.iter().find(|(key, _)| key == "title")?;
+    Some(title)
+  }
+}
+
+impl AvRead {
+  /// The chapters, each its number, start in milliseconds and title.
+  pub fn chapters_ms(&self) -> Vec<(i64, i64, Option<String>)> {
+    self
+      .chapters
+      .iter()
+      .map(|chapter| {
+        assert_eq!(chapter.time_base, (1, 1000));
+        (
+          chapter.id,
+          chapter.start,
+          chapter.title().map(str::to_owned),
+        )
+      })
+      .collect()
+  }
+}
+
+/// The bytes of a string `ci/readers/avformat.c` prints: hex, or `-` of
+/// none.
+fn unhex(text: &str) -> Vec<u8> {
+  if text == "-" {
+    return Vec::new();
+  }
+  (0..text.len())
+    .step_by(2)
+    .map(|at| u8::from_str_radix(&text[at..at + 2], 16).expect("hex"))
+    .collect()
+}
+
+/// A string `ci/readers/avformat.c` prints, as text.
+fn unhex_text(text: &str) -> String {
+  String::from_utf8(unhex(text)).expect("UTF-8")
+}
 
 /// Says why a law did not run; where `OGGOAT_READERS` is `required`, a
 /// law that does not run has failed.
@@ -110,6 +200,8 @@ pub fn tools(law: &str) -> Option<Tools> {
     ffprobe,
     opusfile: named("OGGOAT_OPUSFILE"),
     vorbisfile: named("OGGOAT_VORBISFILE"),
+    flac: named("OGGOAT_FLAC"),
+    avformat: named("OGGOAT_AVFORMAT"),
     law: law.to_owned(),
   })
 }
@@ -459,27 +551,13 @@ impl Tools {
     self.library(self.vorbisfile.as_deref(), "OGGOAT_VORBISFILE", path)
   }
 
-  fn library(&self, program: Option<&Path>, variable: &str, path: &Path) -> Option<LibraryRead> {
-    let Some(program) = program else {
-      skip(
-        &self.law,
-        &format!("`{variable}` names no reader program (`ci/readers.sh` builds one)"),
-      );
-      return None;
-    };
-    let output = Command::new(program)
-      .arg(path)
-      .output()
-      .expect("the reader program runs");
-    assert!(
-      output.status.success(),
-      "{} failed on {}: {}",
-      program.display(),
-      path.display(),
-      String::from_utf8_lossy(&output.stderr)
-    );
+  /// What libFLAC reads of the FLAC stream of serial number `serial` in
+  /// `path`, its MD5 checked, or `None`, the reading skipped, where
+  /// `OGGOAT_FLAC` names no reader.
+  pub fn flac(&self, path: &Path, serial: u32) -> Option<LibraryRead> {
+    let output = self.run(self.flac.as_deref(), "OGGOAT_FLAC", path, Some(serial))?;
     Some(
-      String::from_utf8_lossy(&output.stdout)
+      output
         .lines()
         .map(|line| {
           let (name, value) = line.split_once(' ').expect("a name and a value");
@@ -487,6 +565,95 @@ impl Tools {
         })
         .collect(),
     )
+  }
+
+  /// What libavformat hands an application of `path`, or `None`, the
+  /// reading skipped, where `OGGOAT_AVFORMAT` names no reader.
+  pub fn avformat(&self, path: &Path) -> Option<AvRead> {
+    let output = self.run(self.avformat.as_deref(), "OGGOAT_AVFORMAT", path, None)?;
+    let mut read = AvRead::default();
+    for line in output.lines() {
+      let words: Vec<&str> = line.split(' ').collect();
+      let at = |nth: usize| -> usize { words[nth].parse().expect("an index") };
+      let number = |nth: usize| -> i64 { words[nth].parse().expect("a number") };
+      match words[0] {
+        "refused" => read.refused = Some(number(1)),
+        "stream" => {
+          assert_eq!(at(1), read.streams.len());
+          read.streams.push(AvStream {
+            codec: words[2].to_owned(),
+            picture: (number(3) == 1).then(Vec::new),
+            width: number(4),
+            height: number(5),
+            tags: Vec::new(),
+          });
+        }
+        "tag" => read.streams[at(1)]
+          .tags
+          .push((unhex_text(words[2]), unhex_text(words[3]))),
+        "picture" => read.streams[at(1)].picture = Some(unhex(words[2])),
+        "chapter" => {
+          assert_eq!(at(1), read.chapters.len());
+          read.chapters.push(AvChapter {
+            id: number(2),
+            start: number(3),
+            time_base: (number(4), number(5)),
+            tags: Vec::new(),
+          });
+        }
+        "chapter_tag" => read.chapters[at(1)]
+          .tags
+          .push((unhex_text(words[2]), unhex_text(words[3]))),
+        other => panic!("a line of libavformat's reader: {other}"),
+      }
+    }
+    Some(read)
+  }
+
+  fn library(&self, program: Option<&Path>, variable: &str, path: &Path) -> Option<LibraryRead> {
+    let output = self.run(program, variable, path, None)?;
+    Some(
+      output
+        .lines()
+        .map(|line| {
+          let (name, value) = line.split_once(' ').expect("a name and a value");
+          (name.to_owned(), value.parse().expect("a number"))
+        })
+        .collect(),
+    )
+  }
+
+  /// What the reader `program` prints of `path` — of the stream of serial
+  /// number `serial`, where it is given — or `None`, the reading skipped,
+  /// where `variable` names no program.
+  fn run(
+    &self,
+    program: Option<&Path>,
+    variable: &str,
+    path: &Path,
+    serial: Option<u32>,
+  ) -> Option<String> {
+    let Some(program) = program else {
+      skip(
+        &self.law,
+        &format!("`{variable}` names no reader program (`ci/readers.sh` builds one)"),
+      );
+      return None;
+    };
+    let mut command = Command::new(program);
+    command.arg(path);
+    if let Some(serial) = serial {
+      command.arg(serial.to_string());
+    }
+    let output = command.output().expect("the reader program runs");
+    assert!(
+      output.status.success(),
+      "{} failed on {}: {}",
+      program.display(),
+      path.display(),
+      String::from_utf8_lossy(&output.stderr)
+    );
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
   }
 
   /// FFmpeg's own Ogg of the packets FFmpeg's demuxer reads of `path`,

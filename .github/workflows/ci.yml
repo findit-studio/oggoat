@@ -239,12 +239,12 @@ jobs:
       run: cargo test --release --lib 'crc::'
 
   # The laws that read the writer's output back through FFmpeg's Ogg
-  # demuxer, opusfile and libvorbisfile, beside symphonia and the `ogg`
-  # crate. The `test` lanes above run them too, and there each skips,
-  # saying why, where the runner has no `ffmpeg` or one without the
-  # encoder it needs, or no opusfile or libvorbisfile reader; here FFmpeg
-  # is the pinned build of `.github/actions/ffmpeg`, with every encoder
-  # the laws are about, the action builds the two readers
+  # demuxer, opusfile, libvorbisfile, libFLAC and libavformat's API,
+  # beside symphonia and the `ogg` crate. The `test` lanes above run them
+  # too, and there each skips, saying why, where the runner has no
+  # `ffmpeg` or one without the encoder it needs, or no library reader;
+  # here FFmpeg is the pinned build of `.github/actions/ffmpeg`, with
+  # every encoder the laws are about, the action builds the four readers
   # (`ci/readers.sh`), and a law that does not run fails. macOS only: the
   # action takes the codec libraries from Homebrew.
   readers:

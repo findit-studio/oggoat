@@ -1,8 +1,9 @@
 name: Pinned FFmpeg
 description: >-
   Restores the pinned FFmpeg build from the cache, or builds it with
-  ci/ffmpeg.sh, builds opusfile's and libvorbisfile's readers with
-  ci/readers.sh, and points the reader laws at the programs.
+  ci/ffmpeg.sh, builds the readers of opusfile, libvorbisfile, libFLAC
+  and libavformat with ci/readers.sh, and points the reader laws at the
+  programs.
 
 runs:
   using: composite
@@ -60,13 +61,17 @@ runs:
         echo "OGGOAT_READERS=required" >> "$GITHUB_ENV"
         "$PREFIX/bin/ffmpeg" -hide_banner -version | head -n 1
 
-    # opusfile's and libvorbisfile's readers, which the laws run beside
-    # FFmpeg's: two small programs, built each run against Homebrew's
+    # The library readers the laws run beside FFmpeg's programs: small
+    # programs, built each run — opusfile's and libvorbisfile's against
+    # Homebrew's libraries, libFLAC's against libFLAC 1.5.0 built from its
+    # release, and libavformat's against the pinned FFmpeg's static
     # libraries. Required as FFmpeg is.
-    - name: Build the opusfile and libvorbisfile readers
+    - name: Build the opusfile, libvorbisfile, libFLAC and libavformat readers
       shell: bash
+      env:
+        PREFIX: ${{ steps.deps.outputs.prefix }}
       run: |
         set -euo pipefail
-        brew install opusfile
-        brew list --versions opusfile libvorbis
-        bash ci/readers.sh "$HOME/oggoat-readers" >> "$GITHUB_ENV"
+        brew install opusfile libogg
+        brew list --versions opusfile libvorbis libogg
+        bash ci/readers.sh "$HOME/oggoat-readers" "$PREFIX" >> "$GITHUB_ENV"
