@@ -36,7 +36,13 @@
 //!   mode (4.3.1) — as FFmpeg's parser counts it in a stream of two
 //!   modes or more (`av_vorbis_parse_frame_flags`,
 //!   `libavcodec/vorbis_parser.c` 216–265 in FFmpeg 9.0.1), which is the
-//!   duration those encoders state;
+//!   duration those encoders state. FFmpeg's reader reads it ending where
+//!   it ends, and lasting that long — but that it takes the short block
+//!   to lie before a packet of the short — and a first packet that lasts
+//!   otherwise, stated so, is reported by name
+//!   ([`Uncarried::VorbisFirstDuration`](crate::mux::Uncarried::VorbisFirstDuration)):
+//!   a decoder makes no sample of
+//!   it, and the stream plays as stated;
 //! - a **later** packet begins where the one before it ended
 //!   ([`PacketRefusal::Gap`], [`PacketRefusal::Overlap`]) and lasts its
 //!   samples. One that states a duration states them, or, the stream's
@@ -493,6 +499,23 @@ impl Blocks {
     Some(self.size(self.modes.long >> mode & 1 == 1))
   }
 
+  /// The size of the block FFmpeg's reader takes to lie before a
+  /// stream's first packet: of a packet of the long block, the one its
+  /// window names; of the short, the short, where the reader's parser is
+  /// reset for the stream's first page (`av_vorbis_parse_reset`,
+  /// `libavcodec/vorbis_parser.c` 274–278 in FFmpeg 9.0.1) — not the
+  /// first mode's, which the parser an encoder counts with starts from.
+  #[cfg(any(feature = "alloc", test))]
+  const fn read_before_first(&self, first: u8) -> u16 {
+    let bits = ilog(self.modes.count as u32 - 1);
+    let mode = (first >> 1) & ((1u8 << bits) - 1);
+    if self.modes.long >> mode & 1 == 1 {
+      self.before_first(first)
+    } else {
+      self.size(false)
+    }
+  }
+
   /// The size of the block taken to lie before a stream's first packet,
   /// which has none before it, by the packet's first byte: the first
   /// mode's — or, of a packet of the long block, the one its window says
@@ -528,6 +551,21 @@ impl Timeline {
   #[cfg(any(feature = "alloc", test))]
   pub(crate) fn ticks_through(&self, position: u64) -> i64 {
     i64::try_from(position).unwrap_or(i64::MAX)
+  }
+
+  /// Whether `packet`, placed as `placed`, is the stream's first packet
+  /// and lasts other than FFmpeg's reader reads it: a quarter of its block
+  /// and of the block it takes to lie before it ([`Blocks`]). The reader
+  /// reads it ending where it ends, and beginning that long before.
+  #[cfg(any(feature = "alloc", test))]
+  pub(crate) const fn reads_first_otherwise(&self, packet: &Packet<'_>, placed: &Placed) -> bool {
+    let (None, Some(block), [first, ..]) =
+      (self.last, self.blocks.of(packet.data()), packet.data())
+    else {
+      return false;
+    };
+    let read = (self.blocks.read_before_first(*first) / 4 + block / 4) as i64;
+    placed.end - placed.start != read
   }
 
   /// Where `packet` lies, and the timeline after it.
@@ -1147,6 +1185,51 @@ pub(crate) mod tests {
         timeline = next;
       }
     }
+  }
+
+  /// **A first packet FFmpeg's reader reads otherwise is told apart**:
+  /// the reader reads a first packet lasting a quarter of its block and of
+  /// the short block before a short one, or of the block a long one's
+  /// window names — 128, 576 or 1024 here. One that lasts that is read so,
+  /// stated or counted; one stated otherwise is not, and no packet after
+  /// the first is. Of a stream whose first mode is of the long block, a
+  /// short first packet counted as FFmpeg's encoders count it — after the
+  /// first mode's block — lasts 576, and is read lasting 128.
+  #[test]
+  fn a_first_packet_ffmpeg_reads_otherwise_is_told_apart() {
+    const LONG_AFTER_LONG: &[u8] = &[0b110, 0xAA];
+    let otherwise = |timeline: Timeline, packet: Packet<'_>| {
+      let (_, placed) = timeline.place(&packet).expect("a first packet");
+      timeline.reads_first_otherwise(&packet, &placed)
+    };
+    for (packet, read_otherwise) in [
+      (Packet::new(SHORT, -128, 128), false),
+      (Packet::without_duration(SHORT, -128), false),
+      (Packet::new(LONG, -576, 576), false),
+      (Packet::without_duration(LONG_AFTER_LONG, -1024), false),
+      (Packet::new(SHORT, -127, 127), true),
+      (Packet::new(SHORT, 0, 0), true),
+      (Packet::new(LONG, -1024, 1024), true),
+      (Packet::new(LONG_AFTER_LONG, -576, 576), true),
+    ] {
+      assert_eq!(otherwise(timeline(), packet), read_otherwise, "{packet:?}");
+    }
+    let (second, _) = timeline()
+      .place(&Packet::new(SHORT, -128, 128))
+      .expect("the first");
+    let packet = Packet::new(SHORT, 0, 100);
+    let (_, placed) = second.place(&packet).expect("a cut");
+    assert!(!second.reads_first_otherwise(&packet, &placed));
+    let long_first = Headers::new(&identification(2, 48_000), &setup(&[true, false]))
+      .expect("headers")
+      .timeline();
+    // The second mode is of the short block: its bit set.
+    let short = &[0b10, 0xAA];
+    let (_, placed) = long_first
+      .place(&Packet::without_duration(short, -576))
+      .expect("a first packet");
+    assert_eq!(placed.end - placed.start, 576);
+    assert!(long_first.reads_first_otherwise(&Packet::without_duration(short, -576), &placed));
   }
 
   /// **The first packet ends where its times say**: it gives no sample,

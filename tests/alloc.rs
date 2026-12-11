@@ -188,7 +188,13 @@ impl Feed {
   fn new() -> Self {
     Self {
       opus: synth::opus_packet(1, 160),
-      vorbis: synth::vorbis_packet(true, 2, 90),
+      // A long block whose window names a long block before it: the
+      // first lasts 1024, as FFmpeg's reader reads it.
+      vorbis: {
+        let mut packet = synth::vorbis_packet(true, 2, 90);
+        packet[0] |= 0b100;
+        packet
+      },
       // A frame past two pages: its whole pages are not copied.
       flac: synth::flac_frame(4096, 0, 3, 2 * BODY_BYTES_MAX + 4000),
       theora: [

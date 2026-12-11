@@ -2036,7 +2036,8 @@ impl std::io::Write for Flushing {
 fn the_end_flushes_the_sink_and_a_flush_that_fails_is_its_error() {
   let material = Material::new();
   let tracks = [Track::new(Serial::new(1), material.codec(Kind::Vorbis))];
-  let packets: Vec<(Vec<u8>, i64, u64)> = [(0, 64), (64, 128), (192, 128)]
+  // Short blocks: the first lasts 128, as FFmpeg's reader reads it.
+  let packets: Vec<(Vec<u8>, i64, u64)> = [(-128, 128), (0, 128), (128, 128)]
     .into_iter()
     .enumerate()
     .map(|(seed, (pts, duration))| (synth::vorbis_packet(false, seed as u64, 40), pts, duration))

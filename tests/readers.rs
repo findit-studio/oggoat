@@ -32,7 +32,7 @@
 //!
 //! opusfile and libvorbisfile read more than `hold`'s files: every file a
 //! law writes with an Opus or a Vorbis track, held to what was offered
-//! (`libraries_play`) — sixteen laws. Each library opens a file's first
+//! (`libraries_play`) — seventeen laws. Each library opens a file's first
 //! stream of its codec, and no other: of a file of two Opus tracks
 //! (`an_empty_opus_track_beside_another_is_reported_or_refused`), the
 //! second is read by FFmpeg alone. The other twelve laws write no stream
@@ -2995,6 +2995,86 @@ fn a_packet_cut_to_no_sample_is_reported() {
         &tools,
         &path,
         &[(codec(&three.streams[0]), offered)],
+        &context,
+      );
+    }
+  }
+}
+
+/// **A Vorbis first packet that lasts other than FFmpeg reads it is
+/// reported**: libvorbis's three packets of 441 samples, offered at the
+/// encoder's times and 16000 samples later, the first stating 128 — the
+/// quarter of its short block and of the short block FFmpeg's reader
+/// takes to lie before it — or 127, 0 or 2000, each ending where the
+/// encoder's ends. FFmpeg's demuxer reads the first packet ending there
+/// and lasting 128 whatever it states — offered at (15 873, 127), as
+/// (15 872, 128) — and every other as offered; FFmpeg and libvorbisfile
+/// decode the samples offered. A first packet of 128 is not reported,
+/// and one of another duration is ([`Uncarried::VorbisFirstDuration`]).
+///
+/// Before this law the first packet's duration was taken as stated with
+/// nothing reported.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn a_vorbis_first_packet_read_otherwise_is_reported() {
+  let law = "a_vorbis_first_packet_read_otherwise_is_reported";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["libvorbis"]) {
+    return;
+  }
+  let tiny = tools.encode(
+    &["aevalsrc=sin(2*PI*440*t):sample_rate=44100:duration=0.01"],
+    &["-c:a", "libvorbis"],
+  );
+  let encoder: Vec<(i64, u64)> = tiny
+    .packets
+    .iter()
+    .map(|packet| (packet.pts, packet.duration))
+    .collect();
+  assert_eq!(encoder, [(-128, 128), (0, 128), (128, 313)]);
+  for offset in [0, 16_000] {
+    for first in [128u64, 127, 0, 2000] {
+      let context = format!("+{offset}, the first lasting {first}");
+      let mut times: Vec<(i64, Option<u64>)> = encoder
+        .iter()
+        .map(|&(pts, duration)| (pts + offset, Some(duration)))
+        .collect();
+      times[0] = (offset - first as i64, Some(first));
+      let (path, report) = write_at(&tiny, &times, Options::default(), "first.ogg");
+      assert_eq!(
+        report
+          .uncarried()
+          .contains(&Uncarried::VorbisFirstDuration { track: 0 }),
+        first != 128,
+        "{context}: {report:?}"
+      );
+      let probed = tools.probe(&path);
+      assert_eq!(probed.complaints, "", "{context}");
+      let read = probed.packets_of(0);
+      assert_eq!(read.len(), 3, "{context}");
+      let mut expected = times.clone();
+      expected[0] = (offset - 128, Some(128));
+      for (number, (read, &(pts, duration))) in read.iter().zip(&expected).enumerate() {
+        assert_eq!(
+          (read.pts, read.duration),
+          (Some(pts), duration.map(|duration| duration as i64)),
+          "{context}: packet {number}"
+        );
+      }
+      let offered = span(
+        times
+          .iter()
+          .map(|&(pts, duration)| (pts, duration.expect("stated"))),
+      );
+      assert_eq!(
+        samples_decoded(&tools, &path) as i64,
+        offered[2] - offered[1],
+        "{context}: FFmpeg's samples"
+      );
+      libraries_play(
+        &tools,
+        &path,
+        &[(codec(&tiny.streams[0]), offered)],
         &context,
       );
     }
