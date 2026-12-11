@@ -67,6 +67,13 @@ pub struct AvStream {
   pub picture: Option<Vec<u8>>,
   pub width: i64,
   pub height: i64,
+  /// Its start time and its duration, in its time base, as
+  /// `avformat_find_stream_info` leaves them (`AV_NOPTS_VALUE` of none).
+  pub start: i64,
+  pub duration: i64,
+  pub time_base: (i64, i64),
+  /// The codec's extradata: of FLAC, the STREAMINFO block.
+  pub extradata: Vec<u8>,
   /// Its tags, in the dictionary's order.
   pub tags: Vec<(String, String)>,
 }
@@ -636,9 +643,16 @@ impl Tools {
             picture: (number(3) == 1).then(Vec::new),
             width: number(4),
             height: number(5),
-            tags: Vec::new(),
+            ..AvStream::default()
           });
         }
+        "timing" => {
+          let stream = &mut read.streams[at(1)];
+          stream.start = number(2);
+          stream.duration = number(3);
+          stream.time_base = (number(4), number(5));
+        }
+        "extradata" => read.streams[at(1)].extradata = unhex(words[2]),
         "tag" => read.streams[at(1)]
           .tags
           .push((unhex_text(words[2]), unhex_text(words[3]))),

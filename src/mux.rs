@@ -86,6 +86,32 @@
 //! and the track stays open; so is an end that would leave no track with
 //! a packet ([`MuxRefusal::NothingWritten`]), a file no reader plays.
 //!
+//! # A FLAC stream's length, over a sink that seeks
+//!
+//! A FLAC track's first page holds its STREAMINFO block, which states the
+//! samples the stream holds and their MD5 — known, of an encoder's
+//! block, only once the encoder has ended, and of a caller's, only once
+//! it has handed over its last frame. Over a sink that cannot seek
+//! ([`Sink::Unseekable`], the default) the page is written of the block
+//! as handed over, and a stream of other samples than it states is
+//! refused by name ([`PacketRefusal::FlacPastTotal`],
+//! [`EndRefusal::FlacShortOfTotal`]): the caller restates the block
+//! itself ([`flac::StreamInfo::with_total_samples`]).
+//!
+//! Over a sink that seeks ([`Sink::Seekable`]), the page is written of
+//! the block restated to no total and no MD5, which states that they are
+//! not known (RFC 9639, section 8.2) — so that a file cut off before its
+//! end is read as far as it goes — and the stream is held to no total.
+//! When the track ends, the page is restated, of the same 79 bytes: the
+//! block as handed over where the track holds exactly the samples it
+//! states, its MD5 with it; and otherwise the samples written and no
+//! MD5, which is of samples the stream does not hold, reported by name
+//! where the block stated one ([`Uncarried::FlacMd5Dropped`]). Once the
+//! muxer has finished, [`Muxer::patches`] hands out each restated page
+//! and where it goes, counted from the muxer's first byte, for the caller
+//! to write over the page written — the page layout and its checksum
+//! stay this crate's. [`crate::io::Writer::open_seekable`] writes them.
+//!
 //! # Refusals
 //!
 //! Every rule is judged before anything is changed, and a refusal — of
@@ -129,6 +155,9 @@
 //! - **A FLAC MD5 beside no total** ([`Uncarried::FlacMd5WithoutTotal`]):
 //!   a STREAMINFO block that states the MD5 of samples it does not count,
 //!   which libFLAC checks against the samples it decodes.
+//! - **A FLAC MD5 of other samples than written**, over a sink that seeks
+//!   ([`Uncarried::FlacMd5Dropped`]): see [a FLAC stream's
+//!   length](self#a-flac-streams-length-over-a-sink-that-seeks).
 //! - **A track a library reader never opens**
 //!   ([`Uncarried::NotFirstOfCodec`]): opusfile and libvorbisfile open the
 //!   file's first stream of their codec alone. libFLAC opens a stream
@@ -170,18 +199,29 @@ use std::{collections::TryReserveError, vec::Vec};
 
 use crate::{
   comment::{self, Comment, CommentAt, CommentLoss, CommentRefusal},
+  crc,
   mapping::{
     EndRefusal, HeaderRefusal, Instant, Packet, PacketRefusal, Placed, TickRate, flac, opus,
     theora, vorbis, vp8,
   },
   page::{
-    BODY_BYTES_MAX, Counts, GranulePosition, Handed, Laying, LogicalStream, Page, PageRefusal,
-    Placement, Serial,
+    BODY_BYTES_MAX, Counts, GranulePosition, HEADER_BYTES, Handed, Laying, LogicalStream, Page,
+    PageRefusal, Placement, Serial,
   },
 };
 
 /// The most header packets a mapping opens a stream with.
 const HEADERS_MAX: usize = 3;
+
+/// The header packets a FLAC stream's first packet states follow it: the
+/// comment block.
+const FLAC_HEADERS_AFTER: u16 = 1;
+
+/// The bytes of a FLAC stream's first page's header: one segment.
+const FLAC_FIRST_HEADER_BYTES: usize = HEADER_BYTES + 1;
+
+/// The bytes of a FLAC stream's first page: the first packet alone.
+const FLAC_FIRST_PAGE_BYTES: usize = FLAC_FIRST_HEADER_BYTES + flac::FIRST_PACKET_BYTES;
 
 /// A track's codec: its headers, judged by its mapping
 /// ([`crate::mapping`]).
@@ -326,6 +366,25 @@ impl Codec<'_> {
     matches!(self, Self::Vorbis(_) | Self::Flac(_) | Self::Theora(_))
   }
 
+  /// The codec as its first pages are written over `sink`: a FLAC
+  /// block restated to no total and no MD5 over a sink that seeks, and
+  /// restated again at the track's end ([`Sink::Seekable`]).
+  const fn over(self, sink: Sink) -> Self {
+    match self.restated(sink) {
+      Some(info) => Self::Flac(info.unknown()),
+      None => self,
+    }
+  }
+
+  /// The FLAC block handed over, of a track whose first page is restated
+  /// at its end over `sink` ([`Sink::Seekable`]).
+  const fn restated(&self, sink: Sink) -> Option<flac::StreamInfo> {
+    match (self, sink) {
+      (Self::Flac(info), Sink::Seekable) => Some(*info),
+      _ => None,
+    }
+  }
+
   fn timeline(&self) -> Timeline {
     match self {
       Self::Opus(head) => Timeline::Opus(head.timeline()),
@@ -408,21 +467,33 @@ impl<'a> Track<'a> {
   }
 }
 
-/// Where a muxer's own rules close a page.
+/// Where a muxer's own rules close a page, and what its pages are
+/// written to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
   page_duration: Duration,
   page_bytes: usize,
+  sink: Sink,
 }
 
 impl Options {
   /// The defaults: a page spans a second, and holds what its segment
-  /// table and its 65 025 bytes let it.
+  /// table and its 65 025 bytes let it; and the pages go to a sink that
+  /// cannot seek ([`Sink::Unseekable`]).
   pub const fn new() -> Self {
     Self {
       page_duration: Duration::from_secs(1),
       page_bytes: usize::MAX,
+      sink: Sink::Unseekable,
     }
+  }
+
+  /// The pages go to `sink`: over one that seeks, a FLAC track's first
+  /// page is restated at its end ([`Sink::Seekable`], [`Muxer::patches`]).
+  #[must_use]
+  pub const fn with_sink(mut self, sink: Sink) -> Self {
+    self.sink = sink;
+    self
   }
 
   /// A page is closed after the packet that ends `duration` or more past
@@ -450,6 +521,60 @@ impl Options {
   /// The bytes that close a page, `usize::MAX` where there is no rule.
   pub const fn page_bytes(&self) -> usize {
     self.page_bytes
+  }
+
+  /// What the pages are written to.
+  pub const fn sink(&self) -> Sink {
+    self.sink
+  }
+}
+
+/// Whether what a muxer's pages are written to can be written again
+/// where it was: a file can, a pipe cannot. It decides one thing, a FLAC
+/// track's first page (see [the module](self#a-flac-streams-length-over-a-sink-that-seeks)).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Sink {
+  /// A sink written to and never back: a pipe, a socket — or a caller
+  /// that writes no patch. Every page is as it is handed out, a FLAC
+  /// track's first page of the block as handed over, and a stream of
+  /// other samples than the block states is refused by name
+  /// ([`PacketRefusal::FlacPastTotal`], [`EndRefusal::FlacShortOfTotal`]).
+  #[default]
+  Unseekable,
+  /// A sink that seeks back: a file. A FLAC track's first page is
+  /// written of its block restated to no total and no MD5, which a
+  /// stream cut short leaves true, and its stream is not held to the
+  /// block's samples; at the end the page is restated of what the stream
+  /// holds, and is the caller's to write over the one written
+  /// ([`Muxer::patches`]).
+  Seekable,
+}
+
+/// Bytes to write over bytes already written, once the muxer has
+/// finished, over a sink that seeks ([`Muxer::patches`]): a FLAC track's
+/// first page, restated. As long as the bytes they replace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Patch {
+  track: usize,
+  offset: u64,
+  page: [u8; FLAC_FIRST_PAGE_BYTES],
+}
+
+impl Patch {
+  /// The track whose page it is.
+  pub const fn track(&self) -> usize {
+    self.track
+  }
+
+  /// Where the bytes go, counted from the muxer's first byte: the first
+  /// of its first page.
+  pub const fn offset(&self) -> u64 {
+    self.offset
+  }
+
+  /// The bytes: a whole page, its checksum of them.
+  pub const fn bytes(&self) -> &[u8] {
+    &self.page
   }
 }
 
@@ -629,6 +754,19 @@ pub enum Uncarried {
   /// handed over: one restated with the MD5 zeroed states it is not known
   /// ([`flac::StreamInfo::with_total_samples`]). Known at open.
   FlacMd5WithoutTotal {
+    /// The track.
+    track: usize,
+  },
+  /// A FLAC track's MD5, over a sink that seeks ([`Sink::Seekable`]),
+  /// where the track ended of other samples than its STREAMINFO block
+  /// states — fewer or more, or the block stated none: the MD5 handed
+  /// over is not of the samples written, and this crate cannot count
+  /// theirs, which would mean decoding the frames. The first page is
+  /// restated to the samples written and no MD5, which states that it is
+  /// not known ([`flac::StreamInfo::with_total_samples`]), and no reader
+  /// checks the samples against one. Reported when the track ends, of a
+  /// block that stated an MD5.
+  FlacMd5Dropped {
     /// The track.
     track: usize,
   },
@@ -992,6 +1130,56 @@ struct Stream {
   durations_reported: bool,
   /// Whether the report says that a page of the track lies late.
   late_reported: bool,
+  /// A FLAC track's first page, over a sink that seeks.
+  restate: Option<Restate>,
+}
+
+/// A FLAC track's first page, over a sink that seeks: written of its
+/// block restated to no total and no MD5, and restated at its end of
+/// what it holds ([`Sink::Seekable`]).
+struct Restate {
+  /// The block handed over.
+  handed: flac::StreamInfo,
+  /// The page's header, as handed out: all of the page that the block
+  /// does not make, but its checksum.
+  header: [u8; FLAC_FIRST_HEADER_BYTES],
+  /// Where the page lies, counted from the muxer's first byte, once it
+  /// has been handed out.
+  at: Option<u64>,
+}
+
+impl Restate {
+  /// Keeps the page handed out at `at`, the track's first.
+  fn hold(&mut self, at: u64, page: &Page<'_>) {
+    if page.header().len() == FLAC_FIRST_HEADER_BYTES && page.len() == FLAC_FIRST_PAGE_BYTES {
+      self.header.copy_from_slice(page.header());
+      self.at = Some(at);
+    }
+  }
+
+  /// The block of a track that ended where `end` says.
+  fn ended(&self, end: Option<i64>) -> flac::StreamInfo {
+    // A FLAC stream begins at zero, so its last end is its samples.
+    self.handed.ended_at(end.map_or(0, i64::unsigned_abs))
+  }
+
+  /// Whether the MD5 handed over is dropped from the block of a track
+  /// that ended where `end` says.
+  fn drops_md5(&self, end: Option<i64>) -> bool {
+    self.handed.md5() != [0; 16] && self.ended(end).md5() == [0; 16]
+  }
+
+  /// The page restated, of a track that ended where `end` says.
+  fn page(&self, end: Option<i64>) -> [u8; FLAC_FIRST_PAGE_BYTES] {
+    let mut page = [0; FLAC_FIRST_PAGE_BYTES];
+    page[..FLAC_FIRST_HEADER_BYTES].copy_from_slice(&self.header);
+    page[FLAC_FIRST_HEADER_BYTES..]
+      .copy_from_slice(&self.ended(end).first_packet(FLAC_HEADERS_AFTER));
+    page[22..26].fill(0);
+    let sum = crc::update(0, &page);
+    page[22..26].copy_from_slice(&sum.to_le_bytes());
+    page
+  }
 }
 
 impl Stream {
@@ -1052,6 +1240,8 @@ pub struct Muxer {
   hold_nanos: i128,
   /// The latest time a page of data handed out states.
   latest: Option<Instant>,
+  /// The bytes of the pages handed out.
+  handed: u64,
   phase: Phase,
 }
 
@@ -1142,13 +1332,21 @@ impl Muxer {
     let mut header_bytes = 0usize;
     let mut entries = 0usize;
     for (track, entry) in tracks.iter().enumerate() {
-      let (known, later) = entry.codec.uncarried(track);
+      let codec = entry.codec.over(options.sink);
+      let (known, later) = codec.uncarried(track);
       // A track gives rise to seven entries at most, beside its comment's
-      // fields' below.
+      // fields' below; and a FLAC track over a sink that seeks, to its
+      // MD5 dropped at its end.
       entries += known.iter().flatten().count()
         + usize::from(entry.comment.holds_nul())
         + usize::from(unopened_by(tracks, track).is_some())
-        + later;
+        + later
+        + usize::from(
+          entry
+            .codec
+            .restated(options.sink)
+            .is_some_and(|handed| handed.md5() != [0; 16]),
+        );
       if let Some(first) = tracks[..track]
         .iter()
         .position(|earlier| earlier.serial == entry.serial)
@@ -1163,8 +1361,7 @@ impl Muxer {
         .comment
         .encoded_len()
         .map_err(|refusal| MuxOpenError::Comment { track, refusal })?;
-      header_bytes = entry
-        .codec
+      header_bytes = codec
         .header_bytes(comment)
         .map_err(|refusal| MuxOpenError::Header { track, refusal })?
         .and_then(|bytes| header_bytes.checked_add(bytes))
@@ -1213,6 +1410,7 @@ impl Muxer {
       uncarried.extend(
         entry
           .codec
+          .over(options.sink)
           .uncarried(track)
           .0
           .into_iter()
@@ -1236,8 +1434,9 @@ impl Muxer {
       at: 0,
     };
     for (track, entry) in tracks.iter().enumerate() {
+      let codec = entry.codec.over(options.sink);
       let (headers, header_count) = out
-        .headers(&entry.codec, &entry.comment)
+        .headers(&codec, &entry.comment)
         .map_err(|refusal| MuxOpenError::Comment { track, refusal })?;
       let mut pages = LogicalStream::new(entry.serial, zeroed(BODY_BYTES_MAX)?)
         // The buffer is a whole page's.
@@ -1245,14 +1444,19 @@ impl Muxer {
           bytes: BODY_BYTES_MAX,
         })?
         .with_page_target(options.page_bytes);
-      if entry.codec.header_pages_state_zero() {
+      if codec.header_pages_state_zero() {
         pages.set_unended_position(Some(GranulePosition::ZERO));
       }
+      let restate = entry.codec.restated(options.sink).map(|handed| Restate {
+        handed,
+        header: [0; FLAC_FIRST_HEADER_BYTES],
+        at: None,
+      });
       // Within the capacity reserved above: no allocation.
       streams.push(Stream {
         pages,
-        timeline: entry.codec.timeline(),
-        rate: entry.codec.tick_rate(),
+        timeline: codec.timeline(),
+        rate: codec.tick_rate(),
         headers,
         header_count,
         page_start: 0,
@@ -1265,6 +1469,7 @@ impl Muxer {
         times_reported: false,
         durations_reported: false,
         late_reported: false,
+        restate,
       });
     }
     debug_assert_eq!(out.at, header_bytes);
@@ -1279,6 +1484,7 @@ impl Muxer {
         nanos => nanos as i128,
       },
       latest: None,
+      handed: 0,
       phase: Phase::Headers,
     })
   }
@@ -1294,6 +1500,33 @@ impl Muxer {
   /// The report, the muxer given up for it ([`Self::report`]).
   pub fn into_report(self) -> MuxReport {
     self.report
+  }
+
+  /// The bytes to write over bytes already written, over a sink that
+  /// seeks ([`Sink::Seekable`]): each FLAC track's first page, restated
+  /// of what the track holds, in the order of the tracks. None until the
+  /// muxer has finished — every page of [`Self::finish`] read — and none
+  /// of a muxer over a sink that cannot seek.
+  ///
+  /// A caller writes each where its offset says, counted from where the
+  /// muxer's first byte was written, and the stream is whole; one that
+  /// writes none leaves a stream whose FLAC tracks state no total and no
+  /// MD5, which every reader reads. [`crate::io::Writer::open_seekable`]
+  /// writes them.
+  pub fn patches(&self) -> impl Iterator<Item = Patch> {
+    let finished = self.phase == Phase::Finished;
+    self
+      .streams
+      .iter()
+      .enumerate()
+      .filter_map(move |(track, stream)| {
+        let restate = stream.restate.as_ref().filter(|_| finished)?;
+        Some(Patch {
+          track,
+          offset: restate.at?,
+          page: restate.page(stream.end),
+        })
+      })
   }
 
   /// The tracks of the table.
@@ -1595,14 +1828,23 @@ impl Muxer {
   /// Reports what the end of `track` leaves to play: nothing, where it
   /// has no packet ([`Uncarried::NoPackets`]), or of Vorbis one packet,
   /// of which a decoder makes no sample ([`Uncarried::VorbisOnePacket`]).
+  /// And restates a FLAC track's first page, over a sink that seeks,
+  /// and reports its MD5 dropped ([`Uncarried::FlacMd5Dropped`]).
   fn note_end(&mut self, track: usize) {
     let stream = &self.streams[track];
+    let dropped = stream
+      .restate
+      .as_ref()
+      .is_some_and(|restate| restate.drops_md5(stream.end));
     if stream.end.is_none() {
       self.note(Uncarried::NoPackets { track });
     } else if matches!(stream.timeline, Timeline::Vorbis(_))
       && stream.pages.counts().packets == stream.header_count as u64 + 1
     {
       self.note(Uncarried::VorbisOnePacket { track });
+    }
+    if dropped {
+      self.note(Uncarried::FlacMd5Dropped { track });
     }
   }
 
@@ -1990,7 +2232,7 @@ impl Out<'_> {
       }
       Codec::Flac(info) => {
         // One header packet follows the first: the comment block.
-        headers[0] = self.put(&info.first_packet(1));
+        headers[0] = self.put(&info.first_packet(FLAC_HEADERS_AFTER));
         headers[1] = self.comment(codec, comment)?;
         2
       }
@@ -2104,12 +2346,21 @@ impl Pages<'_, '_> {
   #[allow(clippy::should_implement_trait)]
   pub fn next(&mut self) -> Option<Page<'_>> {
     let (track, handed) = self.advance()?;
+    let muxer = &mut *self.muxer;
     let packet: &[u8] = match &self.work {
       Work::Packet { data, .. } => data,
-      Work::Headers(cursor) => &self.muxer.header_bytes[cursor.range.0..cursor.range.1],
+      Work::Headers(cursor) => &muxer.header_bytes[cursor.range.0..cursor.range.1],
       Work::End { .. } | Work::Finish(_) | Work::Done => &[],
     };
-    Some(self.muxer.streams[track].pages.view(handed, packet))
+    let stream = &mut muxer.streams[track];
+    let page = stream.pages.view(handed, packet);
+    if let Some(restate) = &mut stream.restate
+      && page.is_first()
+    {
+      restate.hold(muxer.handed, &page);
+    }
+    muxer.handed += page.len() as u64;
+    Some(page)
   }
 
   /// Works until a page is finished, and answers the track it is of.

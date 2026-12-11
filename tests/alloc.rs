@@ -15,7 +15,7 @@ use std::{
 use oggoat::{
   comment::Comment,
   mapping::{Packet, flac, opus, theora, vorbis, vp8},
-  mux::{Codec, MuxOpenError, MuxReport, Muxer, Options, Pages, Track, Uncarried},
+  mux::{Codec, MuxOpenError, MuxReport, Muxer, Options, Pages, Sink, Track, Uncarried},
   page::{BODY_BYTES_MAX, GranulePosition, LogicalStream, Placement, Serial},
 };
 use support::synth;
@@ -413,6 +413,72 @@ fn a_report_that_fills_its_room_is_written_with_no_allocation() {
       Uncarried::PagesLate { track: 0 },
       Uncarried::CutToNoSample { track: 0 },
       Uncarried::CutToNoSample { track: 1 },
+    ]
+  );
+}
+
+/// **FLAC tracks restated over a sink that seeks fill their report's room
+/// with no allocation** ([`Sink::Seekable`]): two tracks, each of a block
+/// of an MD5 and more samples than written, in pages of 20 ms. The first
+/// writes half its frames, the second all of its, the first the rest, so
+/// that each track's pages lie late in turn; each track ends short of its
+/// block, its MD5 dropped. The four entries fill the room `Muxer::open`
+/// reserves exactly — one a track for its pages late, and one for its MD5
+/// dropped — and nothing is asked of the allocator from the header pages
+/// to the patches, each track's first page restated.
+#[test]
+fn flac_tracks_restated_over_a_sink_that_seeks_fill_their_room_with_no_allocation() {
+  let block = synth::flac_streaminfo(2, 96_000, 24);
+  let handed = flac::StreamInfo::from_extradata(&block)
+    .expect("STREAMINFO")
+    .with_total_samples(48 * 4096, Some([0x51; 16]))
+    .expect("a total");
+  let tracks = [1, 2].map(|serial| Track::new(Serial::new(serial), Codec::Flac(handed)));
+  let options = Options::new()
+    .with_page_duration(std::time::Duration::from_millis(20))
+    .with_sink(Sink::Seekable);
+  let mut muxer = Muxer::open(&tracks, options).expect("a table");
+  assert_eq!(muxer.report().uncarried(), []);
+  let frames: Vec<Vec<u8>> = (0..24)
+    .map(|number| synth::flac_frame(4096, number, 5, 40))
+    .collect();
+  let mut taken = 0u64;
+  let (patches, written) = watch(|| {
+    drain(muxer.headers().expect("header pages"), &mut taken);
+    let mut write = |track: usize, number: usize| {
+      let pts = number as i64 * 4096;
+      let pages = muxer
+        .write(track, Packet::new(&frames[number], pts, 4096))
+        .expect("a frame");
+      drain(pages, &mut taken);
+    };
+    for number in 0..12 {
+      write(0, number);
+    }
+    for number in 0..24 {
+      write(1, number);
+    }
+    for number in 12..24 {
+      write(0, number);
+    }
+    drain(muxer.end_track(0).expect("an end"), &mut taken);
+    drain(muxer.end_track(1).expect("an end"), &mut taken);
+    drain(muxer.finish().expect("the end"), &mut taken);
+    let mut patches = [(0, 0); 2];
+    for (patch, place) in muxer.patches().zip(&mut patches) {
+      *place = (patch.offset(), patch.bytes().len());
+    }
+    patches
+  });
+  assert_eq!((written.allocations, written.reallocations), (0, 0));
+  assert_eq!(patches, [(0, 79), (79, 79)]);
+  assert_eq!(
+    muxer.report().uncarried(),
+    [
+      Uncarried::PagesLate { track: 1 },
+      Uncarried::PagesLate { track: 0 },
+      Uncarried::FlacMd5Dropped { track: 0 },
+      Uncarried::FlacMd5Dropped { track: 1 },
     ]
   );
 }

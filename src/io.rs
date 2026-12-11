@@ -52,12 +52,44 @@
 //! finish — as mediaio keeps a fault's stage. A caller that needs the
 //! sink takes it out of a [`SinkError`] ([`SinkError::into_parts`])
 //! before it lets the error become a [`WriteError`], which holds no sink.
+//!
+//! # The seek back
+//!
+//! | opened by | over | a FLAC track's first page |
+//! |---|---|---|
+//! | [`Writer::open`] | any sink: a pipe, a socket, a file | the block as handed over; a stream of other samples refused |
+//! | [`Writer::open_seekable`] | a sink that seeks: a file | no total and no MD5, and at `finish` the block of the samples written |
+//!
+//! A stream is written from wherever the sink stands at open, and a
+//! patch goes that far in, plus [`Patch::offset`](crate::mux::Patch::offset)
+//! ([`Muxer::patches`]). The patches are written after the last page, and
+//! only where they are owed — a table with a FLAC track — and before a
+//! byte of them, `finish` asks where the sink stands: a sink moved or
+//! written by another hand since open does not stand where the pages
+//! end, and would take the patches in the wrong place. It gets none
+//! ([`WriteError::Moved`]), and its stream is the one written, whose FLAC
+//! tracks state no total and no MD5 — read so by every reader. Otherwise
+//! each patch is written at its place, and the sink left at the stream's
+//! end again.
+//!
+//! A sink may take the seek and write elsewhere all the same. **A file
+//! opened to append is one**: it seeks wherever it is sent and writes at
+//! its end. So `finish` asks again after each patch, and a sink that does
+//! not stand at the patch's end did not take it at its place: the same
+//! error, though the patch's 79 bytes then lie past the stream's end, a
+//! page whose serial number is a FLAC track's and that states it begins
+//! the stream, which a reader may take for junk or for a page out of its
+//! place. Open such a sink with [`Writer::open`]: it is written to, and
+//! never back.
 
-use std::{fmt, io};
+use std::{
+  fmt,
+  io::{self, Seek, SeekFrom},
+};
 
 use crate::{
   mapping::Packet,
-  mux::{MuxOpenError, MuxRefusal, MuxReport, Muxer, Options, Pages, Track},
+  mux::{MuxOpenError, MuxRefusal, MuxReport, Muxer, Options, Pages, Sink, Track},
   page::Page,
 };
 
@@ -76,6 +108,20 @@ pub enum WriteError {
   /// nothing more.
   #[error("the sink failed: {0}")]
   Io(#[source] io::Error),
+  /// A sink that seeks did not stand where the writer's bytes put it, at
+  /// [`Writer::finish`]: before the patches, moved or written by another
+  /// hand since open; or after one, having written it elsewhere than it
+  /// was sent — a file opened to append. No patch is written at the
+  /// wrong place knowingly: the stream holds every page, its FLAC tracks'
+  /// first pages stating no total and no MD5, unless the patch the sink
+  /// misplaced was written at its end (see [the module](self#the-seek-back)).
+  #[error("the sink stood at byte {found}, where the stream put it at {expected}")]
+  Moved {
+    /// Where the writer's bytes put the sink, from its first.
+    expected: u64,
+    /// Where it stood.
+    found: u64,
+  },
 }
 
 /// A failure of a call that had taken the sink by value, with the sink:
@@ -143,13 +189,70 @@ impl<W> From<SinkError<W>> for WriteError {
   }
 }
 
+/// How a sink that seeks is sent back.
+type SeekFn<W> = fn(&mut W, SeekFrom) -> io::Result<u64>;
+
 /// An Ogg writer: a [`Muxer`], and the sink its pages go to.
-#[derive(Debug)]
 pub struct Writer<W> {
   muxer: Muxer,
   sink: W,
   written: u64,
   failed: bool,
+  /// How the sink seeks, of a writer opened over one that does
+  /// ([`Writer::open_seekable`]).
+  seek: Option<SeekFn<W>>,
+  /// Where the sink stood at open.
+  start: u64,
+}
+
+// By hand: a function pointer prints as its address.
+impl<W: fmt::Debug> fmt::Debug for Writer<W> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Writer")
+      .field("muxer", &self.muxer)
+      .field("sink", &self.sink)
+      .field("written", &self.written)
+      .field("failed", &self.failed)
+      .field("seeks", &self.seek.is_some())
+      .field("start", &self.start)
+      .finish()
+  }
+}
+
+impl<W: io::Write + Seek> Writer<W> {
+  /// [`Self::open`] over a sink that seeks, from where it stands: a FLAC
+  /// track's first page is written of its block restated to no total and
+  /// no MD5, and [`Self::finish`] writes it again of what the track holds
+  /// ([`Sink::Seekable`], whatever `options` say of the sink) — the
+  /// block as handed over, where the track holds the samples it states.
+  ///
+  /// The sink must write where it is sent. A file opened to append
+  /// (`OpenOptions::append`) seeks and does not: it takes the patch at
+  /// its end, and `finish` can tell only afterwards
+  /// ([`WriteError::Moved`]). Open it with [`Self::open`].
+  pub fn open_seekable(
+    mut sink: W,
+    tracks: &[Track<'_>],
+    options: Options,
+  ) -> Result<Self, SinkError<W>> {
+    // Judged before the sink is so much as asked where it stands.
+    let muxer = match Muxer::open(tracks, options.with_sink(Sink::Seekable)) {
+      Ok(muxer) => muxer,
+      Err(error) => {
+        return Err(SinkError {
+          error: error.into(),
+          sink,
+        });
+      }
+    };
+    match sink.stream_position() {
+      Ok(start) => Self::begin(sink, muxer, Some(W::seek), start),
+      Err(error) => Err(SinkError {
+        error: WriteError::Io(error),
+        sink,
+      }),
+    }
+  }
 }
 
 impl<W: io::Write> Writer<W> {
@@ -160,21 +263,36 @@ impl<W: io::Write> Writer<W> {
   /// the caller's to get right ([`Muxer::open`]). Where the table is
   /// refused, or the sink fails, the sink comes back with the error
   /// ([`SinkError`]).
+  ///
+  /// The sink is written to and never back ([`Sink::Unseekable`],
+  /// whatever `options` say of the sink): a FLAC track's first page is
+  /// written of its block as handed over, and its stream is held to the
+  /// samples the block states. Over a file, [`Self::open_seekable`]
+  /// writes the block of the samples the track holds.
   pub fn open(sink: W, tracks: &[Track<'_>], options: Options) -> Result<Self, SinkError<W>> {
-    let muxer = match Muxer::open(tracks, options) {
-      Ok(muxer) => muxer,
-      Err(error) => {
-        return Err(SinkError {
-          error: error.into(),
-          sink,
-        });
-      }
-    };
+    match Muxer::open(tracks, options.with_sink(Sink::Unseekable)) {
+      Ok(muxer) => Self::begin(sink, muxer, None, 0),
+      Err(error) => Err(SinkError {
+        error: error.into(),
+        sink,
+      }),
+    }
+  }
+
+  /// Writes the header pages, and answers the writer over the sink.
+  fn begin(
+    sink: W,
+    muxer: Muxer,
+    seek: Option<SeekFn<W>>,
+    start: u64,
+  ) -> Result<Self, SinkError<W>> {
     let mut writer = Self {
       muxer,
       sink,
       written: 0,
       failed: false,
+      seek,
+      start,
     };
     match writer.drain(|muxer| muxer.headers()) {
       Ok(()) => Ok(writer),
@@ -200,8 +318,10 @@ impl<W: io::Write> Writer<W> {
     self.drain(|muxer| muxer.end_track(track))
   }
 
-  /// Ends every track still open, writes their last pages, flushes the
-  /// sink and hands it back.
+  /// Ends every track still open, writes their last pages — and over a
+  /// sink that seeks, each FLAC track's first page again, of what the
+  /// track holds ([`Muxer::patches`]) — flushes the sink and hands it
+  /// back.
   ///
   /// Where a track's end is refused ([`Muxer::finish`]), or the sink
   /// fails, the sink comes back with the error ([`SinkError`]) — and the
@@ -217,6 +337,7 @@ impl<W: io::Write> Writer<W> {
   pub fn finish_into_sink(mut self) -> Result<(W, MuxReport), SinkError<W>> {
     let finished = self.drain(|muxer| muxer.finish()).and_then(|()| {
       self.failed = true;
+      self.patch()?;
       let flushed = self.sink.flush();
       self.wrote(flushed)
     });
@@ -291,6 +412,42 @@ impl<W: io::Write> Writer<W> {
       return Err(WriteError::Refused(MuxRefusal::Failed));
     }
     self.failed = false;
+    Ok(())
+  }
+
+  /// Writes the muxer's patches at their places, over a sink that
+  /// seeks, and leaves the sink at the stream's end.
+  fn patch(&mut self) -> Result<(), WriteError> {
+    let Some(seek) = self.seek else {
+      return Ok(());
+    };
+    let mut patches = self.muxer.patches().peekable();
+    if patches.peek().is_none() {
+      return Ok(());
+    }
+    // Before a byte is written back, the sink must stand where the pages
+    // end.
+    let end = self.start.saturating_add(self.written);
+    let found = seek(&mut self.sink, SeekFrom::Current(0)).map_err(WriteError::Io)?;
+    if found != end {
+      return Err(WriteError::Moved {
+        expected: end,
+        found,
+      });
+    }
+    for patch in patches {
+      let at = self.start.saturating_add(patch.offset());
+      seek(&mut self.sink, SeekFrom::Start(at)).map_err(WriteError::Io)?;
+      self.sink.write_all(patch.bytes()).map_err(WriteError::Io)?;
+      // A sink may take the seek and write elsewhere all the same: a file
+      // opened to append writes at its end, wherever it was sent.
+      let expected = at.saturating_add(patch.bytes().len() as u64);
+      let found = seek(&mut self.sink, SeekFrom::Current(0)).map_err(WriteError::Io)?;
+      if found != expected {
+        return Err(WriteError::Moved { expected, found });
+      }
+    }
+    seek(&mut self.sink, SeekFrom::Start(end)).map_err(WriteError::Io)?;
     Ok(())
   }
 

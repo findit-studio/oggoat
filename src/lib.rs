@@ -82,7 +82,10 @@
 //! # fn main() {}
 //! ```
 //!
-//! [`io::Writer`] is the same over a sink, each call writing its pages.
+//! [`io::Writer`] is the same over a sink, each call writing its pages;
+//! over a file, [`io::Writer::open_seekable`] also writes a FLAC track's
+//! first page again at the end, of the samples the track holds
+//! ([`mux::Sink`], [`mux::Muxer::patches`]).
 //! [`page::LogicalStream`] is the framing alone, for what brings its own
 //! packets and positions.
 //!

@@ -13,7 +13,7 @@ use oggoat::io::{WriteError, Writer};
 use oggoat::{
   comment::{Chapter, Comment, CommentAt, CommentLoss, CommentRefusal, VENDOR},
   mapping::{EndRefusal, HeaderRefusal, Packet, PacketRefusal, flac, opus, theora, vorbis, vp8},
-  mux::{Codec, MuxOpenError, MuxRefusal, Muxer, Options, Pages, Reader, Track, Uncarried},
+  mux::{Codec, MuxOpenError, MuxRefusal, Muxer, Options, Pages, Reader, Sink, Track, Uncarried},
   page::{BODY_BYTES_MAX, Serial},
 };
 use proptest::prelude::*;
@@ -1650,6 +1650,267 @@ fn a_flac_md5_beside_no_total_is_reported_and_a_block_restated_states_what_it_is
         total: 8191
       }
     })
+  );
+}
+
+/// Two FLAC tracks of `blocks`, serial numbers 1 and 2, over `sink`, the
+/// first written `frames[0]` frames of 4096 samples and the second
+/// `frames[1]`, a frame of each in turn: the bytes handed out, the
+/// patches once finished — each its track, its offset and its bytes —
+/// and the report.
+type Flacs = (Vec<u8>, Vec<(usize, u64, Vec<u8>)>, Vec<Uncarried>);
+fn two_flacs(sink: Sink, blocks: [flac::StreamInfo; 2], frames: [u32; 2]) -> Flacs {
+  let tracks = [
+    Track::new(Serial::new(1), Codec::Flac(blocks[0])),
+    Track::new(Serial::new(2), Codec::Flac(blocks[1])),
+  ];
+  let mut muxer = Muxer::open(&tracks, Options::default().with_sink(sink)).expect("a table");
+  let mut out = Vec::new();
+  drain(muxer.headers().expect("header pages"), &mut out);
+  for number in 0..frames[0].max(frames[1]) {
+    for (track, count) in frames.iter().enumerate() {
+      if number < *count {
+        let frame = synth::flac_frame(4096, number, 5 + u64::from(number), 40);
+        let pts = i64::from(number) * 4096;
+        write(&mut muxer, track, &frame, pts, 4096, &mut out);
+      }
+    }
+    // Nothing is owed before the end.
+    assert_eq!(muxer.patches().count(), 0);
+  }
+  drain(muxer.finish().expect("an end"), &mut out);
+  let patches = muxer
+    .patches()
+    .map(|patch| (patch.track(), patch.offset(), patch.bytes().to_vec()))
+    .collect();
+  (out, patches, muxer.report().uncarried().to_vec())
+}
+
+/// **Over a sink that seeks, a FLAC track's first page is restated at its
+/// end, of the samples written** ([`Sink::Seekable`],
+/// [`Muxer::patches`]). The muxer over a sink that cannot seek is the
+/// oracle: two FLAC tracks written over one that seeks are written byte
+/// for byte as over one that cannot of their blocks restated to no total
+/// and no MD5; and with the patches written over them, byte for byte as
+/// of the blocks the patches state — each track's first page whole, its
+/// checksum and its place, the second track's 79 bytes in:
+///
+/// - of a block of 12 288 samples and an MD5 and three frames, the block
+///   as handed over; of a block of none and two frames, 8192 samples,
+///   which no MD5 is dropped from: nothing reported;
+/// - of the same blocks and two frames and four, 8192 samples and no
+///   MD5, the MD5 dropped reported ([`Uncarried::FlacMd5Dropped`]), and
+///   16 384 samples; and of four frames and none, 16 384 samples past the
+///   block's, the MD5 dropped, and no total of none.
+///
+/// Over a sink that cannot seek nothing is owed, and the stream is held
+/// to its block: of three frames, written as before; of two, refused at
+/// its end by name. A muxer whose finish was let go owes nothing.
+#[test]
+fn over_a_sink_that_seeks_a_flac_tracks_first_page_is_restated_at_its_end() {
+  let material = Material::new();
+  let info = flac::StreamInfo::from_extradata(&material.flac).expect("STREAMINFO");
+  let md5: [u8; 16] = core::array::from_fn(|at| 0x51 + at as u8);
+  let handed = info
+    .with_total_samples(3 * 4096, Some(md5))
+    .expect("a total");
+  let none = info.with_total_samples(0, None).expect("a total");
+  assert_eq!(none, info);
+  let samples = |total: u64| info.with_total_samples(total, None).expect("a total");
+  let patched = |(mut out, patches, _): Flacs| {
+    for (_, offset, bytes) in patches {
+      let at = usize::try_from(offset).expect("an offset");
+      out[at..at + bytes.len()].copy_from_slice(&bytes);
+    }
+    out
+  };
+  let cases = [
+    ([3, 2], [handed, samples(8192)], &[][..]),
+    (
+      [2, 4],
+      [samples(8192), samples(16_384)],
+      &[Uncarried::FlacMd5Dropped { track: 0 }][..],
+    ),
+    (
+      [4, 0],
+      [samples(16_384), none],
+      &[
+        Uncarried::NoPackets { track: 1 },
+        Uncarried::FlacMd5Dropped { track: 0 },
+      ][..],
+    ),
+  ];
+  for (frames, blocks, report) in cases {
+    let seeks = two_flacs(Sink::Seekable, [handed, none], frames);
+    let unknown = two_flacs(Sink::Unseekable, [none, none], frames);
+    assert_eq!(seeks.0, unknown.0, "{frames:?}: as written");
+    assert_eq!(seeks.2, report, "{frames:?}");
+    let places: Vec<_> = seeks
+      .1
+      .iter()
+      .map(|(track, offset, bytes)| (*track, *offset, bytes.len()))
+      .collect();
+    assert_eq!(places, [(0, 0, 79), (1, 79, 79)], "{frames:?}");
+    let oracle = two_flacs(Sink::Unseekable, blocks, frames);
+    assert_eq!(oracle.1, [], "{frames:?}");
+    assert_eq!(patched(seeks), oracle.0, "{frames:?}: patched");
+  }
+
+  // Over a sink that cannot seek, the block holds the stream to it.
+  let tracks = [Track::new(Serial::new(1), Codec::Flac(handed))];
+  let mut muxer = Muxer::open(&tracks, Options::default()).expect("a table");
+  let mut out = Vec::new();
+  drain(muxer.headers().expect("header pages"), &mut out);
+  for number in 0..2 {
+    let frame = synth::flac_frame(4096, number, 5 + u64::from(number), 40);
+    write(
+      &mut muxer,
+      0,
+      &frame,
+      i64::from(number) * 4096,
+      4096,
+      &mut out,
+    );
+  }
+  assert_eq!(
+    muxer.finish().map(|_| ()),
+    Err(MuxRefusal::TrackEnd {
+      track: 0,
+      refusal: EndRefusal::FlacShortOfTotal {
+        written: 8192,
+        total: 12_288
+      }
+    })
+  );
+
+  // A finish let go of owes nothing: the file is cut, its first page
+  // stating no total.
+  let tracks = [Track::new(Serial::new(1), Codec::Flac(handed))];
+  let options = Options::default().with_sink(Sink::Seekable);
+  let mut muxer = Muxer::open(&tracks, options).expect("a table");
+  drain(muxer.headers().expect("header pages"), &mut out);
+  let frame = synth::flac_frame(4096, 0, 5, 40);
+  write(&mut muxer, 0, &frame, 0, 4096, &mut out);
+  drop(muxer.finish().expect("an end"));
+  assert!(muxer.is_failed());
+  assert_eq!(muxer.patches().count(), 0);
+}
+
+/// **A writer over a file writes the patches where its stream began**
+/// (`Writer::open_seekable`): over a sink that stands five bytes in, the
+/// stream follows them, and each FLAC track's first page is written
+/// again at five bytes and its offset; the sink is left at the stream's
+/// end, and holds the oracle's bytes — the muxer over a sink that cannot
+/// seek, of the blocks restated. `Writer::open` writes as over a sink
+/// that cannot seek, whatever the options say.
+///
+/// A file written by another handle since open does not stand where the
+/// stream ends, and is refused the patches by name
+/// ([`WriteError::Moved`]); so is a file opened to append, which takes
+/// the patch at its end, after it.
+#[test]
+#[cfg(feature = "std")]
+#[cfg_attr(miri, ignore = "writes files")]
+fn a_writer_over_a_file_writes_the_patches_where_its_stream_began() {
+  use std::io::{Seek, SeekFrom, Write};
+  let material = Material::new();
+  let info = flac::StreamInfo::from_extradata(&material.flac).expect("STREAMINFO");
+  let md5: [u8; 16] = core::array::from_fn(|at| 0x51 + at as u8);
+  let handed = info
+    .with_total_samples(3 * 4096, Some(md5))
+    .expect("a total");
+  let tracks = [
+    Track::new(Serial::new(1), Codec::Flac(handed)),
+    Track::new(Serial::new(2), Codec::Flac(info)),
+  ];
+  fn fill<W: Write>(writer: &mut Writer<W>, frames: [u32; 2]) {
+    for number in 0..frames[0].max(frames[1]) {
+      for (track, count) in frames.iter().enumerate() {
+        if number < *count {
+          let frame = synth::flac_frame(4096, number, 5 + u64::from(number), 40);
+          let pts = i64::from(number) * 4096;
+          writer
+            .write(track, Packet::new(&frame, pts, 4096))
+            .expect("a frame");
+        }
+      }
+    }
+  }
+
+  for (frames, blocks) in [
+    (
+      [3, 2],
+      [
+        handed,
+        info.with_total_samples(8192, None).expect("a total"),
+      ],
+    ),
+    (
+      [2, 1],
+      [
+        info.with_total_samples(8192, None).expect("a total"),
+        info.with_total_samples(4096, None).expect("a total"),
+      ],
+    ),
+  ] {
+    let mut sink = std::io::Cursor::new(b"junk!".to_vec());
+    sink.seek(SeekFrom::End(0)).expect("a seek");
+    let mut writer = Writer::open_seekable(sink, &tracks, Options::default()).expect("a table");
+    fill(&mut writer, frames);
+    let (sink, _) = writer.finish_into_sink().expect("an end");
+    let oracle = two_flacs(Sink::Unseekable, blocks, frames).0;
+    assert_eq!(sink.position(), 5 + oracle.len() as u64, "{frames:?}");
+    assert_eq!(sink.get_ref()[..5], *b"junk!");
+    assert_eq!(sink.get_ref()[5..], oracle, "{frames:?}");
+  }
+
+  // `Writer::open` writes as over a sink that cannot seek.
+  let options = Options::default().with_sink(Sink::Seekable);
+  let mut writer = Writer::open(Vec::new(), &tracks, options).expect("a table");
+  fill(&mut writer, [3, 2]);
+  let written = writer.finish().expect("an end");
+  assert_eq!(
+    written,
+    two_flacs(Sink::Unseekable, [handed, info], [3, 2]).0
+  );
+
+  // A file another handle wrote to since open.
+  let dir = tempfile::tempdir().expect("a directory");
+  let path = dir.path().join("shared.ogg");
+  let file = std::fs::File::create(&path).expect("a file");
+  let mut other = file.try_clone().expect("a handle");
+  let mut writer = Writer::open_seekable(file, &tracks, Options::default()).expect("a table");
+  fill(&mut writer, [3, 2]);
+  let before = writer.written();
+  other.write_all(b"x").expect("a byte");
+  let error = writer.finish_into_sink().expect_err("a moved sink");
+  let after = std::fs::metadata(&path).expect("the file").len();
+  match error.error() {
+    WriteError::Moved { expected, found } => {
+      assert_eq!(*found, expected + 1);
+      assert_eq!(*expected + 1, after);
+      assert!(*expected > before);
+    }
+    other => panic!("{other}"),
+  }
+  // The first page as written: no total, no MD5.
+  let bytes = std::fs::read(&path).expect("the file");
+  assert_eq!(bytes[28 + 17..79], info.first_packet(1)[17..]);
+
+  // A file opened to append, which writes the patch at its end.
+  let path = dir.path().join("append.ogg");
+  let file = std::fs::OpenOptions::new()
+    .append(true)
+    .create(true)
+    .open(&path)
+    .expect("a file");
+  let mut writer = Writer::open_seekable(file, &tracks, Options::default()).expect("a table");
+  fill(&mut writer, [3, 2]);
+  let error = writer.finish_into_sink().expect_err("a file that appends");
+  let after = std::fs::metadata(&path).expect("the file").len();
+  assert!(
+    matches!(error.error(), WriteError::Moved { expected: 79, found } if *found == after),
+    "{error}"
   );
 }
 

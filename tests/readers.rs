@@ -41,16 +41,18 @@
 //! (`Uncarried::NotFirstOfCodec`). libFLAC opens a FLAC stream by its
 //! serial number, and reads every FLAC track a law writes and plays
 //! (`libraries_play`), each sample offered decoded and the MD5 its
-//! STREAMINFO states checked — six laws: `flac_reads_back_by_every_reader`,
+//! STREAMINFO states checked — seven laws: `flac_reads_back_by_every_reader`,
 //! `a_flac_stream_is_held_to_the_samples_its_streaminfo_states`,
+//! `over_a_file_a_flac_tracks_streaminfo_is_restated_of_the_samples_written`,
 //! `sound_that_states_no_duration_is_written_as_its_samples`,
 //! `a_comment_past_a_page_decodes_as_a_short_one_does`,
 //! `metadata_and_chapters_read_back` and
-//! `video_and_sound_read_back_by_every_reader`. The other thirteen laws
-//! write no stream opusfile or libvorbisfile opens, the first two of them
-//! read by libFLAC — FLAC (`flac_reads_back_by_every_reader`,
+//! `video_and_sound_read_back_by_every_reader`. The other fourteen laws
+//! write no stream opusfile or libvorbisfile opens, three of them read by
+//! libFLAC — FLAC (`flac_reads_back_by_every_reader`,
 //! `a_flac_stream_that_begins_late_is_refused`,
-//! `a_flac_stream_is_held_to_the_samples_its_streaminfo_states`), Theora
+//! `a_flac_stream_is_held_to_the_samples_its_streaminfo_states`,
+//! `over_a_file_a_flac_tracks_streaminfo_is_restated_of_the_samples_written`), Theora
 //! (`theora_reads_back_by_every_reader`,
 //! `a_theora_header_is_as_long_as_ffmpegs_reader_keeps`,
 //! `a_frame_too_long_after_a_gap_is_taken_after_a_frame_at_the_tick_named`), VP8
@@ -71,10 +73,13 @@
 //! `what_opusfile_hands_out_of_a_picture_is_reported_by_name`,
 //! `the_size_a_reader_hands_out_of_a_picture_is_reported_where_it_is_not_the_blocks`,
 //! `a_picture_made_of_an_images_bytes_reads_as_its_block_states` and
-//! `a_name_ffmpeg_renames_is_reported_where_it_meets_another`. opusfile's
-//! `op_tags` and `opus_picture_tag_parse` — what it hands an application
-//! of a picture — read the pictures of the four laws on pictures among
-//! them.
+//! `a_name_ffmpeg_renames_is_reported_where_it_meets_another`; and of a
+//! FLAC stream its extradata — the STREAMINFO block, total and MD5 — and
+//! its duration, of
+//! `over_a_file_a_flac_tracks_streaminfo_is_restated_of_the_samples_written`.
+//! opusfile's `op_tags` and `opus_picture_tag_parse` — what it hands an
+//! application of a picture — read the pictures of the four laws on
+//! pictures among them.
 //!
 //! symphonia has no Opus decoder and no video mapping, and opens no file
 //! without a mapping of its own. The `ogg` crate reads Ogg's framing, and
@@ -91,7 +96,9 @@ use oggoat::{
   comment::{Chapter, Comment, CommentAt, CommentLoss, CommentRefusal, VENDOR},
   io::{WriteError, Writer},
   mapping::{EndRefusal, HeaderRefusal, Packet, PacketRefusal, flac, opus, theora, vorbis, vp8},
-  mux::{Codec, MuxOpenError, MuxRefusal, MuxReport, Muxer, Options, Reader, Track, Uncarried},
+  mux::{
+    Codec, MuxOpenError, MuxRefusal, MuxReport, Muxer, Options, Reader, Sink, Track, Uncarried,
+  },
   page::Serial,
   picture::{FIELD, Picture},
 };
@@ -1717,6 +1724,175 @@ fn a_flac_stream_is_held_to_the_samples_its_streaminfo_states() {
     failed.insert("md5_ok".to_owned(), 0);
     assert_eq!(read, failed);
   }
+}
+
+/// **Over a file, a FLAC track's first page is restated at the end, of
+/// the samples written** ([`Sink::Seekable`], `Writer::open_seekable`).
+/// FFmpeg's encoder's stream of 9261 samples is written with its finished
+/// block — the total and the MD5, as a caller that knows them hands it
+/// over — in pages of 50 ms, and read back by libFLAC, libavformat's API
+/// and FFmpeg's decoder:
+///
+/// - **every frame**: the page restated to the block as handed over.
+///   libFLAC reads 9261 samples and finds them of the block's MD5;
+///   libavformat hands out the block, MD5 and all, as the stream's
+///   extradata, and a duration of 9261; FFmpeg decodes 9261 samples of the
+///   encoder's checksum. Nothing is reported.
+/// - **the first frame alone**: taken at the end, where over a sink that
+///   cannot seek it is refused by name — the page restated to 1024
+///   samples and no MD5, and the MD5 dropped reported by name
+///   ([`Uncarried::FlacMd5Dropped`]). libFLAC reads 1024 samples and
+///   checks no MD5; libavformat hands out that block and 1024; FFmpeg
+///   decodes 1024.
+/// - **every frame, the file cut off before `finish`** — the writer
+///   given up ([`Writer::into_sink`]): the page as written at open, no
+///   total and no MD5, and the pages written before the cut. libFLAC
+///   reads the samples they hold, to their end, and checks no MD5;
+///   libavformat hands out the block of no total and their duration;
+///   FFmpeg decodes them.
+///
+/// Before this law a caller that did not know the samples at open wrote
+/// the block of no total and no MD5, and lost the MD5 of a stream whose
+/// every frame came; or the block as handed over, and had a stream of
+/// fewer frames refused at its end, the file left unfinished.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn over_a_file_a_flac_tracks_streaminfo_is_restated_of_the_samples_written() {
+  use std::process::Command;
+  let law = "over_a_file_a_flac_tracks_streaminfo_is_restated_of_the_samples_written";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["flac"]) {
+    return;
+  }
+  let sound = "sine=frequency=800:sample_rate=44100:duration=0.21";
+  let arguments = ["-sample_fmt", "s16", "-c:a", "flac"];
+  let encoded = tools.encode(&[sound], &arguments);
+  let native = encoded.dir.path().join("native.flac");
+  let output = Command::new(&tools.ffmpeg)
+    .args(["-v", "error", "-y", "-f", "lavfi", "-i", sound])
+    .args(arguments)
+    .arg(&native)
+    .output()
+    .expect("ffmpeg runs");
+  assert!(output.status.success(), "{output:?}");
+  let file = std::fs::read(&native).expect("the encoder's file");
+  assert_eq!(&file[..8], b"fLaC\x00\x00\x00\x22");
+  let finished = flac::StreamInfo::from_extradata(&file[8..42]).expect("the finished block");
+  let digest: String = file[26..42]
+    .iter()
+    .map(|byte| format!("{byte:02x}"))
+    .collect();
+  let frames = packets_of(&encoded, 0);
+  assert_eq!(finished.total_samples(), 9261);
+  assert_ne!(finished.md5(), [0; 16]);
+  let options = Options::default().with_page_duration(Duration::from_millis(50));
+  let tracks = [Track::new(Serial::new(serial(0)), Codec::Flac(finished))];
+  let open = |name: &str| {
+    let path = encoded.dir.path().join(name);
+    let sink = std::fs::File::create(&path).expect("a file");
+    let writer = Writer::open_seekable(sink, &tracks, options).expect("a table");
+    (writer, path)
+  };
+  let write = |writer: &mut Writer<std::fs::File>, frames: &[&EncodedPacket]| {
+    for frame in frames {
+      writer
+        .write(0, Packet::new(&frame.data, frame.pts, frame.duration))
+        .expect("a frame");
+    }
+  };
+  let decoded = |path: &Path| {
+    let pcm = |format: &[&str]| {
+      let output = Command::new(&tools.ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-c:a", "pcm_s16le"])
+        .args(format)
+        .arg("-")
+        .output()
+        .expect("ffmpeg runs");
+      assert!(output.status.success(), "{output:?}");
+      output.stdout
+    };
+    let md5 = String::from_utf8(pcm(&["-f", "md5"])).expect("a digest");
+    (
+      pcm(&["-f", "s16le"]).len() / 2,
+      md5.trim().trim_start_matches("MD5=").to_owned(),
+    )
+  };
+  // What every reader reads of a file whose block is `block`, of
+  // `samples` samples written.
+  let read_as = |path: &Path, block: flac::StreamInfo, samples: i64| {
+    let bytes = std::fs::read(path).expect("the file");
+    let first = &support::pages(&bytes)[0];
+    assert_eq!(first.body[17..], block.first_packet(1)[17..], "the page");
+    if let Some(read) = tools.flac(path, serial(0)) {
+      assert_eq!(read, flac_plays(&block, [0, 1024, samples]), "libFLAC");
+    }
+    if let Some(read) = tools.avformat(path) {
+      assert_eq!(read.refused, None);
+      let stream = &read.streams[0];
+      assert_eq!(stream.codec, "flac");
+      assert_eq!(stream.extradata, block.first_packet(1)[17..], "libavformat");
+      assert_eq!(
+        (stream.start, stream.duration, stream.time_base),
+        (0, samples, (1, 44100)),
+        "libavformat"
+      );
+    }
+    let (count, md5) = decoded(path);
+    assert_eq!(count as i64, samples, "FFmpeg's decoder");
+    md5
+  };
+
+  // Every frame: the block as handed over.
+  let (mut writer, path) = open("every.ogg");
+  write(&mut writer, &frames);
+  let (sink, report) = writer.finish_into_sink().expect("an end");
+  drop(sink);
+  assert!(report.is_empty(), "{report:?}");
+  assert_eq!(read_as(&path, finished, 9261), digest);
+
+  // The first frame alone: the samples written, and no MD5, reported.
+  let (mut writer, path) = open("first.ogg");
+  write(&mut writer, &frames[..1]);
+  let (sink, report) = writer.finish_into_sink().expect("an end");
+  drop(sink);
+  assert_eq!(report.uncarried(), [Uncarried::FlacMd5Dropped { track: 0 }]);
+  let restated = finished.with_total_samples(1024, None).expect("a total");
+  read_as(&path, restated, 1024);
+
+  // Every frame, the file cut off before its end: the block of no total.
+  let (mut writer, path) = open("cut.ogg");
+  write(&mut writer, &frames);
+  drop(writer.into_sink());
+  let bytes = std::fs::read(&path).expect("the file");
+  let pages = support::pages(&bytes);
+  let samples = pages.last().expect("a page").granule as i64;
+  assert!(
+    pages.len() > 3 && (1024..9261).contains(&samples),
+    "{samples}"
+  );
+  let unknown = finished.with_total_samples(0, None).expect("a total");
+  read_as(&path, unknown, samples);
+
+  // Over a sink that cannot seek, the first frame alone is refused at its
+  // end, as the block handed over states 9261.
+  let tracks = [Track::new(Serial::new(serial(0)), Codec::Flac(finished))];
+  let mut writer =
+    Writer::open(Vec::new(), &tracks, options.with_sink(Sink::Seekable)).expect("a table");
+  writer
+    .write(0, Packet::new(&frames[0].data, 0, 1024))
+    .expect("a frame");
+  assert!(matches!(
+    writer.end_track(0),
+    Err(WriteError::Refused(MuxRefusal::TrackEnd {
+      track: 0,
+      refusal: EndRefusal::FlacShortOfTotal {
+        written: 1024,
+        total: 9261
+      }
+    }))
+  ));
 }
 
 /// Tones of six channels, in FFmpeg's order of 5.1 — front left and

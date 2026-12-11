@@ -58,7 +58,16 @@
 //! hands over: FFmpeg's states both or neither — is reported by name
 //! ([`Uncarried::FlacMd5WithoutTotal`]).
 //!
+//! A muxer over a sink that seeks restates the block itself
+//! ([`Sink::Seekable`]): the stream's first page states no total and no
+//! MD5 until the track ends, and is then written again of the block as
+//! handed over, where the stream holds the samples it states, or of the
+//! samples written and no MD5 — reported, where the block stated one
+//! ([`Uncarried::FlacMd5Dropped`]). Such a stream is held to no total.
+//!
 //! [`Uncarried::FlacMd5WithoutTotal`]: crate::mux::Uncarried::FlacMd5WithoutTotal
+//! [`Uncarried::FlacMd5Dropped`]: crate::mux::Uncarried::FlacMd5Dropped
+//! [`Sink::Seekable`]: crate::mux::Sink::Seekable
 //!
 //! A stream begins at zero: a first frame presented elsewhere is refused
 //! by name ([`PacketRefusal::FlacStartsElsewhere`]). FFmpeg's reader reads
@@ -233,6 +242,35 @@ impl StreamInfo {
       at += 1;
     }
     Ok(self)
+  }
+
+  /// The block of a stream that ended `written` samples in: itself,
+  /// where it states them, or else restated to them and no MD5 — the
+  /// MD5 it states is of samples the stream does not hold — or to no
+  /// total and no MD5 past the 36 bits it counts in. A block of no total
+  /// is restated whatever was written, so that it states the samples,
+  /// and no MD5 of samples it did not count.
+  #[cfg(feature = "alloc")]
+  pub(crate) fn ended_at(self, written: u64) -> Self {
+    if written != 0 && written == self.total_samples() {
+      return self;
+    }
+    self
+      .with_total_samples(written, None)
+      .unwrap_or(self.unknown())
+  }
+
+  /// The block restated to no total and no MD5: what is known of a
+  /// stream before its end.
+  #[cfg(feature = "alloc")]
+  pub(crate) const fn unknown(mut self) -> Self {
+    self.block[13] &= 0xF0;
+    let mut at = 14;
+    while at < STREAMINFO_BYTES {
+      self.block[at] = 0;
+      at += 1;
+    }
+    self
   }
 
   /// The timeline of the stream this block opens.

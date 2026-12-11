@@ -5,6 +5,8 @@
  * its bytes, `-` of none:
  *
  *   stream <index> <codec> <attached picture: 0 or 1> <width> <height>
+ *   timing <stream> <start time> <duration> <time base numerator> <denominator>
+ *   extradata <stream> <the codec's extradata>
  *   tag <stream> <name> <value>
  *   picture <stream> <data>
  *   chapter <index> <id> <start> <time base numerator> <denominator>
@@ -70,6 +72,12 @@ int main(int argc, char **argv) {
     int attached = (stream->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0;
     printf("stream %u %s %d %d %d\n", index, avcodec_get_name(parameters->codec_id), attached,
            parameters->width, parameters->height);
+    printf("timing %u %lld %lld %d %d\n", index, (long long)stream->start_time,
+           (long long)stream->duration, stream->time_base.num, stream->time_base.den);
+    printf("extradata %u", index);
+    hex(parameters->extradata,
+        parameters->extradata_size < 0 ? 0 : (size_t)parameters->extradata_size);
+    putchar('\n');
     tags("tag", index, stream->metadata);
     if (attached) {
       printf("picture %u", index);
