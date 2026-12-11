@@ -42,9 +42,23 @@
 //! by name ([`PacketRefusal::FlacPastTotal`]), and so is the end of a
 //! stream short of them ([`EndRefusal::FlacShortOfTotal`]), which leaves
 //! the track open. A reader takes the stream's length from the block and
-//! plays the samples of its frames, and the block's checksum of the
-//! samples is of every one of them: a stream of other samples than the
-//! block states is one no reader reads as both.
+//! plays the samples of its frames, and the block's MD5 of the samples
+//! is of every one of them: a stream of other samples than the block
+//! states is one no reader reads as both.
+//!
+//! The MD5 is not this crate's to count: that would mean decoding the
+//! frames. It is written as handed over, and a caller that writes other
+//! samples than the block was handed over with — a stream cut short —
+//! restates the block ([`StreamInfo::with_total_samples`]): the samples
+//! it writes, or zero, and the MD5 zeroed, which states that it is not
+//! known (RFC 9639, section 8.2) and which libFLAC does not check — unless
+//! the caller knows the MD5 of exactly the samples it writes. libFLAC
+//! checks an MD5 stated against the samples it decodes, and fails a file
+//! of others. A block that states no total and an MD5 — which no encoder
+//! hands over: FFmpeg's states both or neither — is reported by name
+//! ([`Uncarried::FlacMd5WithoutTotal`]).
+//!
+//! [`Uncarried::FlacMd5WithoutTotal`]: crate::mux::Uncarried::FlacMd5WithoutTotal
 //!
 //! A stream begins at zero: a first frame presented elsewhere is refused
 //! by name ([`PacketRefusal::FlacStartsElsewhere`]). FFmpeg's reader reads
@@ -167,6 +181,58 @@ impl StreamInfo {
         self.block[16],
         self.block[17],
       ]) as u64
+  }
+
+  /// The MD5 of the stream's samples the block states (RFC 9639,
+  /// section 8.2): its last sixteen bytes, all zero where it is not
+  /// known.
+  pub const fn md5(&self) -> [u8; 16] {
+    let mut md5 = [0; 16];
+    let mut at = 0;
+    while at < md5.len() {
+      md5[at] = self.block[STREAMINFO_BYTES - 16 + at];
+      at += 1;
+    }
+    md5
+  }
+
+  /// The block restated of a stream of `total` samples of each channel —
+  /// zero, where they are not known — and of samples whose MD5 is `md5`,
+  /// or none known: of `None` the block's MD5 is zeroed, which states
+  /// that (RFC 9639, section 8.2), in the same step. A caller that writes
+  /// other samples than the block was handed over with — a stream cut
+  /// short of them, or run on past them — restates both, or a reader
+  /// takes the stream's length or its samples' MD5 from the block and
+  /// finds others ([`PacketRefusal::FlacPastTotal`],
+  /// [`EndRefusal::FlacShortOfTotal`]); this crate cannot count the MD5
+  /// itself, which would mean decoding the frames. Refused by name past
+  /// the 36 bits the block states a total in
+  /// ([`HeaderRefusal::FlacTotalTooLarge`]).
+  pub const fn with_total_samples(
+    mut self,
+    total: u64,
+    md5: Option<[u8; 16]>,
+  ) -> Result<Self, HeaderRefusal> {
+    if total >> 36 != 0 {
+      return Err(HeaderRefusal::FlacTotalTooLarge { total });
+    }
+    self.block[13] = self.block[13] & 0xF0 | (total >> 32) as u8;
+    let low = (total as u32).to_be_bytes();
+    let md5 = match md5 {
+      Some(md5) => md5,
+      None => [0; 16],
+    };
+    let mut at = 0;
+    while at < 4 {
+      self.block[14 + at] = low[at];
+      at += 1;
+    }
+    let mut at = 0;
+    while at < md5.len() {
+      self.block[STREAMINFO_BYTES - 16 + at] = md5[at];
+      at += 1;
+    }
+    Ok(self)
   }
 
   /// The timeline of the stream this block opens.
@@ -707,6 +773,22 @@ pub(crate) mod tests {
         total: 9216
       })
     );
+    // A sample short: the frame that ends a sample past it is refused at
+    // that frame, and the stream ends where it stands.
+    let short = info
+      .with_total_samples(9215, None)
+      .expect("a total")
+      .timeline();
+    let (one, _) = short
+      .place(&Packet::without_duration(&frame, 0))
+      .expect("the first");
+    assert_eq!(
+      one.place(&Packet::without_duration(&frame, 4608)),
+      Err(PacketRefusal::FlacPastTotal {
+        end: 9216,
+        total: 9215
+      })
+    );
     block[13] |= 0x0A;
     let wide = StreamInfo::from_extradata(&block).expect("a block");
     assert_eq!(wide.total_samples(), 0xA_0000_2400);
@@ -722,6 +804,50 @@ pub(crate) mod tests {
         .0;
       assert_eq!(timeline.end(), Ok(()));
     }
+  }
+
+  /// **A block restated states the total given, and the MD5 given or
+  /// none**: of a block of a total and an MD5, restated with another
+  /// total and no MD5, the MD5 is zeroed in the same step — RFC 9639's
+  /// MD5 not known — and with one, it is that; every other field stays,
+  /// the high four bits of the total's byte among them, and the first
+  /// packet carries the block restated. A total of 36 bits is taken, and
+  /// one past it is refused by name.
+  #[test]
+  fn a_block_restated_states_the_total_and_the_md5_given_or_none() {
+    let mut block = streaminfo(2, 44_100);
+    block[14..18].copy_from_slice(&9261u32.to_be_bytes());
+    let md5: [u8; 16] = core::array::from_fn(|at| 0xA0 | at as u8);
+    block[18..].copy_from_slice(&md5);
+    let info = StreamInfo::from_extradata(&block).expect("a block");
+    assert_eq!((info.total_samples(), info.md5()), (9261, md5));
+
+    let cut = info.with_total_samples(1024, None).expect("a total");
+    assert_eq!((cut.total_samples(), cut.md5()), (1024, [0; 16]));
+    let mut restated = block;
+    restated[14..18].copy_from_slice(&1024u32.to_be_bytes());
+    restated[18..].fill(0);
+    assert_eq!(cut, StreamInfo::from_extradata(&restated).expect("a block"));
+    assert_eq!(cut.first_packet(1)[17..], restated);
+    assert_eq!(
+      (cut.sample_rate(), cut.channels(), cut.unwritten_bytes()),
+      (44_100, 2, 0)
+    );
+
+    let known = [7; 16];
+    let kept = info.with_total_samples(0, Some(known)).expect("a total");
+    assert_eq!((kept.total_samples(), kept.md5()), (0, known));
+    let unknown = info.with_total_samples(0, None).expect("a total");
+    assert_eq!((unknown.total_samples(), unknown.md5()), (0, [0; 16]));
+
+    let most = (1 << 36) - 1;
+    let wide = info.with_total_samples(most, None).expect("36 bits");
+    assert_eq!(wide.total_samples(), most);
+    assert_eq!(wide.first_packet(1)[17 + 13], 0xFF);
+    assert_eq!(
+      info.with_total_samples(1 << 36, None),
+      Err(HeaderRefusal::FlacTotalTooLarge { total: 1 << 36 })
+    );
   }
 
   /// **Times a frame's header contradicts are refused by name**: a

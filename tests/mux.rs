@@ -13,7 +13,7 @@ use oggoat::io::{WriteError, Writer};
 use oggoat::{
   comment::{Chapter, Comment, CommentAt, CommentLoss, CommentRefusal, VENDOR},
   mapping::{EndRefusal, HeaderRefusal, Packet, PacketRefusal, flac, opus, theora, vorbis, vp8},
-  mux::{Codec, MuxOpenError, MuxRefusal, Muxer, Options, Pages, Track, Uncarried},
+  mux::{Codec, MuxOpenError, MuxRefusal, Muxer, Options, Pages, Reader, Track, Uncarried},
   page::{BODY_BYTES_MAX, Serial},
 };
 use proptest::prelude::*;
@@ -1585,6 +1585,136 @@ fn what_is_not_carried_is_reported() {
   assert_eq!(muxer.report(), &oggoat::mux::MuxReport::default());
 }
 
+/// **A FLAC MD5 beside no total is reported, and a block restated
+/// states what it is given**: a STREAMINFO block that states the MD5 of
+/// the samples and no number of them — which no encoder hands over — is
+/// reported at open ([`Uncarried::FlacMd5WithoutTotal`]), and written as
+/// handed over, the MD5 on the first page. Restated with no MD5
+/// ([`flac::StreamInfo::with_total_samples`]), it is zeroed, and nothing
+/// is reported; restated with the samples written and their MD5, both
+/// are on the page, the frames to the total are taken and the end with
+/// them, and nothing is reported. A total a sample short of the frames
+/// refuses the frame that ends past it, at that frame.
+#[test]
+fn a_flac_md5_beside_no_total_is_reported_and_a_block_restated_states_what_it_is_given() {
+  let material = Material::new();
+  let info = flac::StreamInfo::from_extradata(&material.flac).expect("STREAMINFO");
+  assert_eq!((info.total_samples(), info.md5()), (0, [0; 16]));
+  let md5: [u8; 16] = core::array::from_fn(|at| 0x51 + at as u8);
+  let mut stated = material.flac.clone();
+  stated[18..].copy_from_slice(&md5);
+  let stale = flac::StreamInfo::from_extradata(&stated).expect("STREAMINFO");
+  // The first page's STREAMINFO, behind the mapping's 17 bytes.
+  let opened = |info: flac::StreamInfo| {
+    let tracks = [Track::new(Serial::new(1), Codec::Flac(info))];
+    let mut muxer = Muxer::open(&tracks, Options::default()).expect("a table");
+    let mut out = Vec::new();
+    drain(muxer.headers().expect("header pages"), &mut out);
+    let block = read_back(&out)[0].packets[0].data[17..].to_vec();
+    (muxer, block, out)
+  };
+
+  let (muxer, block, _) = opened(stale);
+  assert_eq!(
+    muxer.report().uncarried(),
+    [Uncarried::FlacMd5WithoutTotal { track: 0 }]
+  );
+  assert_eq!(block, stated);
+  let (muxer, block, _) = opened(stale.with_total_samples(0, None).expect("a total"));
+  assert_eq!(muxer.report().uncarried(), []);
+  assert_eq!(block, material.flac);
+
+  let frame = |number| synth::flac_frame(4096, number, 5 + u64::from(number), 40);
+  let known = stale.with_total_samples(8192, Some(md5)).expect("a total");
+  let (mut muxer, block, mut out) = opened(known);
+  assert_eq!(muxer.report().uncarried(), []);
+  assert_eq!(&block[13..18], [0x70, 0, 0, 0x20, 0]);
+  assert_eq!(block[18..], md5);
+  write(&mut muxer, 0, &frame(0), 0, 4096, &mut out);
+  write(&mut muxer, 0, &frame(1), 4096, 4096, &mut out);
+  drain(muxer.finish().expect("an end"), &mut out);
+  assert_eq!(muxer.report().uncarried(), []);
+  assert_eq!(read_back(&out)[0].packets.len(), 4);
+
+  // A sample short: the frame that ends past it is refused at that frame.
+  let (mut muxer, _, mut out) = opened(info.with_total_samples(8191, None).expect("a total"));
+  write(&mut muxer, 0, &frame(0), 0, 4096, &mut out);
+  assert_eq!(
+    muxer
+      .write(0, Packet::new(&frame(1), 4096, 4096))
+      .map(|_| ()),
+    Err(MuxRefusal::Packet {
+      track: 0,
+      refusal: PacketRefusal::FlacPastTotal {
+        end: 8192,
+        total: 8191
+      }
+    })
+  );
+}
+
+/// **A track a library reader never opens is reported, by the reader**:
+/// opusfile and libvorbisfile open the file's first stream of their codec
+/// alone ([`Uncarried::NotFirstOfCodec`]), so each Opus track after the
+/// first is opusfile's, and each Vorbis track after the first
+/// libvorbisfile's — a Theora track ahead of them all, and FLAC tracks,
+/// which libFLAC opens by their serial numbers, among them, change
+/// nothing. A family opusfile does not open is of the first Opus track
+/// alone ([`Uncarried::OpusFamily`]): a later track of family 2 is the
+/// reader's never opened, and not of a family it refuses. A table of one
+/// track of each codec reports nothing.
+#[test]
+fn a_track_a_library_reader_never_opens_is_reported_by_the_reader() {
+  let material = Material::new();
+  let family = |family: u8| {
+    let mut head = synth::opus_head(4, PRE_SKIP);
+    head[18] = family;
+    head.extend_from_slice(&[4, 0, 0, 1, 2, 3]);
+    head
+  };
+  let (zero, two) = (synth::opus_head(2, PRE_SKIP), family(2));
+  fn opus(head: &[u8]) -> Codec<'_> {
+    Codec::Opus(opus::Head::parse(head).expect("an OpusHead"))
+  }
+  let report = |codecs: &[Codec<'_>]| {
+    let tracks: Vec<Track<'_>> = codecs
+      .iter()
+      .enumerate()
+      .map(|(at, &codec)| Track::new(Serial::new(at as u32 + 1), codec))
+      .collect();
+    let muxer = Muxer::open(&tracks, Options::default()).expect("a table");
+    muxer.report().uncarried().to_vec()
+  };
+  let never = |track, reader| Uncarried::NotFirstOfCodec { track, reader };
+  let (opusfile, vorbisfile) = (Reader::Opusfile, Reader::Vorbisfile);
+  assert_eq!(
+    report(&[
+      opus(&zero),
+      material.codec(Kind::Vorbis),
+      opus(&two),
+      material.codec(Kind::Flac),
+      material.codec(Kind::Theora),
+      material.codec(Kind::Vorbis),
+      material.codec(Kind::Flac),
+      opus(&zero),
+    ]),
+    [never(2, opusfile), never(5, vorbisfile), never(7, opusfile)]
+  );
+  assert_eq!(
+    report(&[opus(&two), opus(&zero)]),
+    [
+      Uncarried::OpusFamily {
+        track: 0,
+        family: 2
+      },
+      never(1, opusfile)
+    ]
+  );
+  assert_eq!(report(&KINDS.map(|kind| material.codec(kind))), []);
+  assert_eq!(opusfile.to_string(), "opusfile");
+  assert_eq!(vorbisfile.to_string(), "libvorbisfile");
+}
+
 /// **A file with nothing to play is refused, and so is an empty first
 /// Opus stream that states a pre-skip; any other empty track is
 /// reported**: the end that would leave no track with a packet is
@@ -1637,12 +1767,17 @@ fn a_file_with_nothing_to_play_and_an_empty_first_opus_stream_are_refused() {
   assert_eq!(muxer.end_track(1).map(|_| ()), Err(empty));
   assert_eq!(muxer.finish().map(|_| ()), Err(empty));
   assert!(!muxer.is_failed() && !muxer.is_finished());
-  assert!(muxer.report().is_empty());
+  // The second Opus stream is one opusfile never opens.
+  let never = Uncarried::NotFirstOfCodec {
+    track: 2,
+    reader: Reader::Opusfile,
+  };
+  assert_eq!(muxer.report().uncarried(), [never]);
   write(&mut muxer, 1, &packet, -i64::from(PRE_SKIP), 960, &mut out);
   drain(muxer.finish().expect("an end"), &mut out);
   assert_eq!(
     muxer.report().uncarried(),
-    [Uncarried::NoPackets { track: 0 }]
+    [never, Uncarried::NoPackets { track: 0 }]
   );
   // The second Opus stream with no packet ends, reported.
   let mut out = Vec::new();
@@ -1653,6 +1788,7 @@ fn a_file_with_nothing_to_play_and_an_empty_first_opus_stream_are_refused() {
   assert_eq!(
     muxer.report().uncarried(),
     [
+      never,
       Uncarried::NoPackets { track: 2 },
       Uncarried::NoPackets { track: 0 }
     ]
@@ -1679,7 +1815,13 @@ fn a_file_with_nothing_to_play_and_an_empty_first_opus_stream_are_refused() {
   drain(muxer.finish().expect("an end"), &mut out);
   assert_eq!(
     muxer.report().uncarried(),
-    [Uncarried::NoPackets { track: 0 }]
+    [
+      Uncarried::NotFirstOfCodec {
+        track: 1,
+        reader: Reader::Opusfile
+      },
+      Uncarried::NoPackets { track: 0 }
+    ]
   );
   read_back(&out);
 }
@@ -3155,6 +3297,68 @@ fn a_page_of_video_is_handed_out_once_the_frame_before_its_last_is_a_span_old() 
       );
     }
   }
+}
+
+/// **A page held leaves with the first packet a span after it, to the
+/// nanosecond**: the review's cases (`s4_stall.py`), where the span is
+/// met exactly. Two Opus streams, pages of 20 ms and of 40 ms: the first
+/// falls quiet after one packet or more, and the page it holds leaves
+/// with the other's packet that begins exactly a page's span after the
+/// first's last packet ended — and not with the one before it. VP8 at
+/// 25 frames a second beside Opus, pages of 200 ms: four frames, then the
+/// sound alone; the page the video holds leaves with the packet of sound
+/// that begins exactly a span after the third frame began, at 280 ms,
+/// and not with the one at 260.
+#[test]
+fn a_page_held_leaves_with_the_packet_a_span_after_it_to_the_nanosecond() {
+  let material = Material::new();
+  let packet = synth::opus_packet(1, 30);
+  let sound = |muxer: &mut Muxer, out: &mut Vec<u8>, track, index: i64| {
+    write(muxer, track, &packet, index * 960, 960, out);
+  };
+  // Whether pages of the first track, serial 100, are among `pages`.
+  let first_left = |pages: &[u8]| support::pages(pages).iter().any(|page| page.serial == 100);
+  for (span_millis, quiet_after) in [(20i64, 1i64), (20, 2), (40, 1), (40, 3)] {
+    let context = format!("{span_millis} ms, quiet after {quiet_after}");
+    let options = Options::new().with_page_duration(Duration::from_millis(span_millis as u64));
+    let mut out = Vec::new();
+    let mut muxer = opened(&material, &[Kind::Opus, Kind::Opus], options, &mut out);
+    // The other's packet that begins a span after the first's last ends.
+    let due = quiet_after + span_millis / 20;
+    for index in 0..=due {
+      if index < quiet_after {
+        sound(&mut muxer, &mut out, 0, index);
+      }
+      let from = out.len();
+      sound(&mut muxer, &mut out, 1, index);
+      if index >= quiet_after {
+        assert_eq!(
+          first_left(&out[from..]),
+          index == due,
+          "{context}: packet {index}"
+        );
+      }
+    }
+    drain(muxer.finish().expect("an end"), &mut out);
+    read_back(&out);
+  }
+
+  let options = Options::new().with_page_duration(Duration::from_millis(200));
+  let mut out = Vec::new();
+  let mut muxer = opened(&material, &[Kind::Vp8, Kind::Opus], options, &mut out);
+  for frame in 0..4 {
+    let data = synth::vp8_frame(frame == 0, true, frame as u64, 60);
+    write(&mut muxer, 0, &data, frame, 1, &mut out);
+  }
+  // The third frame begins at 80 ms: a span on is the fifteenth packet
+  // of sound's start.
+  for index in 0..=14 {
+    let from = out.len();
+    sound(&mut muxer, &mut out, 1, index);
+    assert_eq!(first_left(&out[from..]), index == 14, "VP8: packet {index}");
+  }
+  drain(muxer.finish().expect("an end"), &mut out);
+  read_back(&out);
 }
 
 /// **A stall after a frame after a gap leaves its page whole**: VP8 and

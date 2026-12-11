@@ -195,20 +195,26 @@ pub fn flac_frame(samples: u32, number: u32, seed: u64, len: usize) -> Vec<u8> {
   frame
 }
 
-/// A FLAC STREAMINFO block's 34 bytes (RFC 9639, section 8.2).
+/// A FLAC STREAMINFO block's 34 bytes (RFC 9639, section 8.2), as an
+/// encoder hands it over before it has seen the samples: their number
+/// and their MD5 not known, both zero.
 pub fn flac_streaminfo(channels: u8, sample_rate: u32, bits: u8) -> Vec<u8> {
   let mut block = Vec::new();
   block.extend_from_slice(&4096u16.to_be_bytes());
   block.extend_from_slice(&4096u16.to_be_bytes());
-  block.extend_from_slice(&[0; 6]);
+  // The least and the most bytes of a frame, 24 bits each: set, as an
+  // encoder that knew them sets them, so that a writer that cleared the
+  // block shows.
+  block.extend_from_slice(&[0x00, 0x00, 0x2A, 0x01, 0x23, 0x45]);
   // 20 bits of sample rate, 3 of channels less one, 5 of bits less one,
   // 36 of samples, unknown.
   let packed =
     u64::from(sample_rate) << 44 | u64::from(channels - 1) << 41 | u64::from(bits - 1) << 36;
   block.extend_from_slice(&packed.to_be_bytes());
-  // The digest of the samples (section 8.2): set, as an encoder that
-  // knew them sets it, so that a writer that cleared it shows.
-  block.extend((1..=16u8).map(|byte| byte.wrapping_mul(37)));
+  // The MD5 of the samples (section 8.2): not known. A block that
+  // states one beside no number of them is reported
+  // (`Uncarried::FlacMd5WithoutTotal`).
+  block.extend_from_slice(&[0; 16]);
   assert_eq!(block.len(), 34);
   block
 }

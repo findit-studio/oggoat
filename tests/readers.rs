@@ -65,7 +65,7 @@ use oggoat::{
   comment::{Chapter, Comment, CommentAt, CommentLoss, CommentRefusal, VENDOR},
   io::{WriteError, Writer},
   mapping::{EndRefusal, HeaderRefusal, Packet, PacketRefusal, flac, opus, theora, vorbis, vp8},
-  mux::{Codec, MuxOpenError, MuxRefusal, MuxReport, Muxer, Options, Track, Uncarried},
+  mux::{Codec, MuxOpenError, MuxRefusal, MuxReport, Muxer, Options, Reader, Track, Uncarried},
   page::Serial,
 };
 use support::{
@@ -830,34 +830,39 @@ fn hold(tools: &Tools, encoded: &Encoded) {
   let (ours, report) = mux_reported(encoded, Comment::new(), Options::default(), true);
   // What the file does not hold of what the encoder handed over is the
   // comment header in a Vorbis or a Theora encoder's extradata, and
-  // nothing else; and what opusfile does not open is the first Opus
-  // track of a family other than 0 or 1.
-  let first_opus = encoded
-    .streams
-    .iter()
-    .position(|stream| stream.codec == "opus");
-  let known: Vec<Uncarried> = encoded
-    .streams
-    .iter()
-    .enumerate()
-    .filter_map(|(track, stream)| {
-      match codec(stream) {
-        Codec::Vorbis(headers) => headers.encoder_comment(),
-        Codec::Theora(headers) => headers.encoder_comment(),
-        Codec::Opus(head) if first_opus == Some(track) && !head.opusfile_opens() => {
-          return Some(Uncarried::OpusFamily {
-            track,
-            family: head.mapping_family(),
-          });
-        }
-        _ => return None,
-      }
-      .map(|comment| Uncarried::EncoderComment {
+  // nothing else; what opusfile does not open is the first Opus track of
+  // a family other than 0 or 1; and what opusfile and libvorbisfile never
+  // open is a track after the first of its codec.
+  let mut known = Vec::new();
+  for (track, stream) in encoded.streams.iter().enumerate() {
+    let first = encoded
+      .streams
+      .iter()
+      .position(|other| other.codec == stream.codec)
+      == Some(track);
+    let comment = |comment: Option<&[u8]>| {
+      comment.map(|comment| Uncarried::EncoderComment {
         track,
         bytes: comment.len(),
       })
-    })
-    .collect();
+    };
+    let (entry, reader) = match codec(stream) {
+      Codec::Vorbis(headers) => (comment(headers.encoder_comment()), Some(Reader::Vorbisfile)),
+      Codec::Theora(headers) => (comment(headers.encoder_comment()), None),
+      Codec::Opus(head) => (
+        (first && !head.opusfile_opens()).then_some(Uncarried::OpusFamily {
+          track,
+          family: head.mapping_family(),
+        }),
+        Some(Reader::Opusfile),
+      ),
+      _ => (None, None),
+    };
+    known.extend(entry);
+    if let Some(reader) = reader.filter(|_| !first) {
+      known.push(Uncarried::NotFirstOfCodec { track, reader });
+    }
+  }
   assert_eq!(report.uncarried(), known);
   let path = encoded.dir.path().join("oggoat.ogg");
   std::fs::write(&path, &ours).expect("the file");
@@ -1057,7 +1062,8 @@ fn opus_reads_back_by_every_reader() {
 /// Opus stream, the one opusfile reads, its end is refused by name —
 /// opusfile refuses a file whose first Opus stream holds no packet and
 /// states a pre-skip — and the writer stays whole, so that a packet
-/// written to it mends it.
+/// written to it mends it. The second Opus track, which opusfile never
+/// opens, is reported so from the start ([`Uncarried::NotFirstOfCodec`]).
 #[test]
 #[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
 fn an_empty_opus_track_beside_another_is_reported_or_refused() {
@@ -1117,7 +1123,14 @@ fn an_empty_opus_track_beside_another_is_reported_or_refused() {
   let mut writer = opened(2);
   write_all(&mut writer, 0);
   let (bytes, report) = writer.finish_into_sink().expect("an end");
-  assert_eq!(report.uncarried(), [Uncarried::NoPackets { track: 1 }]);
+  let never = Uncarried::NotFirstOfCodec {
+    track: 1,
+    reader: Reader::Opusfile,
+  };
+  assert_eq!(
+    report.uncarried(),
+    [never, Uncarried::NoPackets { track: 1 }]
+  );
   let streams = read_back(&bytes);
   assert!(streams.iter().all(|stream| stream.ended));
   assert_eq!(streams[1].packets.len(), 2, "its headers alone");
@@ -1167,7 +1180,10 @@ fn an_empty_opus_track_beside_another_is_reported_or_refused() {
     .expect("a packet");
   let (bytes, report) = writer.finish_into_sink().expect("an end");
   // Written after the other track's, its page leaves late: reported.
-  assert_eq!(report.uncarried(), [Uncarried::PagesLate { track: 0 }]);
+  assert_eq!(
+    report.uncarried(),
+    [never, Uncarried::PagesLate { track: 0 }]
+  );
   let (read, _) = probed_and_decoded("first-mended.opus", &bytes);
   assert_eq!(read.packets_of(0).len(), 1);
   assert_eq!(read.packets_of(1).len(), encoded.packets.len());

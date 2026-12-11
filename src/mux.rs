@@ -125,6 +125,13 @@
 //!   ([`Uncarried::FlacBlocks`]). A seek table, a picture or an
 //!   application block in the extradata is not written: the stream's
 //!   headers are the STREAMINFO block and the comment.
+//! - **A FLAC MD5 beside no total** ([`Uncarried::FlacMd5WithoutTotal`]):
+//!   a STREAMINFO block that states the MD5 of samples it does not count,
+//!   which libFLAC checks against the samples it decodes.
+//! - **A track a library reader never opens**
+//!   ([`Uncarried::NotFirstOfCodec`]): opusfile and libvorbisfile open the
+//!   file's first stream of their codec alone. libFLAC opens a stream
+//!   by its serial number, and FFmpeg's reader every stream.
 //! - **The times an invisible VP8 frame states**
 //!   ([`Uncarried::InvisibleFrameTimes`]). Such a frame is counted with
 //!   the frame shown after it, whatever it states ([`vp8`]) — and a track
@@ -288,12 +295,23 @@ impl Codec<'_> {
             track,
             bytes: info.unwritten_bytes(),
           }),
-          None,
+          (info.total_samples() == 0 && info.md5() != [0; 16])
+            .then_some(Uncarried::FlacMd5WithoutTotal { track }),
         ],
         1,
       ),
       // And an invisible frame's times, and the frames' durations.
       Self::Vp8(_) => ([None, None], 3),
+    }
+  }
+
+  /// The library reader that opens the file's first stream of this codec
+  /// alone ([`Reader`]): opusfile of Opus, libvorbisfile of Vorbis.
+  const fn first_alone(&self) -> Option<Reader> {
+    match self {
+      Self::Opus(_) => Some(Reader::Opusfile),
+      Self::Vorbis(_) => Some(Reader::Vorbisfile),
+      Self::Theora(_) | Self::Flac(_) | Self::Vp8(_) => None,
     }
   }
 
@@ -600,6 +618,19 @@ pub enum Uncarried {
     /// The bytes of the blocks not written, their headers among them.
     bytes: usize,
   },
+  /// A FLAC track whose STREAMINFO block states an MD5 of the samples and
+  /// no total of them ([`flac::StreamInfo::md5`],
+  /// [`flac::StreamInfo::total_samples`]): no encoder hands that over —
+  /// FFmpeg's states both, or neither — and the MD5 is of samples the
+  /// block does not count, which this crate cannot hold the frames to.
+  /// libFLAC checks it against the samples it decodes, and fails a file
+  /// of others; FFmpeg's reader does not check it. The block is written as
+  /// handed over: one restated with the MD5 zeroed states it is not known
+  /// ([`flac::StreamInfo::with_total_samples`]). Known at open.
+  FlacMd5WithoutTotal {
+    /// The track.
+    track: usize,
+  },
   /// The times a VP8 track's invisible frames state: such a frame is
   /// counted with the frame shown after it, and its own presentation time
   /// and duration are not read ([`vp8`]). A track that ends on a run's
@@ -712,6 +743,17 @@ pub enum Uncarried {
     /// Its channel mapping family.
     family: u8,
   },
+  /// An Opus or a Vorbis track after the file's first of its codec:
+  /// `reader` — opusfile, or libvorbisfile — opens the first stream of its
+  /// codec alone, and offers no way to open another, so it never opens
+  /// this one. The stream is written as handed over, and FFmpeg's reader
+  /// reads every packet of it. One for each such track. Known at open.
+  NotFirstOfCodec {
+    /// The track.
+    track: usize,
+    /// The reader that never opens it.
+    reader: Reader,
+  },
   /// An Opus or a Vorbis track's last packet cut to no sample: a duration
   /// of zero stated ([`Packet::new`]), which the writer keeps. The last
   /// page states the end of the packet before it, and opusfile,
@@ -743,6 +785,30 @@ pub enum Uncarried {
     /// The track.
     track: usize,
   },
+}
+
+/// A library that reads one codec's Ogg streams, and opens the file's
+/// first stream of its codec alone, with no way to open another
+/// ([`Uncarried::NotFirstOfCodec`]). libFLAC is not one: it opens a FLAC
+/// stream by its serial number (`FLAC__stream_decoder_set_ogg_serial_number`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Reader {
+  /// opusfile: the first Opus stream of the file's first link
+  /// (`op_open_file` and the rest).
+  Opusfile,
+  /// libvorbisfile: the first Vorbis stream of the file's first link
+  /// (`ov_open` and the rest).
+  Vorbisfile,
+}
+
+impl core::fmt::Display for Reader {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.write_str(match self {
+      Self::Opusfile => "opusfile",
+      Self::Vorbisfile => "libvorbisfile",
+    })
+  }
 }
 
 /// What a muxer's output does not hold of what it was handed: what is
@@ -1017,6 +1083,18 @@ fn read_order<'t, 'a>(
     .chain(table.filter(move |entry| !theora(entry)))
 }
 
+/// The library reader that never opens `track`, a later stream of its
+/// codec than another track's ([`Uncarried::NotFirstOfCodec`]). The first
+/// pages of the tracks such a reader reads lie in the table's order, a
+/// Theora track's alone ahead of them.
+fn unopened_by(tracks: &[Track<'_>], track: usize) -> Option<Reader> {
+  let reader = tracks[track].codec.first_alone()?;
+  tracks[..track]
+    .iter()
+    .any(|earlier| earlier.codec.first_alone() == Some(reader))
+    .then_some(reader)
+}
+
 /// The comments a reader reads before `track`'s.
 fn read_before<'t, 'a>(
   tracks: &'t [Track<'a>],
@@ -1073,9 +1151,12 @@ impl Muxer {
     let mut entries = 0usize;
     for (track, entry) in tracks.iter().enumerate() {
       let (known, later) = entry.codec.uncarried(track);
-      // A track gives rise to six entries at most, beside its comment's
+      // A track gives rise to seven entries at most, beside its comment's
       // fields' below.
-      entries += known.iter().flatten().count() + usize::from(entry.comment.holds_nul()) + later;
+      entries += known.iter().flatten().count()
+        + usize::from(entry.comment.holds_nul())
+        + usize::from(unopened_by(tracks, track).is_some())
+        + later;
       if let Some(first) = tracks[..track]
         .iter()
         .position(|earlier| earlier.serial == entry.serial)
@@ -1131,11 +1212,10 @@ impl Muxer {
       .map_err(|_| MuxOpenError::OutOfMemory {
         bytes: entries.saturating_mul(size_of::<Uncarried>()),
       })?;
-    // The file's first Opus track is the one opusfile reads.
-    let first_opus = tracks
-      .iter()
-      .position(|entry| matches!(entry.codec, Codec::Opus(_)));
     for (track, entry) in tracks.iter().enumerate() {
+      // opusfile reads the file's first Opus track alone: a family it does
+      // not open is of that one, and a later track is one it never opens.
+      let unopened = unopened_by(tracks, track);
       uncarried.extend(
         entry
           .codec
@@ -1143,10 +1223,11 @@ impl Muxer {
           .0
           .into_iter()
           .flatten()
-          .filter(|entry| {
-            !matches!(entry, Uncarried::OpusFamily { .. }) || first_opus == Some(track)
-          }),
+          .filter(|entry| !matches!(entry, Uncarried::OpusFamily { .. }) || unopened.is_none()),
       );
+      if let Some(reader) = unopened {
+        uncarried.push(Uncarried::NotFirstOfCodec { track, reader });
+      }
       if entry.comment.holds_nul() {
         uncarried.push(Uncarried::CommentNul { track });
       }

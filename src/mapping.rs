@@ -407,6 +407,13 @@ pub enum HeaderRefusal {
     /// The comment's bytes.
     bytes: usize,
   },
+  /// FLAC: a number of samples restated past the 36 bits a STREAMINFO
+  /// block states it in ([`flac::StreamInfo::with_total_samples`]).
+  #[error("{total} samples are past the 36 bits a FLAC STREAMINFO block states them in")]
+  FlacTotalTooLarge {
+    /// The samples restated.
+    total: u64,
+  },
   /// Theora or VP8: a frame rate whose terms, reduced, are not both
   /// within 2³¹ − 1. FFmpeg keeps a stream's time base in signed 32-bit
   /// terms, reduced (`avpriv_set_pts_info`): it would read another clock
@@ -755,11 +762,17 @@ pub enum PacketRefusal {
   /// states it holds ([`flac::StreamInfo::total_samples`]). A reader takes
   /// the stream's length from that block — FFmpeg's reader its duration
   /// — and decodes the samples of its frames, and the two would differ;
-  /// the block's checksum of the samples would not be theirs. A block of
-  /// a stream whose length is not known states zero, and holds no frame
-  /// to it.
+  /// the block's MD5 of the samples would not be theirs. A block of a
+  /// stream whose length is not known states zero, and holds no frame to
+  /// it.
+  ///
+  /// A caller that writes more samples than the block was handed over
+  /// with restates it ([`flac::StreamInfo::with_total_samples`]): the
+  /// samples it writes, or zero, and the MD5 zeroed — which states that
+  /// it is not known (RFC 9639, section 8.2), and which libFLAC does not
+  /// check — unless it knows the MD5 of exactly the samples it writes.
   #[error(
-    "a FLAC frame ends at {end} samples, past the {total} the stream's STREAMINFO states it holds"
+    "a FLAC frame ends at {end} samples, past the {total} the stream's STREAMINFO states it holds; restate the block's total, and zero its MD5 unless it is of exactly the samples written"
   )]
   FlacPastTotal {
     /// Where the frame ends.
@@ -895,10 +908,15 @@ pub enum EndRefusal {
   /// come ([`PacketRefusal::FlacPastTotal`]).
   ///
   /// The track stays open. Write it the rest of the stream's frames, or
-  /// open the muxer with a block that states the samples written, or
-  /// zero, a length not known.
+  /// open the muxer with the block restated
+  /// ([`flac::StreamInfo::with_total_samples`]): the samples written, or
+  /// zero, a length not known — and the MD5 zeroed, which states that it
+  /// is not known (RFC 9639, section 8.2), unless the caller knows the
+  /// MD5 of exactly the samples it writes. The block's MD5 is of the
+  /// samples it was handed over with: libFLAC checks it against the
+  /// samples it decodes, and fails a file of fewer.
   #[error(
-    "a FLAC stream of {written} samples, where its STREAMINFO states {total}: a reader would take its length from the one and play the other"
+    "a FLAC stream of {written} samples, where its STREAMINFO states {total}: a reader would take its length from the one and play the other; restate the block's total, and zero its MD5 unless it is of exactly the samples written"
   )]
   FlacShortOfTotal {
     /// The samples through the stream's last frame's end.
