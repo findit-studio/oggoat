@@ -667,3 +667,76 @@ fn the_adapter_adds_no_allocation() {
   assert_eq!((asked.allocations, asked.reallocations), (0, 0));
   assert!(sink.0 > rounds as u64 * 2 * BODY_BYTES_MAX as u64);
 }
+
+/// **A finish refused after its last page hands its report back with no
+/// allocation**: a sink that seeks and writes at its end wherever it is
+/// sent — as a file opened to append does — takes a FLAC track's pages,
+/// and the patch's first byte at its end, where `finish` refuses the
+/// rest by name (`WriteError::Moved`). From the first frame to the error
+/// nothing is asked of the allocator: the report the error hands back
+/// (`SinkError::report`) is the muxer's own, moved, its entry in the room
+/// reserved at open.
+#[cfg(feature = "std")]
+#[test]
+fn a_report_handed_back_with_an_error_asks_for_no_memory() {
+  use std::io::{Seek, SeekFrom, Write};
+
+  use oggoat::io::{WriteError, Writer};
+
+  /// A sink that seeks, and writes at its end: it counts.
+  #[derive(Debug)]
+  struct Appends {
+    len: u64,
+    at: u64,
+  }
+  impl Write for Appends {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+      self.len += bytes.len() as u64;
+      self.at = self.len;
+      Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+      Ok(())
+    }
+  }
+  impl Seek for Appends {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+      self.at = match to {
+        SeekFrom::Start(at) => at,
+        SeekFrom::Current(by) => self.at.checked_add_signed(by).expect("a place"),
+        SeekFrom::End(by) => self.len.checked_add_signed(by).expect("a place"),
+      };
+      Ok(self.at)
+    }
+  }
+  let block = synth::flac_streaminfo(2, 96_000, 24);
+  let handed = flac::StreamInfo::from_extradata(&block)
+    .expect("STREAMINFO")
+    .with_total_samples(48 * 4096, Some([0x51; 16]))
+    .expect("a total");
+  let tracks = [Track::new(Serial::new(1), Codec::Flac(handed))];
+  let frames: Vec<Vec<u8>> = (0..4)
+    .map(|number| synth::flac_frame(4096, number, 5, 40))
+    .collect();
+  let sink = Appends { len: 0, at: 0 };
+  let mut writer = Writer::open_seekable(sink, &tracks, Options::new()).expect("a table");
+  let (error, asked) = watch(|| {
+    for (number, frame) in frames.iter().enumerate() {
+      writer
+        .write(0, Packet::new(frame, number as i64 * 4096, 4096))
+        .expect("a frame");
+    }
+    writer.finish_into_sink().expect_err("a sink that appends")
+  });
+  assert_eq!((asked.allocations, asked.reallocations), (0, 0));
+  let end = error.sink().len - 1;
+  assert!(
+    matches!(error.error(), WriteError::Moved { expected: 1, found } if *found == end + 1),
+    "{error}"
+  );
+  assert_eq!(
+    error.report().map(MuxReport::uncarried),
+    Some(&[Uncarried::FlacMd5Dropped { track: 0 }][..])
+  );
+}

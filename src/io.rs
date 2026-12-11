@@ -53,6 +53,12 @@
 //! sink takes it out of a [`SinkError`] ([`SinkError::into_parts`])
 //! before it lets the error become a [`WriteError`], which holds no sink.
 //!
+//! A finish that fails after its last page went into the sink — at the
+//! patches of a sink that seeks, or at the flush — has a whole stream
+//! behind it, and its report is whole too: the error carries it
+//! ([`SinkError::report`], [`SinkError::take_report`]), moved out of the
+//! writer as it is, with no memory asked for.
+//!
 //! # The seek back
 //!
 //! | opened by | over | a FLAC track's first page |
@@ -67,19 +73,21 @@
 //! byte of them, `finish` asks where the sink stands: a sink moved or
 //! written by another hand since open does not stand where the pages
 //! end, and would take the patches in the wrong place. It gets none
-//! ([`WriteError::Moved`]), and its stream is the one written, whose FLAC
-//! tracks state no total and no MD5 — read so by every reader. Otherwise
-//! each patch is written at its place, and the sink left at the stream's
-//! end again.
+//! ([`WriteError::Moved`], the report with it), and its stream is the one
+//! written, whose FLAC tracks state no total and no MD5 — read so by
+//! every reader. Otherwise each patch is written at its place, and the
+//! sink left at the stream's end again.
 //!
 //! A sink may take the seek and write elsewhere all the same. **A file
 //! opened to append is one**: it seeks wherever it is sent and writes at
-//! its end. So `finish` asks again after each patch, and a sink that does
-//! not stand at the patch's end did not take it at its place: the same
-//! error, though the patch's 79 bytes then lie past the stream's end, a
-//! page whose serial number is a FLAC track's and that states it begins
-//! the stream, which a reader may take for junk or for a page out of its
-//! place. Open such a sink with [`Writer::open`]: it is written to, and
+//! its end. So each patch is written its first byte first — the byte
+//! already there, since every page opens with `OggS` — and `finish` asks
+//! where the sink stands before it writes the other 78, and again after
+//! them. A sink that does not stand past the byte did not take it at its
+//! place: the same error, and the sink holds the stream as written and
+//! that one byte after it, which a reader seeking the next page passes
+//! over as it passes any byte that opens none — no page past the stream's
+//! end. Open such a sink with [`Writer::open`]: it is written to, and
 //! never back.
 
 use std::{
@@ -110,11 +118,13 @@ pub enum WriteError {
   Io(#[source] io::Error),
   /// A sink that seeks did not stand where the writer's bytes put it, at
   /// [`Writer::finish`]: before the patches, moved or written by another
-  /// hand since open; or after one, having written it elsewhere than it
-  /// was sent — a file opened to append. No patch is written at the
-  /// wrong place knowingly: the stream holds every page, its FLAC tracks'
-  /// first pages stating no total and no MD5, unless the patch the sink
-  /// misplaced was written at its end (see [the module](self#the-seek-back)).
+  /// hand since open; or after a patch's first byte, having written it
+  /// elsewhere than it was sent — a file opened to append, which then
+  /// holds that one byte after the stream. No more of a patch is written
+  /// at the wrong place: the stream holds every page, its FLAC tracks'
+  /// first pages stating no total and no MD5 (see
+  /// [the module](self#the-seek-back)), and the error the report
+  /// ([`SinkError::report`]).
   #[error("the sink stood at byte {found}, where the stream put it at {expected}")]
   Moved {
     /// Where the writer's bytes put the sink, from its first.
@@ -126,10 +136,12 @@ pub enum WriteError {
 
 /// A failure of a call that had taken the sink by value, with the sink:
 /// the error says why, and the sink is the caller's again
-/// ([the module](self)).
+/// ([the module](self)) — and, of a finish that failed after its last
+/// page went into the sink, the report ([`Self::report`]).
 pub struct SinkError<W> {
   error: WriteError,
   sink: W,
+  report: Option<MuxReport>,
 }
 
 impl<W> SinkError<W> {
@@ -141,6 +153,22 @@ impl<W> SinkError<W> {
   /// The sink, as the call left it.
   pub const fn sink(&self) -> &W {
     &self.sink
+  }
+
+  /// The report, of a finish that failed after every page went into the
+  /// sink — at a patch of a sink that seeks ([`WriteError::Moved`],
+  /// [`WriteError::Io`]) or at the flush: whole, as
+  /// [`Writer::finish_into_sink`] hands it back at a good end, since every
+  /// track has ended. `None` of every other failure, where the stream
+  /// stops short.
+  pub const fn report(&self) -> Option<&MuxReport> {
+    self.report.as_ref()
+  }
+
+  /// [`Self::report`], taken out: so that a caller keeps it, and the
+  /// error and the sink after ([`Self::into_parts`]).
+  pub fn take_report(&mut self) -> Option<MuxReport> {
+    self.report.take()
   }
 
   /// The error, the sink let go.
@@ -165,6 +193,7 @@ impl<W> fmt::Debug for SinkError<W> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("SinkError")
       .field("error", &self.error)
+      .field("report", &self.report)
       .finish_non_exhaustive()
   }
 }
@@ -227,9 +256,10 @@ impl<W: io::Write + Seek> Writer<W> {
   /// block as handed over, where the track holds the samples it states.
   ///
   /// The sink must write where it is sent. A file opened to append
-  /// (`OpenOptions::append`) seeks and does not: it takes the patch at
-  /// its end, and `finish` can tell only afterwards
-  /// ([`WriteError::Moved`]). Open it with [`Self::open`].
+  /// (`OpenOptions::append`) seeks and does not: it takes a patch's first
+  /// byte at its end, which `finish` tells before the other 78 are
+  /// written ([`WriteError::Moved`]), leaving that one byte after the
+  /// stream. Open it with [`Self::open`].
   pub fn open_seekable(
     mut sink: W,
     tracks: &[Track<'_>],
@@ -242,6 +272,7 @@ impl<W: io::Write + Seek> Writer<W> {
         return Err(SinkError {
           error: error.into(),
           sink,
+          report: None,
         });
       }
     };
@@ -250,6 +281,7 @@ impl<W: io::Write + Seek> Writer<W> {
       Err(error) => Err(SinkError {
         error: WriteError::Io(error),
         sink,
+        report: None,
       }),
     }
   }
@@ -275,6 +307,7 @@ impl<W: io::Write> Writer<W> {
       Err(error) => Err(SinkError {
         error: error.into(),
         sink,
+        report: None,
       }),
     }
   }
@@ -299,6 +332,7 @@ impl<W: io::Write> Writer<W> {
       Err(error) => Err(SinkError {
         error,
         sink: writer.sink,
+        report: None,
       }),
     }
   }
@@ -326,7 +360,8 @@ impl<W: io::Write> Writer<W> {
   /// Where a track's end is refused ([`Muxer::finish`]), or the sink
   /// fails, the sink comes back with the error ([`SinkError`]) — and the
   /// writer is gone: [`Self::end_track`] judges an end without giving it
-  /// up.
+  /// up. Where it fails after the last page — at a patch, or at the
+  /// flush — the report comes back with them ([`SinkError::report`]).
   pub fn finish(self) -> Result<W, SinkError<W>> {
     self.finish_into_sink().map(|(sink, _)| sink)
   }
@@ -335,17 +370,27 @@ impl<W: io::Write> Writer<W> {
   /// does not hold of what the writer was handed, whole now that every
   /// track has ended ([`MuxReport`]).
   pub fn finish_into_sink(mut self) -> Result<(W, MuxReport), SinkError<W>> {
-    let finished = self.drain(|muxer| muxer.finish()).and_then(|()| {
-      self.failed = true;
-      self.patch()?;
+    if let Err(error) = self.drain(|muxer| muxer.finish()) {
+      return Err(SinkError {
+        error,
+        sink: self.sink,
+        report: None,
+      });
+    }
+    // Every page is in the sink, and every track ended: the report is
+    // whole, whatever the patches and the flush come to.
+    self.failed = true;
+    let ended = self.patch().and_then(|()| {
       let flushed = self.sink.flush();
       self.wrote(flushed)
     });
-    match finished {
-      Ok(()) => Ok((self.sink, self.muxer.into_report())),
+    let report = self.muxer.into_report();
+    match ended {
+      Ok(()) => Ok((self.sink, report)),
       Err(error) => Err(SinkError {
         error,
         sink: self.sink,
+        report: Some(report),
       }),
     }
   }
@@ -428,24 +473,25 @@ impl<W: io::Write> Writer<W> {
     // Before a byte is written back, the sink must stand where the pages
     // end.
     let end = self.start.saturating_add(self.written);
-    let found = seek(&mut self.sink, SeekFrom::Current(0)).map_err(WriteError::Io)?;
-    if found != end {
-      return Err(WriteError::Moved {
-        expected: end,
-        found,
-      });
-    }
+    stands(&mut self.sink, seek, end)?;
     for patch in patches {
       let at = self.start.saturating_add(patch.offset());
       seek(&mut self.sink, SeekFrom::Start(at)).map_err(WriteError::Io)?;
-      self.sink.write_all(patch.bytes()).map_err(WriteError::Io)?;
       // A sink may take the seek and write elsewhere all the same: a file
-      // opened to append writes at its end, wherever it was sent.
-      let expected = at.saturating_add(patch.bytes().len() as u64);
-      let found = seek(&mut self.sink, SeekFrom::Current(0)).map_err(WriteError::Io)?;
-      if found != expected {
-        return Err(WriteError::Moved { expected, found });
-      }
+      // opened to append writes at its end, wherever it was sent. So the
+      // page's first byte goes first — the `O` of `OggS`, the byte already
+      // there — and a sink that took it elsewhere holds one byte past the
+      // stream, not a page.
+      let (first, rest) = patch.bytes().split_at(1);
+      debug_assert_eq!(first, b"O");
+      self.sink.write_all(first).map_err(WriteError::Io)?;
+      stands(&mut self.sink, seek, at.saturating_add(1))?;
+      self.sink.write_all(rest).map_err(WriteError::Io)?;
+      stands(
+        &mut self.sink,
+        seek,
+        at.saturating_add(patch.bytes().len() as u64),
+      )?;
     }
     seek(&mut self.sink, SeekFrom::Start(end)).map_err(WriteError::Io)?;
     Ok(())
@@ -465,6 +511,15 @@ impl<W: io::Write> Writer<W> {
     self.failed = false;
     Ok(())
   }
+}
+
+/// Whether a sink that seeks stands at `expected`, from its first byte.
+fn stands<W>(sink: &mut W, seek: SeekFn<W>, expected: u64) -> Result<(), WriteError> {
+  let found = seek(sink, SeekFrom::Current(0)).map_err(WriteError::Io)?;
+  if found != expected {
+    return Err(WriteError::Moved { expected, found });
+  }
+  Ok(())
 }
 
 /// Writes a page: its header, then its body.

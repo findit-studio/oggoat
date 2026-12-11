@@ -1807,8 +1807,10 @@ fn over_a_sink_that_seeks_a_flac_tracks_first_page_is_restated_at_its_end() {
 /// A file written by another handle since open does not stand where the
 /// stream ends, and is refused the patches by name
 /// ([`WriteError::Moved`]); so is a file opened to append, which takes
-/// the patch at its end, after it — on Unix, where POSIX has a file opened
-/// so write at its end, wherever it was sent.
+/// a patch's first byte at its end — on Unix, where POSIX has a file
+/// opened so write at its end, wherever it was sent — and no more: the
+/// file holds the stream as written and that one byte. Each error hands
+/// back the report the same stream has where it is patched.
 #[test]
 #[cfg(feature = "std")]
 #[cfg_attr(miri, ignore = "writes files")]
@@ -1875,32 +1877,46 @@ fn a_writer_over_a_file_writes_the_patches_where_its_stream_began() {
     two_flacs(Sink::Unseekable, [handed, info], [3, 2]).0
   );
 
-  // A file another handle wrote to since open.
+  // Two frames and two: the first track's MD5 dropped, where the stream
+  // is patched; and the stream as written at open, both blocks of no
+  // total and no MD5.
+  let mut writer = Writer::open_seekable(
+    std::io::Cursor::new(Vec::new()),
+    &tracks,
+    Options::default(),
+  )
+  .expect("a table");
+  fill(&mut writer, [2, 2]);
+  let (_, report) = writer.finish_into_sink().expect("an end");
+  assert_eq!(report.uncarried(), [Uncarried::FlacMd5Dropped { track: 0 }]);
+  let unpatched = two_flacs(Sink::Unseekable, [info, info], [2, 2]).0;
+  let end = unpatched.len() as u64;
+
+  // A file another handle wrote to since open — a byte where the pages
+  // then ended: no byte of a patch, the stream as written about it, and
+  // the report.
   let dir = tempfile::tempdir().expect("a directory");
   let path = dir.path().join("shared.ogg");
   let file = std::fs::File::create(&path).expect("a file");
   let mut other = file.try_clone().expect("a handle");
   let mut writer = Writer::open_seekable(file, &tracks, Options::default()).expect("a table");
-  fill(&mut writer, [3, 2]);
-  let before = writer.written();
+  fill(&mut writer, [2, 2]);
+  let cut = writer.written() as usize;
   other.write_all(b"x").expect("a byte");
   let error = writer.finish_into_sink().expect_err("a moved sink");
-  let after = std::fs::metadata(&path).expect("the file").len();
-  match error.error() {
-    WriteError::Moved { expected, found } => {
-      assert_eq!(*found, expected + 1);
-      assert_eq!(*expected + 1, after);
-      assert!(*expected > before);
-    }
-    other => panic!("{other}"),
-  }
-  // The first page as written: no total, no MD5.
-  let bytes = std::fs::read(&path).expect("the file");
-  assert_eq!(bytes[28 + 17..79], info.first_packet(1)[17..]);
+  assert!(
+    matches!(error.error(), WriteError::Moved { expected, found } if *expected == end && *found == end + 1),
+    "{error}"
+  );
+  assert_eq!(error.report(), Some(&report));
+  let mut bytes = std::fs::read(&path).expect("the file");
+  assert_eq!(bytes.remove(cut), b'x');
+  assert_eq!(bytes, unpatched);
 
-  // A file opened to append, which writes the patch at its end. POSIX
-  // states it of a file opened with `O_APPEND`: the offset is set to the
-  // file's end before each write.
+  // A file opened to append, which writes a patch's first byte at its
+  // end: no more of it, the stream as written and that byte, and the
+  // report. POSIX states it of a file opened with `O_APPEND`: the offset
+  // is set to the file's end before each write.
   #[cfg(unix)]
   {
     let path = dir.path().join("append.ogg");
@@ -1910,14 +1926,111 @@ fn a_writer_over_a_file_writes_the_patches_where_its_stream_began() {
       .open(&path)
       .expect("a file");
     let mut writer = Writer::open_seekable(file, &tracks, Options::default()).expect("a table");
-    fill(&mut writer, [3, 2]);
-    let error = writer.finish_into_sink().expect_err("a file that appends");
-    let after = std::fs::metadata(&path).expect("the file").len();
+    fill(&mut writer, [2, 2]);
+    let mut error = writer.finish_into_sink().expect_err("a file that appends");
     assert!(
-      matches!(error.error(), WriteError::Moved { expected: 79, found } if *found == after),
+      matches!(error.error(), WriteError::Moved { expected: 1, found } if *found == end + 1),
       "{error}"
     );
+    let taken = error.take_report();
+    assert_eq!(error.report(), None);
+    assert_eq!(taken, Some(report));
+    let bytes = std::fs::read(&path).expect("the file");
+    assert_eq!(bytes[..unpatched.len()], unpatched);
+    assert_eq!(bytes[unpatched.len()..], *b"O");
   }
+}
+
+/// **A finish refused after its last page hands the report back**
+/// (`SinkError::report`): the review's case (REVIEW-7, 63) — two Opus
+/// tracks and a FLAC track of one frame of a block that states more and
+/// an MD5, in pages of 20 ms, the FLAC track ended by the finish — over a
+/// file another handle writes a byte to before the finish. The finish is
+/// refused by name ([`WriteError::Moved`]), every page in the file, and
+/// the report it hands back is the report of the same stream finished
+/// over a file of its own: the entries learned at the finish among them,
+/// the FLAC track's MD5 dropped and its pages late, which the report
+/// before the finish does not hold.
+///
+/// Before this law the report went with the writer, and those entries of
+/// a file every reader reads could not be had.
+#[test]
+#[cfg(feature = "std")]
+#[cfg_attr(miri, ignore = "writes files")]
+fn a_finish_refused_after_its_last_page_hands_back_the_report() {
+  use std::io::Write;
+  let head = synth::opus_head(1, 312);
+  let head = opus::Head::parse(&head).expect("an OpusHead");
+  let info = flac::StreamInfo::from_extradata(&Material::new().flac).expect("STREAMINFO");
+  let handed = info
+    .with_total_samples(3 * 4096, Some([0x51; 16]))
+    .expect("a total");
+  let tracks = [
+    Track::new(Serial::new(100), Codec::Opus(head)),
+    Track::new(Serial::new(101), Codec::Opus(head)),
+    Track::new(Serial::new(102), Codec::Flac(handed)),
+  ];
+  let options = Options::default().with_page_duration(Duration::from_millis(20));
+  let packet = [0xF8, 0xFF, 0xFE];
+  let frame = synth::flac_frame(4096, 0, 5, 40);
+  let fill = |writer: &mut Writer<std::fs::File>| {
+    for track in 0..2 {
+      for index in 0..50 {
+        writer
+          .write(track, Packet::new(&packet, index * 960 - 312, 960))
+          .expect("a packet");
+      }
+      writer
+        .write(track, Packet::new(&packet, 50 * 960 - 312, 0))
+        .expect("a packet cut to no sample");
+    }
+    writer
+      .write(2, Packet::new(&frame, 0, 4096))
+      .expect("a frame");
+  };
+  let dir = tempfile::tempdir().expect("a directory");
+
+  let own = std::fs::File::create(dir.path().join("own.ogg")).expect("a file");
+  let mut writer = Writer::open_seekable(own, &tracks, options).expect("a table");
+  fill(&mut writer);
+  let before = writer.report().try_clone().expect("a copy");
+  let (_, report) = writer.finish_into_sink().expect("an end");
+  let learned = [
+    Uncarried::FlacMd5Dropped { track: 2 },
+    Uncarried::PagesLate { track: 2 },
+  ];
+  assert_eq!(report.uncarried()[before.uncarried().len()..], learned);
+  assert_eq!(
+    report.uncarried()[..before.uncarried().len()],
+    *before.uncarried()
+  );
+
+  let path = dir.path().join("shared.ogg");
+  let shared = std::fs::File::create(&path).expect("a file");
+  let mut other = shared.try_clone().expect("a handle");
+  let mut writer = Writer::open_seekable(shared, &tracks, options).expect("a table");
+  fill(&mut writer);
+  assert_eq!(writer.report(), &before);
+  let cut = writer.written() as usize;
+  other.write_all(b"x").expect("a byte");
+  let mut error = writer.finish_into_sink().expect_err("a moved sink");
+  let end = match error.error() {
+    WriteError::Moved { expected, found } if *found == expected + 1 => *expected,
+    other => panic!("{other}"),
+  };
+  assert_eq!(error.take_report(), Some(report));
+  let (_, sink) = error.into_parts();
+  drop(sink);
+  // Every page in the file, about the other handle's byte.
+  let mut bytes = std::fs::read(&path).expect("the file");
+  assert_eq!(bytes.len() as u64, end + 1);
+  assert_eq!(bytes.remove(cut), b'x');
+  let pages = support::pages(&bytes);
+  assert_eq!(
+    pages.iter().filter(|page| page.flags & 4 != 0).count(),
+    3,
+    "every stream's last page"
+  );
 }
 
 /// **A track a library reader never opens is reported, by the reader**:
@@ -1929,7 +2042,10 @@ fn a_writer_over_a_file_writes_the_patches_where_its_stream_began() {
 /// nothing. A family opusfile does not open is of the first Opus track
 /// alone ([`Uncarried::OpusFamily`]): a later track of family 2 is the
 /// reader's never opened, and not of a family it refuses. A table of one
-/// track of each codec reports nothing.
+/// track of each codec reports nothing. And a picture opusfile refuses
+/// is opusfile's to report on the first Opus track alone: on the second,
+/// which it never opens, the picture is FFmpeg's, which reads it as
+/// stated (REVIEW-7, 62).
 #[test]
 fn a_track_a_library_reader_never_opens_is_reported_by_the_reader() {
   let material = Material::new();
