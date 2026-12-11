@@ -11,6 +11,7 @@
  * The reader laws run it (`tests/support/cli.rs`); `ci/readers.sh`
  * builds it against libFLAC 1.5.0, built from its release. */
 #include <FLAC/stream_decoder.h>
+#include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -70,11 +71,13 @@ int main(int argc, char **argv) {
     /* A serial number is the 32 bits of a page's header, which libogg
      * holds in an `int`: read as the unsigned number it is, and handed on
      * as libogg's `int` of those bits, the same where `long` is 32 bits
-     * (LLP64) as where it is 64. */
+     * (LLP64) as where it is 64. Decimal digits alone, from the first
+     * character: `strtoul` would skip white space, take a `+`, and take a
+     * `-` after white space as the number negated. */
     char *end = NULL;
     errno = 0;
     unsigned long serial = strtoul(argv[2], &end, 10);
-    if (errno != 0 || end == argv[2] || *end != '\0' || argv[2][0] == '-' ||
+    if (!isdigit((unsigned char)argv[2][0]) || errno != 0 || *end != '\0' ||
         serial > 0xFFFFFFFFul) {
       fprintf(stderr, "not a serial number: %s\n", argv[2]);
       FLAC__stream_decoder_delete(decoder);
