@@ -11,7 +11,7 @@ use std::time::Duration;
 #[cfg(feature = "std")]
 use oggoat::io::{WriteError, Writer};
 use oggoat::{
-  comment::{Chapter, Comment, CommentRefusal, VENDOR},
+  comment::{Chapter, Comment, CommentAt, CommentLoss, CommentRefusal, VENDOR},
   mapping::{EndRefusal, HeaderRefusal, Packet, PacketRefusal, flac, opus, theora, vorbis, vp8},
   mux::{Codec, MuxOpenError, MuxRefusal, Muxer, Options, Pages, Track, Uncarried},
   page::{BODY_BYTES_MAX, PageRefusal, Serial},
@@ -1655,6 +1655,136 @@ fn the_end_comes_in_the_order_of_the_last_packets() {
     ]
   );
   read_back(&out);
+}
+
+/// **The chapters of every track are judged together, as FFmpeg's reader
+/// keeps one of a number for the file**: two tracks that define a chapter
+/// otherwise — another start, another title, a title field of a later
+/// track's — are refused by name, the definition the reader keeps named,
+/// in the order the reader reads the comments, a Theora track's first.
+/// The same definition twice, and chapters of other numbers, are taken.
+/// And what the reader loses of each comment's fields is reported by its
+/// place, in the table's order, where a field is a field to the reader —
+/// a title field of a chapter a comment read before it defines is the
+/// chapter's.
+#[test]
+fn chapters_are_judged_across_the_table_and_what_a_field_loses_is_reported() {
+  let material = Material::new();
+  let track = |serial, kind, comment| {
+    Track::new(Serial::new(serial), material.codec(kind)).with_comment(comment)
+  };
+  let open = |tracks: &[Track<'_>]| Muxer::open(tracks, Options::default());
+  let first = [Chapter::new(1, 0).with_title("first")];
+  let second = [Chapter::new(1, 5).with_title("second")];
+  let retitled = [Chapter::new(1, 0).with_title("second")];
+  let untitled = [Chapter::new(1, 0)];
+  let other = [Chapter::new(2, 5).with_title("second")];
+  let chapters = |chapters| Comment::new().with_chapters(chapters);
+  let conflict = |track, kept_track, at, kept| {
+    Err(MuxOpenError::ChapterConflict {
+      number: 1,
+      track,
+      at,
+      kept_track,
+      kept,
+    })
+  };
+  for later in [&second, &retitled, &untitled] {
+    assert_eq!(
+      open(&[
+        track(1, Kind::Opus, chapters(&first)),
+        track(2, Kind::Opus, chapters(later)),
+      ])
+      .map(|_| ()),
+      conflict(0, 1, CommentAt::Chapter(0), CommentAt::Chapter(0)),
+      "{later:?}"
+    );
+  }
+  // A Theora track's comment is read first, wherever it is in the table.
+  assert_eq!(
+    open(&[
+      track(1, Kind::Opus, chapters(&first)),
+      track(2, Kind::Theora, chapters(&second)),
+    ])
+    .map(|_| ()),
+    conflict(1, 0, CommentAt::Chapter(0), CommentAt::Chapter(0))
+  );
+  // A field of a later track titles the chapter an earlier one defines.
+  let title = [("CHAPTER001NAME", "premier")];
+  assert_eq!(
+    open(&[
+      track(1, Kind::Opus, chapters(&first)),
+      track(2, Kind::Vorbis, Comment::new().with_fields(&title)),
+    ])
+    .map(|_| ()),
+    conflict(0, 1, CommentAt::Chapter(0), CommentAt::Field(0))
+  );
+  // A start field of another time, in another mapping.
+  let start = [("chapter001", "00:00:00.001")];
+  assert_eq!(
+    open(&[
+      track(1, Kind::Flac, Comment::new().with_fields(&start)),
+      track(2, Kind::Vp8, chapters(&first)),
+    ])
+    .map(|_| ()),
+    conflict(0, 1, CommentAt::Field(0), CommentAt::Chapter(0))
+  );
+  // The same definition twice, and other numbers, are taken.
+  let same = [("CHAPTER001", "00:00:00.000"), ("CHAPTER001NAME", "first")];
+  for (a, b) in [
+    (chapters(&first), chapters(&first)),
+    (chapters(&first), chapters(&other)),
+    (chapters(&first), Comment::new().with_fields(&same)),
+  ] {
+    let muxer = open(&[track(1, Kind::Opus, a), track(2, Kind::Vorbis, b)]).expect("a table");
+    assert_eq!(muxer.report().uncarried(), []);
+  }
+
+  // What a field loses, by its place; a title field of a chapter defined
+  // before it is the chapter's.
+  let five = [Chapter::new(5, 0).with_title("fi;ve")];
+  let fields = [
+    ("TITLE", "a"),
+    ("title", "b"),
+    ("EMPTY", ""),
+    ("CHAPTER005NAME", "fi;ve"),
+  ];
+  let titled = [Chapter::new(6, 0).with_title("")];
+  let muxer = open(&[
+    track(1, Kind::Opus, chapters(&five)),
+    track(
+      2,
+      Kind::Vorbis,
+      Comment::new().with_fields(&fields).with_chapters(&titled),
+    ),
+  ])
+  .expect("a table");
+  let lost = |track, at, loss| Uncarried::CommentField { track, at, loss };
+  let told = [
+    lost(1, CommentAt::Field(0), CommentLoss::Merged { with: 1 }),
+    lost(1, CommentAt::Field(1), CommentLoss::Merged { with: 0 }),
+    lost(1, CommentAt::Field(2), CommentLoss::Empty),
+    lost(1, CommentAt::Chapter(0), CommentLoss::Empty),
+  ];
+  assert_eq!(muxer.report().uncarried(), told);
+  // Read before the chapter, the title field is a field.
+  let muxer = open(&[
+    track(
+      2,
+      Kind::Vorbis,
+      Comment::new().with_fields(&fields).with_chapters(&titled),
+    ),
+    track(1, Kind::Opus, chapters(&five)),
+  ])
+  .expect("a table");
+  let told = [
+    lost(0, CommentAt::Field(0), CommentLoss::Merged { with: 1 }),
+    lost(0, CommentAt::Field(1), CommentLoss::Merged { with: 0 }),
+    lost(0, CommentAt::Field(2), CommentLoss::Empty),
+    lost(0, CommentAt::Field(3), CommentLoss::Semicolon),
+    lost(0, CommentAt::Chapter(0), CommentLoss::Empty),
+  ];
+  assert_eq!(muxer.report().uncarried(), told);
 }
 
 /// **A table a muxer cannot open is refused by name**, and nothing is

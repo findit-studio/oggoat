@@ -116,6 +116,11 @@
 //! - **A comment's value past a NUL, to FFmpeg's reader**
 //!   ([`Uncarried::CommentNul`]). The value is written whole; FFmpeg's
 //!   reader reads it up to the NUL.
+//! - **A comment's field FFmpeg's reader does not keep as written**
+//!   ([`Uncarried::CommentField`]): an empty value, a name another
+//!   field's to it, a value of a `;`, a picture it does not read (see
+//!   [`crate::comment`], on what the reader keeps of a field). The field
+//!   is written whole.
 //! - **FLAC metadata blocks past STREAMINFO**
 //!   ([`Uncarried::FlacBlocks`]). A seek table, a picture or an
 //!   application block in the extradata is not written: the stream's
@@ -147,13 +152,16 @@
 //! ([`Packet::without_duration`]).
 //!
 //! A chapter is its number, its start and its title, and each is written
-//! ([`crate::comment`]): there is no fourth thing to drop.
+//! ([`crate::comment`]): there is no fourth thing to drop. FFmpeg's reader
+//! keeps one chapter of a number for the whole file, so two tracks'
+//! comments that define one otherwise are refused by name
+//! ([`MuxOpenError::ChapterConflict`]).
 
 use core::{fmt, time::Duration};
 use std::{collections::TryReserveError, vec::Vec};
 
 use crate::{
-  comment::{Comment, CommentRefusal},
+  comment::{self, Comment, CommentAt, CommentLoss, CommentRefusal},
   mapping::{
     EndRefusal, HeaderRefusal, Instant, Packet, PacketRefusal, Placed, TickRate, flac, opus,
     theora, vorbis, vp8,
@@ -460,6 +468,29 @@ pub enum MuxOpenError {
     /// What the comment was refused for.
     refusal: CommentRefusal,
   },
+  /// Two definitions of one chapter, in the comments of the table, of
+  /// which FFmpeg's reader keeps one: it reads every stream's comment,
+  /// in the order of their header pages, into one table of chapters for
+  /// the file, one of each number, and ends with what one states and not
+  /// the other — another start, or another title (see
+  /// [`crate::comment`], on chapters). The two are of one track where a
+  /// comment read before it makes a field of it a chapter's. A
+  /// definition the same as the other's is no conflict.
+  #[error(
+    "chapter {number}: track {track}'s {at} defines it otherwise than track {kept_track}'s {kept}, which FFmpeg's reader keeps"
+  )]
+  ChapterConflict {
+    /// The chapter's number, as FFmpeg's reader reads it: -99 to 999.
+    number: i16,
+    /// The track of the definition the reader does not keep.
+    track: usize,
+    /// Its place in the track's comment.
+    at: CommentAt,
+    /// The track of the definition the reader keeps.
+    kept_track: usize,
+    /// Its place in that track's comment.
+    kept: CommentAt,
+  },
   /// A track's headers are not ones its mapping can write.
   #[error("track {track}'s headers: {refusal}")]
   Header {
@@ -598,6 +629,21 @@ pub enum Uncarried {
   CommentNul {
     /// The track.
     track: usize,
+  },
+  /// A place of the track's comment — a field, or a chapter's title —
+  /// that FFmpeg's reader does not keep as it is written, and what it
+  /// loses there (see [`crate::comment`], on what the reader keeps of a
+  /// field). The field is written whole, and a reader of the comment's
+  /// own fields reads it so. One for each such place and each thing lost
+  /// there, in the order of the fields and then of the chapters. Known at
+  /// open.
+  CommentField {
+    /// The track.
+    track: usize,
+    /// The field, or the chapter whose title it is.
+    at: CommentAt,
+    /// What the reader loses of it.
+    loss: CommentLoss,
   },
   /// A track that ended with no packet, among others that have one: a
   /// file of none is refused ([`MuxRefusal::NothingWritten`]). Its
@@ -957,6 +1003,30 @@ pub struct Muxer {
   phase: Phase,
 }
 
+/// The tracks in the order a reader reads their headers: every Theora
+/// track's, then every other's, each in the table's order (see [the
+/// module](self), on the order of the pages).
+fn read_order<'t, 'a>(
+  tracks: &'t [Track<'a>],
+) -> impl Iterator<Item = (usize, &'t Track<'a>)> + Clone {
+  let theora = |entry: &(usize, &Track<'_>)| matches!(entry.1.codec, Codec::Theora(_));
+  let table = tracks.iter().enumerate();
+  table
+    .clone()
+    .filter(theora)
+    .chain(table.filter(move |entry| !theora(entry)))
+}
+
+/// The comments a reader reads before `track`'s.
+fn read_before<'t, 'a>(
+  tracks: &'t [Track<'a>],
+  track: usize,
+) -> impl Iterator<Item = &'t Comment<'a>> + Clone {
+  read_order(tracks)
+    .take_while(move |&(nth, _)| nth != track)
+    .map(|(_, entry)| &entry.comment)
+}
+
 /// A buffer of `bytes` zero bytes, allocated once and fallibly.
 fn zeroed(bytes: usize) -> Result<Vec<u8>, MuxOpenError> {
   /// The zeros are copied in a block at a time: `resize` writes them one
@@ -1003,7 +1073,8 @@ impl Muxer {
     let mut entries = 0usize;
     for (track, entry) in tracks.iter().enumerate() {
       let (known, later) = entry.codec.uncarried(track);
-      // A track gives rise to six entries at most.
+      // A track gives rise to six entries at most, beside its comment's
+      // fields' below.
       entries += known.iter().flatten().count() + usize::from(entry.comment.holds_nul()) + later;
       if let Some(first) = tracks[..track]
         .iter()
@@ -1025,6 +1096,24 @@ impl Muxer {
         .map_err(|refusal| MuxOpenError::Header { track, refusal })?
         .and_then(|bytes| header_bytes.checked_add(bytes))
         .ok_or(MuxOpenError::OutOfMemory { bytes: usize::MAX })?;
+    }
+    // Every comment's chapters together, as FFmpeg's reader keeps them for
+    // the file; and what it keeps of each comment's fields, an entry for
+    // each loss.
+    let comments = read_order(tracks).map(|(track, entry)| (track, &entry.comment));
+    if let Some(conflict) = comment::conflict(comments) {
+      return Err(MuxOpenError::ChapterConflict {
+        number: conflict.number,
+        track: conflict.at.0,
+        at: conflict.at.1,
+        kept_track: conflict.kept.0,
+        kept: conflict.kept.1,
+      });
+    }
+    for (track, entry) in tracks.iter().enumerate() {
+      entry
+        .comment
+        .losses(read_before(tracks, track), |_, _| entries += 1);
     }
 
     let mut packets = zeroed(header_bytes)?;
@@ -1061,6 +1150,11 @@ impl Muxer {
       if entry.comment.holds_nul() {
         uncarried.push(Uncarried::CommentNul { track });
       }
+      entry
+        .comment
+        .losses(read_before(tracks, track), |at, loss| {
+          uncarried.push(Uncarried::CommentField { track, at, loss });
+        });
     }
     let mut out = Out {
       bytes: &mut packets,

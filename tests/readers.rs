@@ -32,7 +32,7 @@
 //!
 //! opusfile and libvorbisfile read more than `hold`'s files: every file a
 //! law writes with an Opus or a Vorbis track, held to what was offered
-//! (`libraries_play`) — nineteen laws. Each library opens a file's first
+//! (`libraries_play`) — twenty-one laws. Each library opens a file's first
 //! stream of its codec, and no other: of a file of two Opus tracks
 //! (`an_empty_opus_track_beside_another_is_reported_or_refused`), the
 //! second is read by FFmpeg alone. The other thirteen laws write no stream
@@ -62,7 +62,7 @@ mod support;
 use std::{collections::BTreeMap, io::Cursor, path::Path, time::Duration};
 
 use oggoat::{
-  comment::{Chapter, Comment, VENDOR},
+  comment::{Chapter, Comment, CommentAt, CommentLoss, CommentRefusal, VENDOR},
   io::{WriteError, Writer},
   mapping::{EndRefusal, HeaderRefusal, Packet, PacketRefusal, flac, opus, theora, vorbis, vp8},
   mux::{Codec, MuxOpenError, MuxRefusal, MuxReport, Muxer, Options, Track, Uncarried},
@@ -152,11 +152,24 @@ fn mux_reported(
   options: Options,
   timed: bool,
 ) -> (Vec<u8>, MuxReport) {
+  let comments = vec![comment; encoded.streams.len()];
+  mux_commented(encoded, &comments, options, timed).expect("a table")
+}
+
+/// [`mux_reported`], each track's comment its own — or the refusal of
+/// the table.
+fn mux_commented(
+  encoded: &Encoded,
+  comments: &[Comment<'_>],
+  options: Options,
+  timed: bool,
+) -> Result<(Vec<u8>, MuxReport), MuxOpenError> {
   let tracks: Vec<Track<'_>> = encoded
     .streams
     .iter()
+    .zip(comments)
     .enumerate()
-    .map(|(index, stream)| {
+    .map(|(index, (stream, &comment))| {
       let codec = codec(stream);
       // The clock the mapping gives the stream is the encoder's.
       let rate = codec.tick_rate();
@@ -169,7 +182,13 @@ fn mux_reported(
       Track::new(Serial::new(serial(index)), codec).with_comment(comment)
     })
     .collect();
-  let mut writer = Writer::open(Vec::new(), &tracks, options).expect("a table");
+  let mut writer = match Writer::open(Vec::new(), &tracks, options) {
+    Ok(writer) => writer,
+    Err(error) => match error.into_error() {
+      WriteError::Open(refusal) => return Err(refusal),
+      error => panic!("the table: {error}"),
+    },
+  };
   for packet in &encoded.packets {
     let video = matches!(
       encoded.streams[packet.stream].codec.as_str(),
@@ -203,7 +222,90 @@ fn mux_reported(
   let (bytes, report) = writer.finish_into_sink().expect("an end");
   // A track whose last packet is cut ended at it.
   assert!(bytes.len() as u64 >= written);
-  (bytes, report)
+  Ok((bytes, report))
+}
+
+/// `bytes`, each run of `from` in it made `to`, of the same length, and
+/// every page's checksum made again: a file this crate would not write,
+/// which the readers read as a file.
+fn rewritten(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+  assert_eq!(from.len(), to.len());
+  let mut out = bytes.to_vec();
+  let mut found = 0;
+  let mut at = 0;
+  while let Some(offset) = out[at..].windows(from.len()).position(|run| run == from) {
+    out[at + offset..at + offset + from.len()].copy_from_slice(to);
+    at += offset + from.len();
+    found += 1;
+  }
+  assert!(
+    found > 0,
+    "{} is not in the file",
+    String::from_utf8_lossy(from)
+  );
+  let mut at = 0;
+  while at < out.len() {
+    assert_eq!(&out[at..at + 4], b"OggS");
+    let segments = usize::from(out[at + 26]);
+    let body: usize = out[at + 27..at + 27 + segments]
+      .iter()
+      .map(|&lacing| usize::from(lacing))
+      .sum();
+    let end = at + 27 + segments + body;
+    out[at + 22..at + 26].fill(0);
+    let sum = support::checksum(&out[at..end]);
+    out[at + 22..at + 26].copy_from_slice(&sum.to_le_bytes());
+    at = end;
+  }
+  out
+}
+
+/// Every tag FFmpeg's reader hands over of stream `stream` of `path`, in
+/// its dictionary's order: a name stated twice twice.
+fn tags_read(tools: &Tools, path: &Path, stream: usize) -> Vec<(String, String)> {
+  let output = std::process::Command::new(&tools.ffprobe)
+    .args(["-v", "error", "-select_streams"])
+    .arg(stream.to_string())
+    .args([
+      "-show_entries",
+      "stream_tags",
+      "-of",
+      "default=noprint_wrappers=1",
+    ])
+    .arg(path)
+    .output()
+    .expect("ffprobe runs");
+  assert!(
+    output.status.success(),
+    "ffprobe failed on {}",
+    path.display()
+  );
+  String::from_utf8(output.stdout)
+    .expect("UTF-8")
+    .lines()
+    .filter_map(|line| line.strip_prefix("TAG:"))
+    .map(|tag| {
+      let (name, value) = tag.split_once('=').expect("a name and a value");
+      (name.to_owned(), value.to_owned())
+    })
+    .collect()
+}
+
+/// The chapters FFprobe reads of `probed`: each one's number, start in
+/// milliseconds and title, in FFmpeg's order.
+fn chapters_read(probed: &support::cli::Probed) -> Vec<(i64, i64, Option<String>)> {
+  probed
+    .chapters()
+    .iter()
+    .map(|chapter| {
+      assert_eq!(chapter["time_base"], "1/1000");
+      (
+        number(chapter.get("id")).expect("an id"),
+        number(chapter.get("start")).expect("a start"),
+        chapter["tags"]["title"].as_str().map(str::to_owned),
+      )
+    })
+    .collect()
 }
 
 /// The streams of `bytes` by the reader of RFC 3533, in the order of the
@@ -2766,18 +2868,23 @@ fn metadata_and_chapters_read_back() {
   }
 }
 
-/// **A field that names a stated chapter is refused, and a NUL is read as
-/// FFmpeg reads it**: a field FFmpeg's reader takes for the start or the
-/// title of a chapter the chapters state is refused by name at open,
-/// nothing written; a chapter field of another number is the caller's,
-/// and FFprobe reads it as a chapter beside the stated ones; a value
-/// that holds a NUL is written whole, which the `ogg` crate reads, and
-/// FFprobe reads up to the NUL — of a field, and of a chapter's title —
-/// and the report says so ([`Uncarried::CommentNul`]).
+/// **A chapter field is refused where FFmpeg's reader would drop a
+/// definition, and read as a field or a chapter where it keeps both; a
+/// NUL is read as FFmpeg reads it**: a start field of a stated chapter at
+/// another time — the review's case — is refused by name at open, nothing
+/// written, and the file it would be, made by rewriting another chapter's
+/// field, reads one chapter, the stated one. A start field of a value
+/// `sscanf` does not read, and a title field before its chapter, are
+/// fields to FFprobe, beside the stated chapter; a start field of the
+/// stated time, and a chapter field of another number, are chapters. A
+/// value that holds a NUL is written whole, which the `ogg` crate reads,
+/// and FFprobe reads up to the NUL — of a field, and of a chapter's title
+/// — and the report says so ([`Uncarried::CommentNul`]).
 #[test]
 #[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
-fn a_chapter_stated_twice_is_refused_and_a_nul_is_read_as_ffmpeg_reads_it() {
-  let law = "a_chapter_stated_twice_is_refused_and_a_nul_is_read_as_ffmpeg_reads_it";
+fn a_chapter_field_is_refused_where_ffmpeg_drops_one_and_a_nul_is_read_as_ffmpeg_reads_it() {
+  let law =
+    "a_chapter_field_is_refused_where_ffmpeg_drops_one_and_a_nul_is_read_as_ffmpeg_reads_it";
   let Some(tools) = tools(law) else { return };
   if !tools.encodes(law, &["libopus"]) {
     return;
@@ -2789,73 +2896,397 @@ fn a_chapter_stated_twice_is_refused_and_a_nul_is_read_as_ffmpeg_reads_it() {
   ];
   let open = |fields: &[(&str, &str)]| {
     let comment = Comment::new().with_fields(fields).with_chapters(&chapters);
-    let tracks =
-      [Track::new(Serial::new(serial(0)), codec(&encoded.streams[0])).with_comment(comment)];
-    let mut out = Vec::new();
-    Muxer::open(&tracks, Options::default()).map(|mut muxer| {
-      let mut pages = muxer.headers().expect("header pages");
-      while let Some(page) = pages.next() {
-        out.extend_from_slice(page.header());
-      }
-    })
+    mux_commented(&encoded, &[comment], Options::default(), true)
   };
-  // The review's case: a raw start of chapter 1 beside the stated one.
-  for name in ["chapter001", "CHAPTER001NAME", "Chapter1Name"] {
-    assert!(
-      matches!(
-        open(&[("TITLE", "t"), (name, "00:00:10.000")]),
-        Err(MuxOpenError::Comment {
-          track: 0,
-          refusal: oggoat::comment::CommentRefusal::ChapterField {
-            index: 1,
-            number: 1
-          }
-        })
-      ),
+  let path = encoded.dir.path().join("oggoat.ogg");
+  // The review's case: a start of chapter 1 beside the stated one.
+  for name in ["chapter001", "CHAPTER01", "Chapter 1"] {
+    assert_eq!(
+      open(&[("TITLE", "t"), (name, "00:00:10.000")]).map(|_| ()),
+      Err(MuxOpenError::Comment {
+        track: 0,
+        refusal: CommentRefusal::ChapterConflict {
+          number: 1,
+          at: CommentAt::Field(1),
+          kept: CommentAt::Chapter(0),
+        }
+      }),
       "{name}"
     );
   }
+  // The file it would be: the field written of chapter 2, a chapter of
+  // its own, and made chapter 1's. FFmpeg keeps the stated chapter, and
+  // drops the field's start.
+  let (apart, _) = open(&[("TITLE", "t"), ("chapter002", "00:00:10.000")]).expect("a table");
+  std::fs::write(&path, &apart).expect("the file");
+  assert_eq!(
+    chapters_read(&tools.probe(&path)),
+    [
+      (2, 10_000, None),
+      (1, 0, Some("one".into())),
+      (3, 2000, Some("th".into()))
+    ]
+  );
+  std::fs::write(&path, rewritten(&apart, b"chapter002", b"chapter001")).expect("the file");
+  assert_eq!(
+    chapters_read(&tools.probe(&path)),
+    [(1, 0, Some("one".into())), (3, 2000, Some("th".into()))]
+  );
+
   let fields = [
     ("TITLE", "a\0b"),
     ("CHAPTER002", "00:00:01.000"),
     ("CHAPTER002NAME", "two"),
+    // The review's false collision: no start to `sscanf`.
+    ("CHAPTER001", "not a timestamp"),
+    // A title before its chapter is defined.
+    ("CHAPTER001NAME", "00:00:10.000"),
+    ("Chapter3Name", "a title before its chapter"),
+    // The stated chapter's start, again.
+    ("chapter003", "00:00:02.000"),
   ];
-  let comment = Comment::new().with_fields(&fields).with_chapters(&chapters);
-  let (ours, report) = mux_reported(&encoded, comment, Options::default(), true);
+  let (ours, report) = open(&fields).expect("a table");
   assert_eq!(report.uncarried(), [Uncarried::CommentNul { track: 0 }]);
-  let path = encoded.dir.path().join("oggoat.ogg");
   std::fs::write(&path, &ours).expect("the file");
   libraries_play(&tools, &path, &encoder_spans(&encoded), "a NUL");
   let probed = tools.probe(&path);
   assert_eq!(probed.complaints, "");
-  assert_eq!(probed.tag("TITLE"), Some("a"), "FFmpeg reads up to the NUL");
-  let read: Vec<(i64, i64, Option<&str>)> = probed
-    .chapters()
-    .iter()
-    .map(|chapter| {
-      (
-        number(chapter.get("id")).expect("an id"),
-        number(chapter.get("start")).expect("a start"),
-        chapter["tags"]["title"].as_str(),
-      )
-    })
-    .collect();
-  // FFmpeg lists the chapters in the order the comment names them: the
+  assert_eq!(
+    tags_read(&tools, &path, 0),
+    [
+      ("TITLE", "a"),
+      ("CHAPTER001", "not a timestamp"),
+      ("CHAPTER001NAME", "00:00:10.000"),
+      ("Chapter3Name", "a title before its chapter"),
+    ]
+    .map(|(name, value)| (name.to_owned(), value.to_owned())),
+    "FFmpeg reads up to the NUL"
+  );
+  // FFmpeg lists the chapters in the order the comment defines them: the
   // caller's fields come before the chapters stated.
   assert_eq!(
-    read,
+    chapters_read(&probed),
     [
-      (2, 1000, Some("two")),
-      (1, 0, Some("one")),
-      (3, 2000, Some("th"))
+      (2, 1000, Some("two".into())),
+      (3, 2000, Some("th".into())),
+      (1, 0, Some("one".into())),
     ]
   );
   // Every byte is on the page.
   let streams = read_back(&ours);
   let header = &streams[0].packets[1].data;
-  for needle in [&b"TITLE=a\0b"[..], b"CHAPTER003NAME=th\0ree"] {
+  for needle in [
+    &b"TITLE=a\0b"[..],
+    b"CHAPTER003NAME=th\0ree",
+    b"CHAPTER001=not a timestamp",
+  ] {
     assert!(header.windows(needle.len()).any(|bytes| bytes == needle));
   }
+}
+
+/// **The chapters of every track read back as one table, or are refused
+/// by name**: FFmpeg's reader keeps one chapter of a number for the whole
+/// file, from the comments in the order of their header pages — a Theora
+/// track's first, wherever it is in the table. Libopus's track first and
+/// libtheora's after it, each with a chapter 1 of another start — the
+/// review's case — are refused, the definition FFmpeg keeps named: the
+/// Opus track's, read last. The file it would be, made by rewriting the
+/// Theora track's chapter 2 as 1, reads that one chapter alone. A title
+/// field of the Opus track titles the Theora track's chapter, and is
+/// refused; read before the chapter, as a field of the Theora track, it
+/// is a field, and taken. The same chapter in both reads once, as stated.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn the_chapters_of_every_track_read_back_as_one_table_or_are_refused() {
+  let law = "the_chapters_of_every_track_read_back_as_one_table_or_are_refused";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["libopus", "libtheora"]) {
+    return;
+  }
+  let encoded = tools.encode(
+    &[SOUND, PICTURES_25],
+    &["-c:a", "libopus", "-c:v", "libtheora"],
+  );
+  assert_eq!(encoded.streams[1].codec, "theora");
+  let path = encoded.dir.path().join("oggoat.ogg");
+  let probe = |bytes: &[u8]| {
+    std::fs::write(&path, bytes).expect("the file");
+    let probed = tools.probe(&path);
+    assert_eq!(probed.complaints, "");
+    probed
+  };
+  let open = |opus: Comment<'_>, theora: Comment<'_>| {
+    mux_commented(&encoded, &[opus, theora], Options::default(), true)
+  };
+  let chapters = |chapters| Comment::new().with_chapters(chapters);
+  let fields = |fields| Comment::new().with_fields(fields);
+  let first = [Chapter::new(1, 0).with_title("first")];
+  let second = [Chapter::new(1, 5).with_title("second")];
+  let other = [Chapter::new(2, 5).with_title("second")];
+  let titled = |title: &str| Some(title.to_owned());
+
+  assert_eq!(
+    open(chapters(&first), chapters(&second)).map(|_| ()),
+    Err(MuxOpenError::ChapterConflict {
+      number: 1,
+      track: 1,
+      at: CommentAt::Chapter(0),
+      kept_track: 0,
+      kept: CommentAt::Chapter(0),
+    })
+  );
+  let (apart, report) = open(chapters(&first), chapters(&other)).expect("a table");
+  assert!(
+    !report
+      .uncarried()
+      .iter()
+      .any(|entry| matches!(entry, Uncarried::CommentField { .. }))
+  );
+  assert_eq!(
+    chapters_read(&probe(&apart)),
+    [(2, 5, titled("second")), (1, 0, titled("first"))]
+  );
+  let one = rewritten(&apart, b"CHAPTER002", b"CHAPTER001");
+  assert_eq!(chapters_read(&probe(&one)), [(1, 0, titled("first"))]);
+
+  // A title field of the track read later.
+  let title = [("CHAPTER001NAME", "premier")];
+  assert_eq!(
+    open(fields(&title), chapters(&first)).map(|_| ()),
+    Err(MuxOpenError::ChapterConflict {
+      number: 1,
+      track: 1,
+      at: CommentAt::Chapter(0),
+      kept_track: 0,
+      kept: CommentAt::Field(0),
+    })
+  );
+  let two = [("CHAPTER002NAME", "premier")];
+  let (apart, _) = open(fields(&two), chapters(&first)).expect("a table");
+  let probed = probe(&apart);
+  assert_eq!(chapters_read(&probed), [(1, 0, titled("first"))]);
+  assert_eq!(probed.tag("CHAPTER002NAME"), Some("premier"));
+  let probed = probe(&rewritten(&apart, b"CHAPTER002NAME", b"CHAPTER001NAME"));
+  assert_eq!(chapters_read(&probed), [(1, 0, titled("premier"))]);
+  assert_eq!(probed.tag("CHAPTER001NAME"), None);
+  // Read before the chapter, the field is the Theora track's own.
+  let (ours, _) = open(chapters(&first), fields(&title)).expect("a table");
+  let probed = probe(&ours);
+  assert_eq!(chapters_read(&probed), [(1, 0, titled("first"))]);
+  assert_eq!(probed.tag("CHAPTER001NAME"), Some("premier"));
+
+  // The same chapter twice.
+  let (ours, _) = open(chapters(&first), chapters(&first)).expect("a table");
+  assert_eq!(chapters_read(&probe(&ours)), [(1, 0, titled("first"))]);
+  libraries_play(&tools, &path, &encoder_spans(&encoded), "one chapter twice");
+}
+
+/// Base64, padded.
+fn base64(bytes: &[u8]) -> String {
+  const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let mut text = String::new();
+  for group in bytes.chunks(3) {
+    let bits = group.iter().enumerate().fold(0u32, |bits, (nth, &byte)| {
+      bits | u32::from(byte) << (16 - 8 * nth)
+    });
+    for nth in 0..4 {
+      text.push(if nth <= group.len() {
+        char::from(ALPHABET[(bits >> (18 - 6 * nth) & 63) as usize])
+      } else {
+        '='
+      });
+    }
+  }
+  text
+}
+
+/// A FLAC picture block: its type, MIME type, description, width and
+/// height — a depth of 24 bits, no palette — and data.
+fn picture_block(
+  kind: u32,
+  mime: &str,
+  description: &str,
+  (width, height): (u32, u32),
+  data: &[u8],
+) -> Vec<u8> {
+  let mut block = kind.to_be_bytes().to_vec();
+  for text in [mime, description] {
+    block.extend_from_slice(&(text.len() as u32).to_be_bytes());
+    block.extend_from_slice(text.as_bytes());
+  }
+  for word in [width, height, 24, 0, data.len() as u32] {
+    block.extend_from_slice(&word.to_be_bytes());
+  }
+  block.extend_from_slice(data);
+  block
+}
+
+/// A picture of FFmpeg's encoding: a BMP of two by two pixels.
+fn bmp(tools: &Tools) -> Vec<u8> {
+  let output = std::process::Command::new(&tools.ffmpeg)
+    .args(["-v", "error", "-f", "lavfi", "-i", "color=c=red:size=2x2"])
+    .args(["-frames:v", "1", "-c:v", "bmp", "-f", "image2pipe", "-"])
+    .output()
+    .expect("ffmpeg runs");
+  assert!(output.status.success() && output.stdout.starts_with(b"BM"));
+  output.stdout
+}
+
+/// **What FFmpeg's reader does not keep of a field is reported by its
+/// place**, and the field is written whole: libopus's stream with a
+/// comment of two fields of a name in two cases, an empty one, a value of
+/// a `;`, two names FFmpeg makes one, a picture that is no base64 block,
+/// a BMP cover of FFmpeg's, a picture of a type past 20, and an empty chapter title.
+/// FFmpeg's reader hands over the two first as one joined with `;` — as
+/// it does the field of the `;` — and the renamed two under one name;
+/// passes the empty value over, and the empty title; drops the broken
+/// picture; and reads the last picture's type as "Other". The report
+/// names each ([`Uncarried::CommentField`]), and nothing else. The cover
+/// reads back whole, its type and description too. The control, a comment
+/// of nothing FFmpeg drops, reports nothing, and reads field by field.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn what_ffmpegs_reader_does_not_keep_of_a_field_is_reported() {
+  let law = "what_ffmpegs_reader_does_not_keep_of_a_field_is_reported";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["libopus"]) {
+    return;
+  }
+  let encoded = tools.encode(&[SOUND], &["-c:a", "libopus"]);
+  let path = encoded.dir.path().join("oggoat.ogg");
+  let bmp = bmp(&tools);
+  let cover = base64(&picture_block(3, "image/bmp", "the cover", (2, 2), &bmp));
+  let other = base64(&picture_block(21, "image/bmp", "", (2, 2), &bmp));
+  let fields = [
+    ("TITLE", "a"),
+    ("title", "b"),
+    ("EMPTY", ""),
+    ("ARTIST", "a;b"),
+    ("ALBUMARTIST", "x"),
+    ("album_artist", "y"),
+    ("METADATA_BLOCK_PICTURE", "invalid"),
+    ("METADATA_BLOCK_PICTURE", cover.as_str()),
+    ("metadata_block_picture", other.as_str()),
+    ("DATE", "2026-12-11"),
+    ("GENRE", "kept"),
+  ];
+  let chapters = [Chapter::new(0, 0).with_title("")];
+  let comment = Comment::new().with_fields(&fields).with_chapters(&chapters);
+  let (ours, report) = mux_reported(&encoded, comment, Options::default(), true);
+  let lost = |at, loss| Uncarried::CommentField { track: 0, at, loss };
+  let field = CommentAt::Field;
+  assert_eq!(
+    report.uncarried(),
+    [
+      lost(field(0), CommentLoss::Merged { with: 1 }),
+      lost(field(1), CommentLoss::Merged { with: 0 }),
+      lost(field(2), CommentLoss::Empty),
+      lost(field(3), CommentLoss::Semicolon),
+      lost(field(4), CommentLoss::Merged { with: 5 }),
+      lost(field(5), CommentLoss::Merged { with: 4 }),
+      lost(field(6), CommentLoss::Picture),
+      lost(field(8), CommentLoss::Picture),
+      lost(CommentAt::Chapter(0), CommentLoss::Empty),
+    ]
+  );
+  // Every field is on the page, whole, in its order.
+  let streams = read_back(&ours);
+  let header = &streams[0].packets[1].data;
+  let mut at = 0;
+  for (name, value) in fields {
+    let needle = [name.as_bytes(), b"=", value.as_bytes()].concat();
+    let found = header[at..]
+      .windows(needle.len())
+      .position(|bytes| bytes == needle)
+      .unwrap_or_else(|| panic!("{name}={value}"));
+    at += found + needle.len();
+  }
+  assert!(header.windows(15).any(|bytes| bytes == b"CHAPTER000NAME="));
+  std::fs::write(&path, &ours).expect("the file");
+  libraries_play(&tools, &path, &encoder_spans(&encoded), "fields lost");
+  // What FFmpeg's reader hands over of them.
+  let pairs = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+    pairs
+      .iter()
+      .map(|&(name, value)| (name.to_owned(), value.to_owned()))
+      .collect()
+  };
+  assert_eq!(
+    tags_read(&tools, &path, 0),
+    pairs(&[
+      ("title", "a;b"),
+      ("ARTIST", "a;b"),
+      ("album_artist", "x"),
+      ("album_artist", "y"),
+      ("DATE", "2026-12-11"),
+      ("GENRE", "kept"),
+    ])
+  );
+  let probed = tools.probe(&path);
+  assert!(
+    probed
+      .complaints
+      .contains("Attached picture metadata block too short")
+      && probed.complaints.contains("Invalid picture type: 21"),
+    "{}",
+    probed.complaints
+  );
+  assert_eq!(chapters_read(&probed), [(0, 0, None)]);
+  let pictures: Vec<_> = probed.streams()[1..]
+    .iter()
+    .map(|stream| {
+      assert_eq!(stream["disposition"]["attached_pic"], 1);
+      (
+        stream["codec_name"].as_str(),
+        number(stream.get("width")),
+        number(stream.get("height")),
+        stream["tags"]["comment"].as_str(),
+        stream["tags"]["title"].as_str(),
+      )
+    })
+    .collect();
+  assert_eq!(
+    pictures,
+    [
+      (
+        Some("bmp"),
+        Some(2),
+        Some(2),
+        Some("Cover (front)"),
+        Some("the cover")
+      ),
+      (Some("bmp"), Some(2), Some(2), Some("Other"), None),
+    ]
+  );
+  assert_eq!(probed.packets_of(1)[0].data, bmp);
+
+  // The control: nothing FFmpeg's reader drops.
+  let fields = [
+    ("TITLE", "t"),
+    ("ARTIST", "a"),
+    ("ALBUMARTIST", "b"),
+    ("METADATA_BLOCK_PICTURE", cover.as_str()),
+    ("DESCRIPTION", "d"),
+  ];
+  let chapters = [Chapter::new(0, 0).with_title("zero")];
+  let comment = Comment::new().with_fields(&fields).with_chapters(&chapters);
+  let (ours, report) = mux_reported(&encoded, comment, Options::default(), true);
+  assert_eq!(report.uncarried(), []);
+  std::fs::write(&path, &ours).expect("the file");
+  assert_eq!(
+    tags_read(&tools, &path, 0),
+    pairs(&[
+      ("TITLE", "t"),
+      ("ARTIST", "a"),
+      ("album_artist", "b"),
+      ("comment", "d"),
+    ])
+  );
+  let probed = tools.probe(&path);
+  assert_eq!(probed.complaints, "");
+  assert_eq!(chapters_read(&probed), [(0, 0, Some("zero".into()))]);
+  assert_eq!(probed.streams().len(), 2);
+  assert_eq!(probed.packets_of(1)[0].data, bmp);
 }
 
 /// **The page rules a caller sets change the pages, and no packet**: with

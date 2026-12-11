@@ -26,15 +26,26 @@
 //! field of a chapter — `CHAPTERnnnURL` — is written as a field like any
 //! other ([`Comment::with_fields`]).
 //!
-//! A field of the caller's that FFmpeg's reader takes for the start or
-//! the title of a chapter the chapters number is refused by name
-//! ([`CommentRefusal::ChapterField`]): the two would name one chapter,
-//! and the reader keeps one of them. It takes a name for a chapter's as
-//! `ogm_chapter` does (`oggparsevorbis.c` 43–72): `CHAPTER` in any case,
-//! a number of three characters at most, and the name ten bytes at most
-//! — the start — or ending in `NAME` — the title. A chapter field of a
-//! number the chapters do not state is the caller's, and FFmpeg reads it
-//! as a chapter beside them.
+//! A field of the caller's can define a chapter too. FFmpeg's reader
+//! takes one as `ogm_chapter` does (`oggparsevorbis.c` 43–72): a name of
+//! `CHAPTER` in any case, then a number of three characters at most, as
+//! `sscanf("%03d")` reads it — so from -99 to 999 — and then either
+//! nothing more, ten bytes in all, with a value `sscanf` reads all of
+//! `%02d:%02d:%02d.%03d` from, which is the chapter's start, or `NAME`
+//! in any case, which is its title, where the chapter is defined by then.
+//! A field of either name that misses the rest — a start of another
+//! value, a title before its chapter — is a field like any other. A
+//! start defines the chapter afresh: it keeps no title before it. The
+//! reader reads the comments of every stream of the file into one table
+//! of chapters, one of each number, in the order of their header pages.
+//!
+//! So two definitions of one chapter — the comment's own and a field, two
+//! fields, or, among the comments of a file, two streams' — are kept
+//! where the reader ends with what each states: the same start, and the
+//! same title or none. Where it ends otherwise it keeps one and drops the
+//! other, and the comment is refused by name
+//! ([`CommentRefusal::ChapterConflict`]; a muxer judges every track's
+//! comment together, `mux::MuxOpenError::ChapterConflict`).
 //!
 //! A value is written as it is stated, every byte: a NUL among them as
 //! well, which the specification allows of UTF-8. FFmpeg's reader keeps
@@ -44,6 +55,38 @@
 //! it whole. A muxer reports a track whose comment holds one
 //! (`mux::Uncarried::CommentNul`). The vendor string FFmpeg's reader
 //! passes over.
+//!
+//! # What FFmpeg's reader keeps of a field
+//!
+//! FFmpeg's reader makes a stream's fields a dictionary, and keeps of a
+//! field less than its bytes where ([`CommentLoss`]; a muxer reports each
+//! by its place, `mux::Uncarried::CommentField`):
+//!
+//! - **its value is empty**: the reader passes it over — a chapter's
+//!   title of no byte as well ([`CommentLoss::Empty`]);
+//! - **its name is another field's**, in any case, or one the reader
+//!   renames to the other's (`ALBUMARTIST` to `album_artist`,
+//!   `TRACKNUMBER` to `track`, `DISCNUMBER` to `disc`, `DISCSUBTITLE` to
+//!   `disc_subtitle`, `DESCRIPTION` to `comment`;
+//!   `ff_vorbiscomment_metadata_conv`, `vorbiscomment.c` 34–42): it joins
+//!   their values with `;` under one name, or lists them under one name,
+//!   and keeps one of two the same (`ff_metadata_conv`, `metadata.c`) —
+//!   the fields are no longer told apart ([`CommentLoss::Merged`]);
+//! - **its value holds a `;`**, which the reader joins values with: the
+//!   field reads as two would ([`CommentLoss::Semicolon`]);
+//! - **it is a picture the reader does not read as written**: a
+//!   `METADATA_BLOCK_PICTURE` field, in any case, is no field to the
+//!   reader but a picture, the base64 of a FLAC picture block
+//!   (`ff_flac_parse_picture`, `flac_picture.c`). It drops one that is not
+//!   base64 to its padding, or not a whole block with a MIME type it
+//!   knows and data; it reads a type past 20 as 0, and a description up
+//!   to a NUL ([`CommentLoss::Picture`]). Of a picture it keeps the type,
+//!   the description, the width, the height and the data; the MIME type
+//!   chooses its decoder, and the depth and the count of colours it has
+//!   no place for, of any picture.
+//!
+//! A field the reader takes for a chapter's is read as the chapter, and
+//! not as a field.
 //!
 //! # Encoding
 //!
@@ -146,15 +189,18 @@ pub enum CommentRefusal {
     /// Its start, in milliseconds.
     start_ms: u64,
   },
-  /// A field's name is one FFmpeg's reader takes for the start or the
-  /// title of a chapter the chapters state (see [the module](self), on
-  /// chapters): the two would name one chapter.
-  #[error("field {index}'s name is chapter {number}'s, which a chapter states")]
-  ChapterField {
-    /// The field's place in the list.
-    index: usize,
-    /// The chapter's number.
-    number: u16,
+  /// The comment defines a chapter twice, and FFmpeg's reader, which
+  /// keeps one chapter of a number, ends with what one definition states
+  /// and not the other: another start, or another title (see [the
+  /// module](self), on chapters).
+  #[error("chapter {number} as {at} defines it is not as {kept} does, which FFmpeg's reader keeps")]
+  ChapterConflict {
+    /// The chapter's number, as FFmpeg's reader reads it: -99 to 999.
+    number: i16,
+    /// The definition the reader does not keep.
+    at: CommentAt,
+    /// The definition it keeps, where the other's start or title is not.
+    kept: CommentAt,
   },
   /// The buffer is shorter than the comment.
   #[error("the comment is {needed} bytes, the buffer {bytes}")]
@@ -164,6 +210,50 @@ pub enum CommentRefusal {
     /// The buffer's bytes.
     bytes: usize,
   },
+}
+
+/// A place in a comment: one of its fields, or one of its chapters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommentAt {
+  /// The field at this place in [`Comment::fields`].
+  Field(usize),
+  /// The chapter at this place in [`Comment::chapters`]: its start, or
+  /// its title.
+  Chapter(usize),
+}
+
+impl core::fmt::Display for CommentAt {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    match self {
+      Self::Field(index) => write!(f, "field {index}"),
+      Self::Chapter(index) => write!(f, "chapter {index} of the list"),
+    }
+  }
+}
+
+/// What FFmpeg's reader does not keep of a field as it is written (see
+/// [the module](self#what-ffmpegs-reader-keeps-of-a-field)). The field is
+/// written whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CommentLoss {
+  /// The value is empty, and the reader passes the field over: a field's,
+  /// or a chapter's title.
+  Empty,
+  /// The reader reads the field under one name with the field at `with`
+  /// — the same name in another case, or one it renames to the other's —
+  /// and joins their values, or lists them under that name: the two are
+  /// no longer told apart.
+  Merged {
+    /// The first other field of that name, by its place in the list.
+    with: usize,
+  },
+  /// The value holds a `;`, which the reader joins merged values with:
+  /// the field reads as two would.
+  Semicolon,
+  /// A `METADATA_BLOCK_PICTURE` the reader drops, or reads another type
+  /// or a shorter description of.
+  Picture,
 }
 
 /// A comment: the vendor string, the fields, and the chapters.
@@ -285,23 +375,159 @@ impl<'a> Comment<'a> {
         count.add(1);
       }
     }
-    // The chapters are in order, each number once: a field's is looked
-    // up among them.
-    for (index, (name, _)) in self.fields.iter().enumerate() {
-      if let Some(number) = chapter_of(name)
-        && self
-          .chapters
-          .binary_search_by_key(&number, |chapter| i32::from(chapter.number))
-          .is_ok()
-      {
-        return Err(CommentRefusal::ChapterField {
-          index,
-          number: number as u16,
-        });
-      }
+    // The chapters are in order, each number once: the definitions of
+    // each are judged as the reader takes them.
+    if let Some(conflict) = conflict(core::iter::once((0, self))) {
+      return Err(CommentRefusal::ChapterConflict {
+        number: conflict.number,
+        at: conflict.at.1,
+        kept: conflict.kept.1,
+      });
     }
     length(count.get()?)?;
     len.get()
+  }
+
+  /// Every definition of a chapter the comment makes, in the order
+  /// FFmpeg's reader takes them — of chapter `only` alone, where it is
+  /// stated — each with the chapter's number and its place. Of a comment
+  /// whose chapters are in order ([`Self::encoded_len`]).
+  fn definitions(&self, only: Option<i16>, mut each: impl FnMut(i16, CommentAt, Definition<'a>)) {
+    for (index, &(name, value)) in self.fields.iter().enumerate() {
+      // A field of no value the reader passes over.
+      if value.is_empty() {
+        continue;
+      }
+      let Some((number, part)) = chapter_field(name) else {
+        continue;
+      };
+      if only.is_some_and(|only| only != number) {
+        continue;
+      }
+      let value = as_read(value);
+      let definition = match part {
+        Part::Start => match timestamp(value) {
+          Some(ms) => Definition::Start(ms),
+          None => continue,
+        },
+        Part::Title => Definition::Title(value),
+      };
+      each(number, CommentAt::Field(index), definition);
+    }
+    let chapters = match only {
+      None => 0..self.chapters.len(),
+      Some(only) => u16::try_from(only)
+        .ok()
+        .and_then(|only| {
+          self
+            .chapters
+            .binary_search_by_key(&only, |chapter| chapter.number)
+            .ok()
+        })
+        .map_or(0..0, |index| index..index + 1),
+    };
+    for index in chapters {
+      let chapter = &self.chapters[index];
+      // A title of no byte is a field of no value, which the reader
+      // passes over.
+      let title = chapter.title.filter(|title| !title.is_empty()).map(as_read);
+      // Below 1000, and a hundred hours.
+      each(
+        chapter.number as i16,
+        CommentAt::Chapter(index),
+        Definition::Chapter(chapter.start_ms as i64, title),
+      );
+    }
+  }
+
+  /// Whether the comment defines chapter `number` — a start of it, which
+  /// a title field after it names.
+  #[cfg(feature = "alloc")]
+  fn defines(&self, number: i16) -> bool {
+    let mut defines = false;
+    self.definitions(Some(number), |_, _, definition| {
+      defines |= !matches!(definition, Definition::Title(_));
+    });
+    defines
+  }
+
+  /// Whether FFmpeg's reader keeps field `index` as a field of the
+  /// stream: a field of a value, not a picture, and not one it takes for
+  /// a chapter's start or title — a title where a comment of `earlier`,
+  /// which it reads before this one, or a field before it here defines
+  /// the chapter.
+  #[cfg(feature = "alloc")]
+  fn keeps_field<'t>(
+    &self,
+    index: usize,
+    mut earlier: impl Iterator<Item = &'t Comment<'a>>,
+  ) -> bool
+  where
+    'a: 't,
+  {
+    let (name, value) = self.fields[index];
+    if value.is_empty() || name.eq_ignore_ascii_case(PICTURE) {
+      return false;
+    }
+    match chapter_field(name) {
+      None => true,
+      Some((_, Part::Start)) => timestamp(as_read(value)).is_none(),
+      Some((number, Part::Title)) => {
+        let before = Comment {
+          fields: &self.fields[..index],
+          chapters: &[],
+          ..*self
+        };
+        !(before.defines(number) || earlier.any(|comment| comment.defines(number)))
+      }
+    }
+  }
+
+  /// Every place of the comment FFmpeg's reader does not keep as it is
+  /// written, and what it loses there (see [the
+  /// module](self#what-ffmpegs-reader-keeps-of-a-field)): a field's, in
+  /// the order of the fields, then a chapter title's. `earlier` are the
+  /// comments the reader reads before this one, whose chapters a title
+  /// field here can name. Of a comment judged ([`Self::encoded_len`]).
+  ///
+  /// The fields are compared with each other, as the reader's dictionary
+  /// compares them as it reads them: the work grows with the square of
+  /// their count, as the reader's does.
+  #[cfg(feature = "alloc")]
+  pub(crate) fn losses<'t>(
+    &self,
+    earlier: impl Iterator<Item = &'t Comment<'a>> + Clone,
+    mut each: impl FnMut(CommentAt, CommentLoss),
+  ) where
+    'a: 't,
+  {
+    for (index, &(name, value)) in self.fields.iter().enumerate() {
+      let at = CommentAt::Field(index);
+      if value.is_empty() {
+        each(at, CommentLoss::Empty);
+      } else if name.eq_ignore_ascii_case(PICTURE) {
+        if !picture_reads(value.as_bytes()) {
+          each(at, CommentLoss::Picture);
+        }
+      } else if self.keeps_field(index, earlier.clone()) {
+        if as_read(value).contains(&b';') {
+          each(at, CommentLoss::Semicolon);
+        }
+        let name = reader_name(name);
+        if let Some(with) = (0..self.fields.len()).find(|&other| {
+          other != index
+            && reader_name(self.fields[other].0).eq_ignore_ascii_case(name)
+            && self.keeps_field(other, earlier.clone())
+        }) {
+          each(at, CommentLoss::Merged { with });
+        }
+      }
+    }
+    for (index, chapter) in self.chapters.iter().enumerate() {
+      if chapter.title == Some("") {
+        each(CommentAt::Chapter(index), CommentLoss::Empty);
+      }
+    }
   }
 
   /// Writes the comment into the front of `out`, and answers the bytes
@@ -400,40 +626,410 @@ fn chapter_name(number: u16) -> [u8; 10] {
   name
 }
 
-/// The number of the chapter FFmpeg's reader takes a field named `name`
-/// for — its start, or its title — or `None` where it takes the field for
-/// one of its own (`ogm_chapter`, `oggparsevorbis.c` 43–72 in FFmpeg
-/// 9.0.1): `CHAPTER` in any case and nine bytes at least, then what
-/// `sscanf("%03d")` reads — spaces passed over, a sign and digits, three
-/// characters at most — and then a name of ten bytes at most, or one that
-/// ends in `NAME` in any case.
-fn chapter_of(name: &str) -> Option<i32> {
+/// What a field defines of a chapter, as FFmpeg's reader reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+  /// Its start: the field `CHAPTERnnn`.
+  Start,
+  /// Its title: the field `CHAPTERnnnNAME`.
+  Title,
+}
+
+/// A definition of a chapter, as FFmpeg's reader takes it from a comment.
+#[derive(Debug, Clone, Copy)]
+enum Definition<'a> {
+  /// A field of its start: the chapter begins this many milliseconds in,
+  /// and has no title.
+  Start(i64),
+  /// A field of its title, as read: it titles the chapter where it is
+  /// defined by then.
+  Title(&'a [u8]),
+  /// A chapter of the comment's own: its start, and its title as read,
+  /// which a title of no byte is not.
+  Chapter(i64, Option<&'a [u8]>),
+}
+
+/// Two definitions of a chapter the reader does not both keep, each by
+/// the place of its comment in a table and its place in the comment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Conflict {
+  /// The chapter's number.
+  pub(crate) number: i16,
+  /// The definition the reader does not keep.
+  pub(crate) at: (usize, CommentAt),
+  /// The definition it keeps, where the other's start or title is not.
+  pub(crate) kept: (usize, CommentAt),
+}
+
+/// The first chapter of `table` — comments, in the order FFmpeg's reader
+/// reads them, each with its place — two definitions of which the reader
+/// does not both keep, by its number; or `None`, where it keeps what
+/// every definition states. Of comments judged ([`Comment::encoded_len`]).
+///
+/// The reader keeps a chapter of each number: the last start of it
+/// defines it, and the last title after that start titles it. A start of
+/// another time, or a title other than the one it ends with — the
+/// comment's own chapter's, or a field's after a start — is not kept. A
+/// chapter defined once is kept as it is, so only a number defined twice
+/// is looked into.
+pub(crate) fn conflict<'t, 'a: 't>(
+  table: impl Iterator<Item = (usize, &'t Comment<'a>)> + Clone,
+) -> Option<Conflict> {
+  let (mut once, mut twice) = (Numbers::default(), Numbers::default());
+  for (_, comment) in table.clone() {
+    comment.definitions(None, |number, _, _| {
+      if !once.insert(number) {
+        twice.insert(number);
+      }
+    });
+  }
+  twice
+    .iter()
+    .find_map(|number| conflict_of(table.clone(), number))
+}
+
+/// What the reader keeps of a chapter: its start, and its title, each
+/// with the place of its definition.
+#[derive(Clone, Copy)]
+struct Kept<'a> {
+  start_ms: i64,
+  start: (usize, CommentAt),
+  title: Option<(&'a [u8], (usize, CommentAt))>,
+}
+
+impl Kept<'_> {
+  /// The definition the reader keeps the title of, or its lack.
+  fn titled(&self) -> (usize, CommentAt) {
+    self.title.map_or(self.start, |(_, at)| at)
+  }
+}
+
+/// The first definition of chapter `number` over `table` the reader does
+/// not keep ([`conflict`]).
+fn conflict_of<'t, 'a: 't>(
+  table: impl Iterator<Item = (usize, &'t Comment<'a>)> + Clone,
+  number: i16,
+) -> Option<Conflict> {
+  let mut kept: Option<Kept<'a>> = None;
+  for (place, comment) in table.clone() {
+    comment.definitions(Some(number), |_, at, definition| {
+      let at = (place, at);
+      match definition {
+        Definition::Start(start_ms) => {
+          kept = Some(Kept {
+            start_ms,
+            start: at,
+            title: None,
+          });
+        }
+        Definition::Chapter(start_ms, title) => {
+          kept = Some(Kept {
+            start_ms,
+            start: at,
+            title: title.map(|title| (title, at)),
+          });
+        }
+        Definition::Title(title) => {
+          if let Some(kept) = &mut kept {
+            kept.title = Some((title, at));
+          }
+        }
+      }
+    });
+  }
+  // Titles of a chapter never defined are fields of their own.
+  let kept = kept?;
+  let title = kept.title.map(|(title, _)| title);
+  let (mut defined, mut lost) = (false, None);
+  for (place, comment) in table {
+    comment.definitions(Some(number), |_, at, definition| {
+      let other = match definition {
+        _ if lost.is_some() => None,
+        Definition::Start(start_ms) => {
+          defined = true;
+          (start_ms != kept.start_ms).then_some(kept.start)
+        }
+        Definition::Chapter(start_ms, own) => {
+          defined = true;
+          if start_ms != kept.start_ms {
+            Some(kept.start)
+          } else {
+            (own != title).then(|| kept.titled())
+          }
+        }
+        // A title before any start is a field of its own.
+        Definition::Title(own) => (defined && Some(own) != title).then(|| kept.titled()),
+      };
+      if let Some(other) = other {
+        lost = Some(Conflict {
+          number,
+          at: (place, at),
+          kept: other,
+        });
+      }
+    });
+    if lost.is_some() {
+      break;
+    }
+  }
+  lost
+}
+
+/// A set of the numbers `sscanf("%03d")` reads: -99 to 999.
+#[derive(Default)]
+struct Numbers([u64; 18]);
+
+impl Numbers {
+  /// The least number.
+  const LEAST: i16 = -99;
+  /// The numbers.
+  const COUNT: usize = 1099;
+
+  /// Adds `number`, and answers whether it was not there.
+  fn insert(&mut self, number: i16) -> bool {
+    let at = (number - Self::LEAST) as usize;
+    let (word, bit) = (at / 64, 1u64 << (at % 64));
+    let new = self.0[word] & bit == 0;
+    self.0[word] |= bit;
+    new
+  }
+
+  /// The numbers, from the least.
+  fn iter(&self) -> impl Iterator<Item = i16> + '_ {
+    (0..Self::COUNT)
+      .filter(|at| self.0[at / 64] >> (at % 64) & 1 == 1)
+      .map(|at| at as i16 + Self::LEAST)
+  }
+}
+
+/// What a field named `name` defines of a chapter to FFmpeg's reader, and
+/// the chapter's number, or `None` where it is no chapter's
+/// (`ogm_chapter`, `oggparsevorbis.c` 43–72 in FFmpeg 9.0.1): `CHAPTER` in
+/// any case and nine bytes at least, then what `sscanf("%03d")` reads —
+/// spaces passed over, a sign and digits, three characters at most — and
+/// then a name of ten bytes at most, a start, or one that ends in `NAME`
+/// in any case, a title.
+fn chapter_field(name: &str) -> Option<(i16, Part)> {
   let name = name.as_bytes();
   if name.len() < 9 || !name[..7].eq_ignore_ascii_case(b"CHAPTER") {
     return None;
   }
-  let mut rest = &name[7..];
-  while let [b' ', tail @ ..] = rest {
-    rest = tail;
-  }
-  let width = &rest[..rest.len().min(3)];
-  let (sign, digits) = match width {
-    [b'-', digits @ ..] => (-1, digits),
-    [b'+', digits @ ..] => (1, digits),
-    digits => (1, digits),
-  };
-  let digits = &digits[..digits
-    .iter()
-    .take_while(|byte| byte.is_ascii_digit())
-    .count()];
-  if digits.is_empty() {
+  let number = Scan(&name[7..]).number(3)?;
+  let part = if name.len() <= 10 {
+    Part::Start
+  } else if name[name.len() - 4..].eq_ignore_ascii_case(b"NAME") {
+    Part::Title
+  } else {
     return None;
+  };
+  // Three characters: -99 to 999.
+  Some((number as i16, part))
+}
+
+/// The start FFmpeg's reader reads of a chapter's start field, in
+/// milliseconds: where `sscanf("%02d:%02d:%02d.%03d")` reads all four,
+/// their sum (`ogm_chapter`, `oggparsevorbis.c` 52–57).
+fn timestamp(value: &[u8]) -> Option<i64> {
+  let mut scan = Scan(value);
+  let hours = scan.number(2)?;
+  scan.literal(b':')?;
+  let minutes = scan.number(2)?;
+  scan.literal(b':')?;
+  let seconds = scan.number(2)?;
+  scan.literal(b'.')?;
+  let millis = scan.number(3)?;
+  Some(millis + 1000 * (seconds + 60 * (minutes + 60 * hours)))
+}
+
+/// Bytes read as `sscanf` reads them.
+struct Scan<'a>(&'a [u8]);
+
+impl Scan<'_> {
+  /// What `%0<width>d` reads: white space passed over, and then a sign
+  /// and digits, `width` characters at most, a digit at least.
+  fn number(&mut self, width: usize) -> Option<i64> {
+    while let [b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r', rest @ ..] = self.0 {
+      self.0 = rest;
+    }
+    let field = &self.0[..self.0.len().min(width)];
+    let (sign, digits) = match field {
+      [b'-', digits @ ..] => (-1, digits),
+      [b'+', digits @ ..] => (1, digits),
+      digits => (1, digits),
+    };
+    let count = digits
+      .iter()
+      .take_while(|byte| byte.is_ascii_digit())
+      .count();
+    if count == 0 {
+      return None;
+    }
+    let number = digits[..count]
+      .iter()
+      .fold(0i64, |number, digit| number * 10 + i64::from(digit - b'0'));
+    self.0 = &self.0[field.len() - digits.len() + count..];
+    Some(sign * number)
   }
-  let number = digits
+
+  /// What a character of the format other than a conversion reads: that
+  /// character, next.
+  fn literal(&mut self, byte: u8) -> Option<()> {
+    let [first, rest @ ..] = self.0 else {
+      return None;
+    };
+    (*first == byte).then(|| self.0 = rest)
+  }
+}
+
+/// A value as FFmpeg's reader keeps it: up to its first NUL.
+fn as_read(value: &str) -> &[u8] {
+  let bytes = value.as_bytes();
+  bytes
     .iter()
-    .fold(0i32, |number, digit| number * 10 + i32::from(digit - b'0'));
-  (name.len() <= 10 || name[name.len() - 4..].eq_ignore_ascii_case(b"NAME"))
-    .then_some(sign * number)
+    .position(|&byte| byte == 0)
+    .map_or(bytes, |nul| &bytes[..nul])
+}
+
+/// The name FFmpeg's reader gives a field, compared without regard to
+/// case: its own for a few (`ff_vorbiscomment_metadata_conv`,
+/// `vorbiscomment.c` 34–42), and the field's otherwise.
+#[cfg(feature = "alloc")]
+fn reader_name(name: &str) -> &str {
+  const RENAMED: [(&str, &str); 5] = [
+    ("ALBUMARTIST", "album_artist"),
+    ("TRACKNUMBER", "track"),
+    ("DISCNUMBER", "disc"),
+    ("DISCSUBTITLE", "disc_subtitle"),
+    ("DESCRIPTION", "comment"),
+  ];
+  RENAMED
+    .iter()
+    .find(|(native, _)| name.eq_ignore_ascii_case(native))
+    .map_or(name, |(_, generic)| generic)
+}
+
+/// The name of the field FFmpeg's reader takes a picture from, in any
+/// case.
+#[cfg(feature = "alloc")]
+const PICTURE: &str = "METADATA_BLOCK_PICTURE";
+
+/// The MIME types FFmpeg's reader takes a picture of (`ff_id3v2_mime_tags`,
+/// `id3v2.c` 136–148).
+#[cfg(feature = "alloc")]
+const PICTURE_TYPES: [&[u8]; 10] = [
+  b"image/gif",
+  b"image/jpeg",
+  b"image/jpg",
+  b"image/jxl",
+  b"image/png",
+  b"image/tiff",
+  b"image/bmp",
+  b"image/webp",
+  b"JPG",
+  b"PNG",
+];
+
+/// Whether FFmpeg's reader reads a picture field's value as it is
+/// written (`vorbis_parse_single_comment`, `oggparsevorbis.c` 113–131;
+/// `av_base64_decode`, `base64.c`; `ff_flac_parse_picture`,
+/// `flac_picture.c` 32–150): base64 to its padding, of a FLAC picture
+/// block — a type it names (20 at most), a MIME type it knows, a
+/// description of no NUL, a width and a height a signed 32 bits state,
+/// the depth and the colours, and data of a byte at least, which ends the
+/// block.
+#[cfg(feature = "alloc")]
+fn picture_reads(value: &[u8]) -> bool {
+  let Some(block) = Base64::new(value) else {
+    return false;
+  };
+  let word = |at: usize| -> Option<usize> {
+    let end = at.checked_add(4)?;
+    (end <= block.len()).then(|| {
+      u32::from_be_bytes([
+        block.byte(at),
+        block.byte(at + 1),
+        block.byte(at + 2),
+        block.byte(at + 3),
+      ]) as usize
+    })
+  };
+  let reads = || -> Option<bool> {
+    let kind = word(0)?;
+    let mime = word(4)?;
+    let mime_end = 8usize.checked_add(mime)?;
+    let description = word(mime_end)?;
+    let description_end = (mime_end + 4).checked_add(description)?;
+    let width = word(description_end)?;
+    let height = word(description_end + 4)?;
+    let data = word(description_end + 16)?;
+    let data_end = (description_end + 20).checked_add(data)?;
+    let mime_read = (8..mime_end)
+      .map(|at| block.byte(at))
+      .take_while(|&byte| byte != 0);
+    Some(
+      kind <= 20
+        && (1..64).contains(&mime)
+        && PICTURE_TYPES
+          .iter()
+          .any(|known| known.iter().copied().eq(mime_read.clone()))
+        && (mime_end + 4..description_end).all(|at| block.byte(at) != 0)
+        && width <= i32::MAX as usize
+        && height <= i32::MAX as usize
+        && data > 0
+        && data_end == block.len(),
+    )
+  };
+  reads() == Some(true)
+}
+
+/// Base64 text, as FFmpeg's `av_base64_decode` reads it: up to the first
+/// `=`, or the end.
+#[cfg(feature = "alloc")]
+struct Base64<'a>(&'a [u8]);
+
+#[cfg(feature = "alloc")]
+impl<'a> Base64<'a> {
+  /// The text of `value` the reader decodes, where it decodes it all:
+  /// nothing but padding after it, and no character left over that makes
+  /// no byte.
+  fn new(value: &'a [u8]) -> Option<Self> {
+    let text = value
+      .iter()
+      .take_while(|&&byte| sextet(byte).is_some())
+      .count();
+    (value[text..].iter().all(|&byte| byte == b'=') && text % 4 != 1).then(|| Self(&value[..text]))
+  }
+
+  /// The bytes it decodes to.
+  fn len(&self) -> usize {
+    self.0.len() / 4 * 3 + [0, 0, 1, 2][self.0.len() % 4]
+  }
+
+  /// The decoded byte at `at`, below [`Self::len`].
+  fn byte(&self, at: usize) -> u8 {
+    let group = &self.0[at / 3 * 4..];
+    let sextet = |nth: usize| {
+      group
+        .get(nth)
+        .and_then(|&byte| sextet(byte))
+        .map_or(0, u32::from)
+    };
+    let bits = sextet(0) << 18 | sextet(1) << 12 | sextet(2) << 6 | sextet(3);
+    (bits >> (16 - 8 * (at % 3))) as u8
+  }
+}
+
+/// The six bits a base64 character stands for.
+#[cfg(feature = "alloc")]
+fn sextet(byte: u8) -> Option<u8> {
+  match byte {
+    b'A'..=b'Z' => Some(byte - b'A'),
+    b'a'..=b'z' => Some(byte - b'a' + 26),
+    b'0'..=b'9' => Some(byte - b'0' + 52),
+    b'+' => Some(62),
+    b'/' => Some(63),
+    _ => None,
+  }
 }
 
 /// `HH:MM:SS.mmm`, of a start below a hundred hours.
@@ -591,60 +1187,326 @@ mod tests {
     assert!(judge(&[Chapter::new(7, CHAPTER_START_END_MS - 1)]).is_ok());
   }
 
-  /// **A field FFmpeg's reader takes for a stated chapter's is refused by
-  /// name**: its start or its title, in any case, and by every name
-  /// `ogm_chapter` reads a number from — of fewer digits, behind a space
-  /// or a sign; a chapter field of another number, a further field of
-  /// the chapter, and a name FFmpeg's reader takes for its own are the
-  /// caller's.
+  /// **A chapter defined twice otherwise is refused by name, as FFmpeg's
+  /// reader would drop one definition**: a field of a stated chapter's
+  /// start, by every name `ogm_chapter` reads a number from — of fewer
+  /// digits, behind a space or a sign — at another time; two fields of
+  /// one start, or of one title after it; a title a later start leaves
+  /// the chapter without; a negative number as well. A definition the
+  /// reader keeps beside the other — the same start, a title before its
+  /// chapter is defined, a start of a value `sscanf` does not read, a
+  /// field of no value — is the caller's.
   #[test]
-  fn a_field_that_names_a_stated_chapter_is_refused() {
-    let chapters = [Chapter::new(1, 0), Chapter::new(12, 5000)];
-    let judge = |name: &str| {
+  fn a_chapter_defined_twice_otherwise_is_refused() {
+    let chapters = [
+      Chapter::new(1, 0),
+      Chapter::new(12, 5000).with_title("twelve"),
+    ];
+    let judge = |fields: &[(&str, &str)]| {
       Comment::new()
-        .with_fields(&[("TITLE", "t"), (name, "00:00:10.000")])
+        .with_fields(fields)
         .with_chapters(&chapters)
         .encoded_len()
         .map(|_| ())
     };
-    for (name, number) in [
-      ("CHAPTER001", 1),
-      ("chapter001", 1),
-      ("Chapter001Name", 1),
-      ("CHAPTER001NAME", 1),
-      ("CHAPTER1NAME", 1),
-      ("CHAPTER01", 1),
-      ("CHAPTER 01", 1),
-      ("CHAPTER+01", 1),
-      ("CHAPTER012", 12),
-      ("CHAPTER12x", 12),
-      ("CHAPTER012 the NAME", 12),
+    let conflict = |number, at, kept| {
+      Err(CommentRefusal::ChapterConflict {
+        number,
+        at: CommentAt::Field(at),
+        kept,
+      })
+    };
+    for (name, number, kept) in [
+      ("CHAPTER001", 1, 0),
+      ("chapter001", 1, 0),
+      ("CHAPTER01", 1, 0),
+      ("CHAPTER 01", 1, 0),
+      ("CHAPTER+01", 1, 0),
+      ("CHAPTER012", 12, 1),
+      ("CHAPTER12x", 12, 1),
     ] {
       assert_eq!(
-        judge(name),
-        Err(CommentRefusal::ChapterField { index: 1, number }),
+        judge(&[("TITLE", "t"), (name, "00:00:10.000")]),
+        conflict(number, 1, CommentAt::Chapter(kept)),
         "{name}"
       );
     }
-    for name in [
-      "CHAPTER002",
-      "CHAPTER002NAME",
-      "CHAPTER001URL",
-      "CHAPTER-01",
-      "CHAPTERS",
-      "CHAPTER",
-      "CHAPTERxx1",
-      "CHAPTER0012",
+    // The same start: the stated chapter is read as it is stated.
+    assert_eq!(judge(&[("CHAPTER001", "00:00:00.000")]), Ok(()));
+    assert_eq!(judge(&[("chapter12", "00:00:05.000")]), Ok(()));
+    // A start `sscanf` does not read in full, and a title before its
+    // chapter is defined, are fields; so is a field of no value.
+    for (name, value) in [
+      ("CHAPTER001", "not a timestamp"),
+      ("CHAPTER012", "not a timestamp"),
+      ("CHAPTER012", "00:00:10"),
+      ("CHAPTER001", "00:00:10"),
+      ("CHAPTER001", "100:00:00.000"),
+      ("CHAPTER001NAME", "00:00:10.000"),
+      ("Chapter1Name", "a title"),
+      ("CHAPTER012 the NAME", "a title"),
+      ("CHAPTER001", ""),
+      ("CHAPTER002", "00:00:10.000"),
+      ("CHAPTER001URL", "00:00:10.000"),
+      ("CHAPTER-01", "00:00:10.000"),
+      ("CHAPTER1", "00:00:10.000"),
+      ("CHAPTERS", "00:00:10.000"),
+      ("CHAPTERxx1", "00:00:10.000"),
     ] {
-      assert_eq!(judge(name), Ok(()), "{name}");
+      assert_eq!(judge(&[(name, value)]), Ok(()), "{name}={value}");
     }
-    // With no chapter stated, every field is the caller's.
+    // Fields alone: a start and its title are one chapter; a second
+    // start, or a second title, is another definition.
+    let start = ("CHAPTER002", "00:00:01.000");
+    assert_eq!(judge(&[start, ("CHAPTER002NAME", "two")]), Ok(()));
+    assert_eq!(
+      judge(&[start, ("CHAPTER002NAME", "two"), ("chapter002name", "deux")]),
+      conflict(2, 1, CommentAt::Field(2))
+    );
+    assert_eq!(
+      judge(&[start, ("CHAPTER002", "00:00:02.000")]),
+      conflict(2, 0, CommentAt::Field(1))
+    );
+    assert_eq!(
+      judge(&[start, ("CHAPTER002NAME", "two"), start]),
+      conflict(2, 1, CommentAt::Field(2))
+    );
+    // A title the stated chapter's start leaves it without.
+    assert_eq!(
+      judge(&[("CHAPTER001", "00:00:00.000"), ("CHAPTER001NAME", "one")]),
+      conflict(1, 1, CommentAt::Chapter(0))
+    );
+    // A title of its own after a start of the stated time.
+    assert_eq!(
+      judge(&[("CHAPTER012", "00:00:05.000"), ("CHAPTER012NAME", "twelve")]),
+      Ok(())
+    );
+    assert_eq!(
+      judge(&[("CHAPTER012", "00:00:05.000"), ("CHAPTER012NAME", "douze")]),
+      conflict(12, 1, CommentAt::Chapter(1))
+    );
+    // A number `sscanf` reads below zero.
+    assert_eq!(
+      judge(&[
+        ("CHAPTER-01", "00:00:01.000"),
+        ("CHAPTER-1", "00:00:02.000")
+      ]),
+      conflict(-1, 0, CommentAt::Field(1))
+    );
+    // With no chapter stated, the fields are judged alike.
     assert!(
       Comment::new()
         .with_fields(&[("CHAPTER001", "00:00:10.000")])
         .encoded_len()
         .is_ok()
     );
+  }
+
+  /// **A start is read as `sscanf("%02d:%02d:%02d.%03d")` reads it**:
+  /// two digits at most an hour, a minute, a second, three a millisecond,
+  /// each behind white space and a sign; what follows the four is passed
+  /// over; three of them are not a start.
+  #[test]
+  fn a_start_is_read_as_sscanf_reads_it() {
+    for (value, start) in [
+      ("00:00:10.000", Some(10_000)),
+      ("99:59:59.999", Some(359_999_999)),
+      ("0:0:1.5", Some(1005)),
+      (" 1: 2: 3. 4", Some(3_723_004)),
+      ("+1:+2:+3.+4", Some(3_723_004)),
+      ("-1:00:00.000", Some(-3_600_000)),
+      ("00:00:01.000 and more", Some(1000)),
+      ("00:00:01.0001", Some(1000)),
+      ("99:99:99.999", Some(362_439_999)),
+      ("123:00:00.000", None),
+      ("00:00:10", None),
+      ("00 :00:10.000", None),
+      ("00:00:10.", None),
+      ("-:00:10.000", None),
+      ("", None),
+    ] {
+      assert_eq!(timestamp(value.as_bytes()), start, "{value}");
+    }
+  }
+
+  /// Base64, padded.
+  #[cfg(feature = "alloc")]
+  pub(crate) fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::new();
+    for group in bytes.chunks(3) {
+      let bits = group.iter().enumerate().fold(0u32, |bits, (nth, &byte)| {
+        bits | u32::from(byte) << (16 - 8 * nth)
+      });
+      for nth in 0..4 {
+        text.push(if nth <= group.len() {
+          char::from(ALPHABET[(bits >> (18 - 6 * nth) & 63) as usize])
+        } else {
+          '='
+        });
+      }
+    }
+    text
+  }
+
+  /// A FLAC picture block: its type, MIME type, description, width and
+  /// height, and data.
+  #[cfg(feature = "alloc")]
+  pub(crate) fn picture(
+    kind: u32,
+    mime: &[u8],
+    description: &[u8],
+    (width, height): (u32, u32),
+    data: &[u8],
+  ) -> Vec<u8> {
+    let mut block = Vec::new();
+    for (length, bytes) in [(mime.len(), mime), (description.len(), description)] {
+      if block.is_empty() {
+        block.extend_from_slice(&kind.to_be_bytes());
+      }
+      block.extend_from_slice(&(length as u32).to_be_bytes());
+      block.extend_from_slice(bytes);
+    }
+    for word in [width, height, 24, 0, data.len() as u32] {
+      block.extend_from_slice(&word.to_be_bytes());
+    }
+    block.extend_from_slice(data);
+    block
+  }
+
+  /// **What FFmpeg's reader does not keep of a field is told, each by its
+  /// place**: an empty value — a chapter's title too — a name another
+  /// field's in another case, or one the reader renames to it, a value of
+  /// a `;`, a picture it does not read as written. A field it keeps as
+  /// written is not told of, nor is one it takes for a chapter's: a
+  /// start, or a title after the start of its chapter — in this comment,
+  /// or in one read before it.
+  #[test]
+  #[cfg(feature = "alloc")]
+  fn what_ffmpegs_reader_does_not_keep_of_a_field_is_told() {
+    let png = base64(&picture(3, b"image/png", b"", (1, 1), b"\x89PNG"));
+    let fields = [
+      ("TITLE", "a"),
+      ("title", "b"),
+      ("EMPTY", ""),
+      ("ARTIST", "a;b"),
+      ("ALBUMARTIST", "x"),
+      ("album_artist", "y"),
+      ("METADATA_BLOCK_PICTURE", "invalid"),
+      ("metadata_block_picture", png.as_str()),
+      ("CHAPTER001", "00:00:01.000"),
+      ("CHAPTER001NAME", "one;"),
+      ("CHAPTER005NAME", "five;"),
+      ("CHAPTER001NAME_NOT", "kept"),
+      ("DESCRIPTION", "d"),
+      ("Comment", "c"),
+      ("a value", "past\0a;NUL"),
+    ];
+    let chapters = [
+      Chapter::new(3, 0).with_title(""),
+      Chapter::new(4, 0).with_title("four"),
+    ];
+    let comment = Comment::new().with_fields(&fields).with_chapters(&chapters);
+    assert!(comment.encoded_len().is_ok());
+    let losses = |earlier: &[Comment<'_>]| {
+      let mut losses = Vec::new();
+      comment.losses(earlier.iter(), |at, loss| losses.push((at, loss)));
+      losses
+    };
+    let field = CommentAt::Field;
+    let mut told = vec![
+      (field(0), CommentLoss::Merged { with: 1 }),
+      (field(1), CommentLoss::Merged { with: 0 }),
+      (field(2), CommentLoss::Empty),
+      (field(3), CommentLoss::Semicolon),
+      (field(4), CommentLoss::Merged { with: 5 }),
+      (field(5), CommentLoss::Merged { with: 4 }),
+      (field(6), CommentLoss::Picture),
+      // Chapter 5 is not defined by then: the title is a field.
+      (field(10), CommentLoss::Semicolon),
+      (field(12), CommentLoss::Merged { with: 13 }),
+      (field(13), CommentLoss::Merged { with: 12 }),
+      (CommentAt::Chapter(0), CommentLoss::Empty),
+    ];
+    assert_eq!(losses(&[]), told);
+    // Where a comment read before it defines chapter 5, the title is the
+    // chapter's.
+    let five = [Chapter::new(5, 0)];
+    let earlier = [Comment::new().with_chapters(&five)];
+    told.remove(7);
+    assert_eq!(losses(&earlier), told);
+    // A comment of nothing the reader drops tells of nothing.
+    let zero = [Chapter::new(0, 0).with_title("zero")];
+    let kept = Comment::new()
+      .with_fields(&[("TITLE", "a"), ("ARTIST", "b"), ("DATE", "2026")])
+      .with_chapters(&zero);
+    let mut told = Vec::new();
+    kept.losses([].iter(), |at, loss| told.push((at, loss)));
+    assert_eq!(told, []);
+  }
+
+  /// **A picture is read as written only where FFmpeg's reader reads all
+  /// of it**: base64 to its padding, a whole block, a type it names, a
+  /// MIME type it knows, a description of no NUL, a width and a height of
+  /// 31 bits, data. Each departure from a block it reads is told apart.
+  #[test]
+  #[cfg(feature = "alloc")]
+  fn a_picture_is_read_as_written_only_where_ffmpegs_reader_reads_all_of_it() {
+    let block = |kind, mime: &[u8], description: &[u8], size, data: &[u8]| {
+      picture(kind, mime, description, size, data)
+    };
+    let reads = |block: &[u8]| picture_reads(base64(block).as_bytes());
+    let good = block(3, b"image/png", b"front", (1, 1), b"data");
+    assert!(reads(&good));
+    for mime in PICTURE_TYPES {
+      assert!(reads(&block(0, mime, b"", (1, 1), b"d")), "{mime:?}");
+    }
+    assert!(reads(&block(20, b"image/jpeg", b"", (1, 1), b"d")));
+    // FFmpeg compares a MIME type up to a NUL.
+    assert!(reads(&block(3, b"image/png\0x", b"", (1, 1), b"d")));
+    assert!(reads(&block(
+      3,
+      b"image/png",
+      b"",
+      (i32::MAX as u32, 1),
+      b"d"
+    )));
+    // Unpadded base64, and padding past it.
+    let text = base64(&good);
+    assert!(picture_reads(text.trim_end_matches('=').as_bytes()));
+    assert!(picture_reads(format!("{text}==").as_bytes()));
+    for (case, block) in [
+      ("type", block(21, b"image/png", b"", (1, 1), b"d")),
+      ("mime", block(3, b"image/PNG", b"", (1, 1), b"d")),
+      ("no mime", block(3, b"", b"", (1, 1), b"d")),
+      ("long mime", block(3, &[b'a'; 64], b"", (1, 1), b"d")),
+      ("description", block(3, b"image/png", b"a\0b", (1, 1), b"d")),
+      ("width", block(3, b"image/png", b"", (1 << 31, 1), b"d")),
+      ("height", block(3, b"image/png", b"", (1, 1 << 31), b"d")),
+      ("no data", block(3, b"image/png", b"", (1, 1), b"")),
+      ("past the data", [&good[..], b"x"].concat()),
+      ("short of the data", good[..good.len() - 1].to_vec()),
+      ("short", good[..20].to_vec()),
+    ] {
+      assert!(!reads(&block), "{case}");
+    }
+    for text in [
+      String::new(),
+      format!("{text}x"),
+      format!("{text}=x"),
+      format!(" {text}"),
+      format!("{}\0", text.trim_end_matches('=')),
+      text.replace('+', "-").replace('/', "_") + "-_",
+    ] {
+      assert!(!picture_reads(text.as_bytes()), "{text:?}");
+    }
+    // A character left over that makes no byte, which the reader passes
+    // over: of a block of three bytes a group, base64 of no padding.
+    let whole = block(3, b"image/png", b"front", (1, 1), b"data!");
+    let text = base64(&whole);
+    assert_eq!(whole.len() % 3, 0);
+    assert!(picture_reads(text.as_bytes()));
+    assert!(!picture_reads(format!("{text}A").as_bytes()));
   }
 
   /// **A buffer shorter than the comment is refused, and not written**.
