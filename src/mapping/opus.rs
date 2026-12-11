@@ -8,6 +8,27 @@
 //! comment, with no framing bit, from the second page, ending its page
 //! (section 3). Both pages state a position of zero (section 4).
 //!
+//! # The channel mapping families
+//!
+//! A header's channel mapping family says how its channels map onto the
+//! streams its packets hold (section 5.1.1): family 0, one stream of one
+//! or two channels; family 1, up to eight in the order Vorbis gives them;
+//! family 2, ambisonics, of (1 + n)² channels or two more, n up to 14
+//! (RFC 8486, section 3.1); family 255, channels of no stated meaning. A
+//! header of another of 2 to 254 a reader takes as one of 255 (section
+//! 5.1.1). Each is written as handed over, and a header whose channels
+//! its family does not allow is refused by name
+//! ([`HeaderRefusal::OpusChannelMapping`]).
+//!
+//! opusfile opens families 0 and 1 alone: it refuses a file whose first
+//! Opus stream is of another (`opus_head_parse`, `info.c` 53–86 in
+//! opusfile 0.12) — `OP_EIMPL` of 255, `OP_EBADHEADER` of any else.
+//! FFmpeg's reader reads every packet of each, and its decoder decodes
+//! families 2 and 255 besides (`ff_opus_parse_extradata`,
+//! `libavcodec/opus/parse.c` 334–404 in FFmpeg 9.0.1) and none other. A
+//! muxer reports the file's first Opus track of a family opusfile does not
+//! open ([`Uncarried::OpusFamily`](crate::mux::Uncarried::OpusFamily)).
+//!
 //! # The position
 //!
 //! A page's position counts samples at 48 kHz through the end of the last
@@ -138,6 +159,7 @@ impl<'a> Head<'a> {
       let (streams, coupled) = (usize::from(extradata[19]), usize::from(extradata[20]));
       let mapped = streams + coupled;
       if (family == 1 && channels > 8)
+        || (family == 2 && !is_ambisonic(channels))
         || streams == 0
         || coupled > streams
         || mapped > 255
@@ -178,6 +200,17 @@ impl<'a> Head<'a> {
     self.bytes[9]
   }
 
+  /// The channel mapping family (see [the module](self#the-channel-mapping-families)).
+  pub const fn mapping_family(&self) -> u8 {
+    self.bytes[18]
+  }
+
+  /// Whether opusfile opens a stream of this header's channel mapping
+  /// family: 0 or 1 (see [the module](self#the-channel-mapping-families)).
+  pub const fn opusfile_opens(&self) -> bool {
+    self.mapping_family() <= 1
+  }
+
   /// The pre-skip: the samples at 48 kHz a player drops at the start.
   pub const fn pre_skip(&self) -> u16 {
     u16::from_le_bytes([self.bytes[10], self.bytes[11]])
@@ -191,6 +224,20 @@ impl<'a> Head<'a> {
       cut: None,
     }
   }
+}
+
+/// Whether `channels` is a count family 2 allows: (1 + n)² or two more,
+/// n from 0 to 14 (RFC 8486, section 3.1).
+const fn is_ambisonic(channels: usize) -> bool {
+  let mut order = 1;
+  while order <= 15 {
+    let square = order * order;
+    if channels == square || channels == square + 2 {
+      return true;
+    }
+    order += 1;
+  }
+  false
 }
 
 /// The samples at 48 kHz a packet holds, as its first bytes state them:
@@ -491,6 +538,33 @@ mod tests {
       Err(HeaderRefusal::OpusChannelMapping)
     );
     assert!(Head::parse(&head(9, 255, 0)).is_ok());
+    // Family 2 is of (1 + n)² channels or two more, n up to 14: 1, 3, 4,
+    // 6, 9 and 227 are, 2, 5, 7 and 228 are not.
+    for (channels, allowed) in [
+      (1, true),
+      (2, false),
+      (3, true),
+      (4, true),
+      (5, false),
+      (6, true),
+      (7, false),
+      (9, true),
+      (227, true),
+      (228, false),
+    ] {
+      assert_eq!(
+        Head::parse(&head(channels, 2, 0)).is_ok(),
+        allowed,
+        "{channels} channels"
+      );
+    }
+    // opusfile opens families 0 and 1 alone.
+    for (family, opens) in [(0, true), (1, true), (2, false), (3, false), (255, false)] {
+      let bytes = head(1, family, 0);
+      let parsed = Head::parse(&bytes).expect("a header");
+      assert_eq!(parsed.mapping_family(), family);
+      assert_eq!(parsed.opusfile_opens(), opens, "family {family}");
+    }
   }
 
   /// **An encoder's packets end at the samples they hold**: the first

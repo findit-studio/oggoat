@@ -343,10 +343,11 @@ pub enum HeaderRefusal {
     /// The version byte.
     version: u8,
   },
-  /// Opus: no channel; more than two under mapping family 0, or more than
-  /// eight under family 1; no stream, more coupled streams than streams,
-  /// or more than 255 of the two; or a channel mapped to a stream the
-  /// table does not have.
+  /// Opus: no channel; more than two under mapping family 0, more than
+  /// eight under family 1, or under family 2 a count other than (1 + n)²
+  /// or two more, n up to 14 (RFC 8486, section 3.1); no stream, more
+  /// coupled streams than streams, or more than 255 of the two; or a
+  /// channel mapped to a stream the table does not have.
   #[error("the OpusHead's channel mapping is not one RFC 7845 allows")]
   OpusChannelMapping,
   /// Vorbis or Theora: the extradata is not three packets as Xiph laces

@@ -250,7 +250,13 @@ impl Codec<'_> {
       // A track that ends with no packet, or one whose pages leave late:
       // only a track with a packet has a time to be late by; and a last
       // packet cut to no sample.
-      Self::Opus(_) => (None, 2),
+      Self::Opus(head) => (
+        (!head.opusfile_opens()).then_some(Uncarried::OpusFamily {
+          track,
+          family: head.mapping_family(),
+        }),
+        2,
+      ),
       // And a track of one packet, which has one, and a first packet
       // FFmpeg's reader reads otherwise.
       Self::Vorbis(headers) => (comment(headers.encoder_comment()), 4),
@@ -621,6 +627,19 @@ pub enum Uncarried {
   VorbisFirstDuration {
     /// The track.
     track: usize,
+  },
+  /// The file's first Opus track, of a channel mapping family opusfile
+  /// does not open: one other than 0 or 1 ([`opus::Head::opusfile_opens`]).
+  /// opusfile reads a file's first Opus stream, and refuses the file where
+  /// it is of another family. The stream is written as handed over, and
+  /// FFmpeg's reader reads every packet of it; its decoder decodes
+  /// families 2 and 255 besides, and no other (see
+  /// [`opus`](opus#the-channel-mapping-families)). Known at open.
+  OpusFamily {
+    /// The track.
+    track: usize,
+    /// Its channel mapping family.
+    family: u8,
   },
   /// An Opus or a Vorbis track's last packet cut to no sample: a duration
   /// of zero stated ([`Packet::new`]), which the writer keeps. The last
@@ -998,8 +1017,14 @@ impl Muxer {
       .map_err(|_| MuxOpenError::OutOfMemory {
         bytes: entries.saturating_mul(size_of::<Uncarried>()),
       })?;
+    // The file's first Opus track is the one opusfile reads.
+    let first_opus = tracks
+      .iter()
+      .position(|entry| matches!(entry.codec, Codec::Opus(_)));
     for (track, entry) in tracks.iter().enumerate() {
-      uncarried.extend(entry.codec.uncarried(track).0);
+      uncarried.extend(entry.codec.uncarried(track).0.filter(|entry| {
+        !matches!(entry, Uncarried::OpusFamily { .. }) || first_opus == Some(track)
+      }));
       if entry.comment.holds_nul() {
         uncarried.push(Uncarried::CommentNul { track });
       }

@@ -32,7 +32,7 @@
 //!
 //! opusfile and libvorbisfile read more than `hold`'s files: every file a
 //! law writes with an Opus or a Vorbis track, held to what was offered
-//! (`libraries_play`) — seventeen laws. Each library opens a file's first
+//! (`libraries_play`) — eighteen laws. Each library opens a file's first
 //! stream of its codec, and no other: of a file of two Opus tracks
 //! (`an_empty_opus_track_beside_another_is_reported_or_refused`), the
 //! second is read by FFmpeg alone. The other twelve laws write no stream
@@ -469,7 +469,25 @@ fn ffmpeg_decodes_it_as_its_own(tools: &Tools, encoded: &Encoded, ours: &Path) {
     by_track(&reference, &table),
     "the decoded frames"
   );
-  assert_eq!(complaints, reference_complaints, "what FFmpeg warned of");
+  // Each warning names its context's address, which differs run to run.
+  let unaddressed = |complaints: &str| -> String {
+    complaints
+      .split(" @ 0x")
+      .enumerate()
+      .map(|(nth, part)| {
+        if nth == 0 {
+          part
+        } else {
+          part.trim_start_matches(|c: char| c.is_ascii_hexdigit())
+        }
+      })
+      .collect()
+  };
+  assert_eq!(
+    unaddressed(&complaints),
+    unaddressed(&reference_complaints),
+    "what FFmpeg warned of"
+  );
 }
 
 /// One track as symphonia read it: its codec, its sample rate, and its
@@ -483,6 +501,19 @@ struct SymphoniaTrack {
   /// The frames its decoder made, where the test has one.
   decoded: Option<u64>,
   tags: Vec<(String, String)>,
+}
+
+/// Whether symphonia's Ogg reader opens `bytes`.
+fn symphonia_opens(bytes: &[u8]) -> bool {
+  let source = MediaSourceStream::new(Box::new(Cursor::new(bytes.to_vec())), Default::default());
+  symphonia::default::get_probe()
+    .format(
+      Hint::new().with_extension("ogg"),
+      source,
+      &FormatOptions::default(),
+      &MetadataOptions::default(),
+    )
+    .is_ok()
 }
 
 /// Reads `bytes` with symphonia's Ogg reader, and decodes what it has a
@@ -577,6 +608,16 @@ fn symphonia_reads_the_audio(encoded: &Encoded, ours: &[u8]) {
     .collect();
   if audio.is_empty() {
     // Symphonia opens no file it has no audio mapping for.
+    return;
+  }
+  // Nor Opus of a channel mapping family other than 0 or 1: it opens
+  // neither this file nor FFmpeg's own of the same packets.
+  if audio
+    .iter()
+    .all(|(_, stream)| matches!(codec(stream), Codec::Opus(head) if !head.opusfile_opens()))
+  {
+    let ffmpegs = std::fs::read(&encoded.ffmpeg_ogg).expect("FFmpeg's file");
+    assert!(!symphonia_opens(ours) && !symphonia_opens(&ffmpegs));
     return;
   }
   let alone = encoded.streams.len() == 1;
@@ -686,25 +727,35 @@ fn hold(tools: &Tools, encoded: &Encoded) {
   let (ours, report) = mux_reported(encoded, Comment::new(), Options::default(), true);
   // What the file does not hold of what the encoder handed over is the
   // comment header in a Vorbis or a Theora encoder's extradata, and
-  // nothing else.
-  let comments: Vec<Uncarried> = encoded
+  // nothing else; and what opusfile does not open is the first Opus
+  // track of a family other than 0 or 1.
+  let first_opus = encoded
+    .streams
+    .iter()
+    .position(|stream| stream.codec == "opus");
+  let known: Vec<Uncarried> = encoded
     .streams
     .iter()
     .enumerate()
-    .filter(|(_, stream)| matches!(stream.codec.as_str(), "vorbis" | "theora"))
-    .map(|(track, stream)| {
-      let bytes = match codec(stream) {
+    .filter_map(|(track, stream)| {
+      match codec(stream) {
         Codec::Vorbis(headers) => headers.encoder_comment(),
         Codec::Theora(headers) => headers.encoder_comment(),
-        _ => None,
-      };
-      Uncarried::EncoderComment {
-        track,
-        bytes: bytes.expect("the encoder's comment").len(),
+        Codec::Opus(head) if first_opus == Some(track) && !head.opusfile_opens() => {
+          return Some(Uncarried::OpusFamily {
+            track,
+            family: head.mapping_family(),
+          });
+        }
+        _ => return None,
       }
+      .map(|comment| Uncarried::EncoderComment {
+        track,
+        bytes: comment.len(),
+      })
     })
     .collect();
-  assert_eq!(report.uncarried(), comments);
+  assert_eq!(report.uncarried(), known);
   let path = encoded.dir.path().join("oggoat.ogg");
   std::fs::write(&path, &ours).expect("the file");
   every_packet_reads_back(encoded, &ours);
@@ -731,8 +782,21 @@ fn libraries_read_it_as_ffmpegs(tools: &Tools, encoded: &Encoded, path: &Path) {
     let (Some(ours), Some(theirs)) = (read(tools, path), read(tools, &encoded.ffmpeg_ogg)) else {
       continue;
     };
-    assert!(!ours.contains_key("refused"), "{codec}: {ours:?}");
     assert_eq!(ours, theirs, "{codec}: ours, then FFmpeg's");
+    // A first Opus stream of a family opusfile does not open: both files
+    // refused the same.
+    let first = encoded
+      .streams
+      .iter()
+      .find(|stream| stream.codec == codec)
+      .expect("a stream");
+    if let Some((_, refused)) =
+      plays(&self::codec(first), [0, 0, 0]).filter(|(_, read)| read.contains_key("refused"))
+    {
+      assert_eq!(ours, refused, "{codec}: refused");
+      continue;
+    }
+    assert!(!ours.contains_key("refused"), "{codec}: {ours:?}");
     assert_eq!(ours["decoded"], ours["pcm_total"], "{codec}: {ours:?}");
     assert_eq!((ours["holes"], ours["error"]), (0, 0), "{codec}: {ours:?}");
   }
@@ -777,8 +841,22 @@ fn encoder_spans(encoded: &Encoded) -> Vec<(Codec<'_>, Span)> {
 /// samples played and decoded, with no hole, as were offered — of Opus,
 /// those after its pre-skip (`op_pcm_total`); of Vorbis, those after its
 /// first packet, whose block a decoder makes no sample of
-/// (`ov_pcm_total`).
+/// (`ov_pcm_total`). Of an Opus stream of a channel mapping family other
+/// than 0 or 1, opusfile's refusal of the file
+/// ([`opus::Head::opusfile_opens`]).
 fn plays(codec: &Codec<'_>, [start, first_end, end]: Span) -> Option<(&'static str, LibraryRead)> {
+  // opusfile refuses a file whose first Opus stream is of a family other
+  // than 0 or 1: `OP_EIMPL` of 255, `OP_EBADHEADER` of another.
+  if let Codec::Opus(head) = codec
+    && !head.opusfile_opens()
+  {
+    let refused = if head.mapping_family() == 255 {
+      -130
+    } else {
+      -133
+    };
+    return Some(("opus", LibraryRead::from([("refused".to_owned(), refused)])));
+  }
   let (name, mut read) = match codec {
     Codec::Opus(head) => (
       "opus",
@@ -1375,6 +1453,69 @@ fn a_flac_stream_is_held_to_the_samples_its_streaminfo_states() {
   assert_eq!(probed.complaints, "");
   assert_eq!(probed.streams()[0]["duration_ts"].as_i64(), Some(1024));
   assert_eq!(decoded(&path).0, 1024);
+}
+
+/// **Opus of every channel mapping family libopus encodes reads as each
+/// reader opens it**: libopus's packets of one channel under families 0,
+/// 2 and 255, each header written as the encoder handed it over. FFmpeg's
+/// demuxer reads every packet as it reads FFmpeg's own Ogg of them, and
+/// FFmpeg decodes each family as it decodes its own; opusfile plays the
+/// family-0 stream, and refuses the other two files as it refuses
+/// FFmpeg's own — `OP_EBADHEADER` of 2, `OP_EIMPL` of 255 — which the
+/// report names ([`Uncarried::OpusFamily`]). symphonia, which maps no
+/// other family either, opens neither those files nor FFmpeg's own. Of
+/// family 0 nothing is reported.
+///
+/// Before this law the other two families were written with nothing
+/// reported, and opusfile refused them.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn opus_of_every_channel_family_reads_as_each_reader_opens_it() {
+  let law = "opus_of_every_channel_family_reads_as_each_reader_opens_it";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["libopus"]) {
+    return;
+  }
+  for family in [0u8, 2, 255] {
+    let encoded = tools.encode(
+      &[SOUND],
+      &[
+        "-c:a",
+        "libopus",
+        "-b:a",
+        "64k",
+        "-mapping_family",
+        &family.to_string(),
+      ],
+    );
+    let Codec::Opus(head) = codec(&encoded.streams[0]) else {
+      panic!("an Opus stream")
+    };
+    assert_eq!(head.mapping_family(), family);
+    assert_eq!(head.channels(), 1);
+    let (_, report) = mux_reported(&encoded, Comment::new(), Options::default(), true);
+    let reported = [Uncarried::OpusFamily { track: 0, family }];
+    assert_eq!(
+      report.uncarried(),
+      if family == 0 { &[][..] } else { &reported },
+      "family {family}"
+    );
+    // Every reader, opusfile held to its refusal ([`plays`]).
+    hold(&tools, &encoded);
+    let path = encoded.dir.path().join("oggoat.ogg");
+    let read = tools.opusfile(&path);
+    if let Some(read) = read {
+      assert_eq!(
+        read.get("refused").copied(),
+        match family {
+          0 => None,
+          2 => Some(-133),
+          _ => Some(-130),
+        },
+        "family {family}: {read:?}"
+      );
+    }
+  }
 }
 
 /// **Every field of a header handed over is written as it was handed
