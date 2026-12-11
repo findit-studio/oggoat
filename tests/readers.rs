@@ -35,7 +35,7 @@
 //! (`libraries_play`) — nineteen laws. Each library opens a file's first
 //! stream of its codec, and no other: of a file of two Opus tracks
 //! (`an_empty_opus_track_beside_another_is_reported_or_refused`), the
-//! second is read by FFmpeg alone. The other twelve laws write no stream
+//! second is read by FFmpeg alone. The other thirteen laws write no stream
 //! either library opens — FLAC (`flac_reads_back_by_every_reader`,
 //! `a_flac_stream_that_begins_late_is_refused`,
 //! `a_flac_stream_is_held_to_the_samples_its_streaminfo_states`), Theora
@@ -47,6 +47,7 @@
 //! `vp8_runs_are_counted_as_ffmpegs_writer_counts_them`,
 //! `vp8_with_invisible_frames_reads_back_by_every_reader`), and both
 //! (`video_is_read_at_the_times_offered`,
+//! `a_video_clock_is_read_as_stated_reduced_or_refused`,
 //! `a_frame_refused_after_a_gap_is_taken_after_a_frame_at_the_tick_named`).
 //!
 //! symphonia has no Opus decoder and no video mapping, and opens no file
@@ -1505,8 +1506,10 @@ fn mapped_opus_channels_read_back_each_in_its_place() {
   assert!(output.status.success(), "{output:?}");
   let samples: Vec<i16> = output
     .stdout
-    .chunks_exact(2)
-    .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+    .as_chunks::<2>()
+    .0
+    .iter()
+    .map(|&pair| i16::from_le_bytes(pair))
     .collect();
   let frames = samples.len() / 6;
   assert!(frames >= 40_000, "{frames} frames");
@@ -2025,6 +2028,118 @@ fn a_vp8_aspect_ratio_is_read_as_stated_or_refused() {
       "{numerator}:{denominator}"
     );
     assert_eq!(probed.packets_of(0).len(), 5, "{numerator}:{denominator}");
+  }
+}
+
+/// **A video clock is read as stated, reduced, or refused**: libtheora's
+/// frames and libvpx's, three of each, written at ticks 0, 1 and 2 of a
+/// clock of 30 frames a second stated as 30/1 and as 3 000 000 000 frames
+/// every 100 000 000 seconds. FFmpeg's demuxer reads a time base of 1/30
+/// and the frames at 0, 1 and 2 of each: VP8's header states the terms as
+/// given, which FFmpeg's reader reduces; Theora's states them reduced,
+/// 30/1, as FFmpeg's reader would take its terms past 2³¹ − 1 for none,
+/// and the report says so ([`Uncarried::TheoraFrameRateReduced`]). A rate
+/// of 3 000 000 001/100 000 001, which reduces within no 31 bits, is
+/// refused by name of both ([`HeaderRefusal::FrameRateUnrepresentable`]),
+/// and so is VP8's 1/3 000 000 001.
+///
+/// Before this law Theora's wide terms were written as handed over, and
+/// read at 25 frames a second; VP8's rates past 31 bits were written, and
+/// read at a time base FFmpeg made the nearest it holds.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn a_video_clock_is_read_as_stated_reduced_or_refused() {
+  let law = "a_video_clock_is_read_as_stated_reduced_or_refused";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["libtheora", "libvpx"]) {
+    return;
+  }
+  let pictures = "testsrc2=size=160x120:rate=25:duration=0.12";
+  let theora = tools.encode(&[pictures], &["-c:v", "libtheora"]);
+  let vp8 = tools.encode(&[pictures], &["-c:v", "libvpx", "-b:v", "300k"]);
+  let Codec::Theora(encoder) = codec(&theora.streams[0]) else {
+    panic!("Theora")
+  };
+  let identification = |(numerator, denominator): (u32, u32)| {
+    let mut header = encoder.identification().to_vec();
+    header[22..26].copy_from_slice(&numerator.to_be_bytes());
+    header[26..30].copy_from_slice(&denominator.to_be_bytes());
+    header
+  };
+  let wide = (3_000_000_000, 100_000_000);
+  let unrepresentable = (3_000_000_001, 100_000_001);
+  // Refused, of both.
+  assert_eq!(
+    theora::Headers::new(&identification(unrepresentable), encoder.setup()),
+    Err(HeaderRefusal::FrameRateUnrepresentable {
+      numerator: unrepresentable.0,
+      denominator: unrepresentable.1
+    })
+  );
+  for rate in [unrepresentable, (1, 3_000_000_001)] {
+    assert_eq!(
+      vp8::Header::new(160, 120, rate),
+      Err(HeaderRefusal::FrameRateUnrepresentable {
+        numerator: rate.0,
+        denominator: rate.1
+      })
+    );
+  }
+  for rate in [(30, 1), wide] {
+    let theora_header = identification(rate);
+    let codecs = [
+      (
+        &theora,
+        Codec::Theora(theora::Headers::new(&theora_header, encoder.setup()).expect("headers")),
+      ),
+      (
+        &vp8,
+        Codec::Vp8(vp8::Header::new(160, 120, rate).expect("a header")),
+      ),
+    ];
+    for (encoded, codec) in codecs {
+      let context = format!("{} at {}/{}", encoded.streams[0].codec, rate.0, rate.1);
+      let is_theora = matches!(codec, Codec::Theora(_));
+      let tracks = [Track::new(Serial::new(serial(0)), codec)];
+      let mut writer = Writer::open(Vec::new(), &tracks, Options::default()).expect("a table");
+      let frames = packets_of(encoded, 0);
+      assert_eq!(frames.len(), 3, "{context}");
+      for (frame, pts) in frames.iter().zip(0..) {
+        writer
+          .write(0, Packet::new(&frame.data, pts, 1))
+          .expect("a frame");
+      }
+      let (bytes, report) = writer.finish_into_sink().expect("an end");
+      assert_eq!(
+        report
+          .uncarried()
+          .contains(&Uncarried::TheoraFrameRateReduced { track: 0 }),
+        is_theora && rate == wide,
+        "{context}: {report:?}"
+      );
+      if is_theora {
+        // The header as handed over, its rate reduced.
+        assert_eq!(
+          read_back(&bytes)[0].packets[0].data,
+          identification((30, 1))
+        );
+      }
+      let path = encoded.dir.path().join("clock.ogg");
+      std::fs::write(&path, bytes).expect("the file");
+      let probed = tools.probe(&path);
+      assert_eq!(probed.complaints, "", "{context}");
+      assert_eq!(
+        probed.streams()[0]["time_base"].as_str(),
+        Some("1/30"),
+        "{context}"
+      );
+      let read: Vec<Option<i64>> = probed
+        .packets_of(0)
+        .iter()
+        .map(|packet| packet.pts)
+        .collect();
+      assert_eq!(read, [Some(0), Some(1), Some(2)], "{context}");
+    }
   }
 }
 

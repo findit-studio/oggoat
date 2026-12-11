@@ -39,10 +39,16 @@ enum Unbridged {
 }
 
 /// The timebase of a mapping's clock: `ticks` ticks every `seconds`
-/// seconds, a tick `seconds / ticks` of a second.
+/// seconds, a tick `seconds / ticks` of a second — its terms reduced, as
+/// FFmpeg reduces them: a header may state them past 31 bits.
 fn timebase(rate: TickRate) -> Result<Timebase, Unbridged> {
-  let seconds = i32::try_from(rate.seconds).map_err(|_| Unbridged::Clock)?;
-  let ticks = i32::try_from(rate.ticks).map_err(|_| Unbridged::Clock)?;
+  let (mut a, mut b) = (rate.ticks, rate.seconds);
+  while b != 0 {
+    (a, b) = (b, a % b);
+  }
+  let divisor = a.max(1);
+  let seconds = i32::try_from(rate.seconds / divisor).map_err(|_| Unbridged::Clock)?;
+  let ticks = i32::try_from(rate.ticks / divisor).map_err(|_| Unbridged::Clock)?;
   Timebase::try_new(seconds, NonZeroI32::new(ticks).ok_or(Unbridged::Clock)?)
     .ok_or(Unbridged::Clock)
 }
@@ -268,6 +274,19 @@ fn a_time_the_clock_cannot_count_is_named() {
     )
     .map(|_| ()),
     Err(Unbridged::Clock)
+  );
+  // A clock stated past 31 bits that reduces within them is bridged.
+  assert_eq!(
+    bridged(
+      &data,
+      1000,
+      Some(1000),
+      millis,
+      TickRate::new(3_000_000_000, 100_000_000),
+      Rounding::Nearest
+    )
+    .map(|packet| (packet.pts(), packet.duration())),
+    Ok((30, Some(30)))
   );
 }
 

@@ -237,9 +237,10 @@ impl Codec<'_> {
     )
   }
 
-  /// What of the track's headers no page will hold, and how many
-  /// entries of the report its packets and its end may add.
-  fn uncarried(&self, track: usize) -> (Option<Uncarried>, usize) {
+  /// What of the track's headers no page will hold, or holds otherwise
+  /// than handed over, and how many entries of the report its packets
+  /// and its end may add.
+  fn uncarried(&self, track: usize) -> ([Option<Uncarried>; 2], usize) {
     let comment = |comment: Option<&[u8]>| {
       comment.map(|comment| Uncarried::EncoderComment {
         track,
@@ -251,26 +252,40 @@ impl Codec<'_> {
       // only a track with a packet has a time to be late by; and a last
       // packet cut to no sample.
       Self::Opus(head) => (
-        (!head.opusfile_opens()).then_some(Uncarried::OpusFamily {
-          track,
-          family: head.mapping_family(),
-        }),
+        [
+          (!head.opusfile_opens()).then_some(Uncarried::OpusFamily {
+            track,
+            family: head.mapping_family(),
+          }),
+          None,
+        ],
         2,
       ),
       // And a track of one packet, which has one, and a first packet
       // FFmpeg's reader reads otherwise.
-      Self::Vorbis(headers) => (comment(headers.encoder_comment()), 4),
+      Self::Vorbis(headers) => ([comment(headers.encoder_comment()), None], 4),
       // And the frames' durations.
-      Self::Theora(headers) => (comment(headers.encoder_comment()), 2),
+      Self::Theora(headers) => (
+        [
+          comment(headers.encoder_comment()),
+          headers
+            .reduces_frame_rate()
+            .then_some(Uncarried::TheoraFrameRateReduced { track }),
+        ],
+        2,
+      ),
       Self::Flac(info) => (
-        (info.unwritten_bytes() > 0).then_some(Uncarried::FlacBlocks {
-          track,
-          bytes: info.unwritten_bytes(),
-        }),
+        [
+          (info.unwritten_bytes() > 0).then_some(Uncarried::FlacBlocks {
+            track,
+            bytes: info.unwritten_bytes(),
+          }),
+          None,
+        ],
         1,
       ),
       // And an invisible frame's times, and the frames' durations.
-      Self::Vp8(_) => (None, 3),
+      Self::Vp8(_) => ([None, None], 3),
     }
   }
 
@@ -628,6 +643,16 @@ pub enum Uncarried {
     /// The track.
     track: usize,
   },
+  /// A Theora track whose frame rate's terms are past 2³¹ − 1, and reduce
+  /// within it: its identification header is written with the rate
+  /// reduced, the same clock, where it was handed over with the terms
+  /// FFmpeg's reader takes for none
+  /// ([`theora::Headers::identification_written`]; see
+  /// [`theora`](theora#the-clock)). Known at open.
+  TheoraFrameRateReduced {
+    /// The track.
+    track: usize,
+  },
   /// The file's first Opus track, of a channel mapping family opusfile
   /// does not open: one other than 0 or 1 ([`opus::Head::opusfile_opens`]).
   /// opusfile reads a file's first Opus stream, and refuses the file where
@@ -979,7 +1004,7 @@ impl Muxer {
     for (track, entry) in tracks.iter().enumerate() {
       let (known, later) = entry.codec.uncarried(track);
       // A track gives rise to six entries at most.
-      entries += usize::from(known.is_some()) + usize::from(entry.comment.holds_nul()) + later;
+      entries += known.iter().flatten().count() + usize::from(entry.comment.holds_nul()) + later;
       if let Some(first) = tracks[..track]
         .iter()
         .position(|earlier| earlier.serial == entry.serial)
@@ -1022,9 +1047,17 @@ impl Muxer {
       .iter()
       .position(|entry| matches!(entry.codec, Codec::Opus(_)));
     for (track, entry) in tracks.iter().enumerate() {
-      uncarried.extend(entry.codec.uncarried(track).0.filter(|entry| {
-        !matches!(entry, Uncarried::OpusFamily { .. }) || first_opus == Some(track)
-      }));
+      uncarried.extend(
+        entry
+          .codec
+          .uncarried(track)
+          .0
+          .into_iter()
+          .flatten()
+          .filter(|entry| {
+            !matches!(entry, Uncarried::OpusFamily { .. }) || first_opus == Some(track)
+          }),
+      );
       if entry.comment.holds_nul() {
         uncarried.push(Uncarried::CommentNul { track });
       }
@@ -1779,7 +1812,8 @@ impl Out<'_> {
         2
       }
       Codec::Theora(packets) => {
-        headers[0] = self.put(packets.identification());
+        // Its frame rate reduced, where its terms are past FFmpeg's.
+        headers[0] = self.put(&packets.identification_written());
         headers[1] = self.comment(codec, comment)?;
         headers[2] = self.put(packets.setup());
         3

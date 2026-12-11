@@ -145,6 +145,7 @@
 
 use super::{
   Before, HeaderRefusal, Packet, PacketRefusal, Placed, TickRate, end_of, frame_placement,
+  representable,
 };
 use crate::page::GranulePosition;
 
@@ -178,7 +179,10 @@ impl Header {
   /// A stream of `width` by `height` pixels at `frame_rate` — frames
   /// every seconds — its pixel aspect ratio not stated: `0:1`, as FFmpeg
   /// writes one it does not know ([`Self::with_aspect_ratio`] states
-  /// one).
+  /// one). A frame rate whose terms, reduced, are past FFmpeg's signed
+  /// 32 bits is refused by name
+  /// ([`HeaderRefusal::FrameRateUnrepresentable`]); one that reduces
+  /// within them is written as stated, and read reduced.
   pub fn new(width: u16, height: u16, frame_rate: (u32, u32)) -> Result<Self, HeaderRefusal> {
     if width == 0 || height == 0 {
       return Err(HeaderRefusal::Vp8Dimensions { width, height });
@@ -190,6 +194,9 @@ impl Header {
         denominator,
       });
     }
+    // FFmpeg's reader reduces the terms as it reads them, as unsigned:
+    // kept as stated where the reduced terms are within its time base's.
+    representable(numerator, denominator)?;
     Ok(Self {
       width,
       height,
@@ -544,6 +551,20 @@ mod tests {
         denominator: 0
       })
     );
+    // A frame rate whose terms, reduced, are past FFmpeg's signed 32 bits;
+    // and ones that reduce within them, written as stated.
+    assert_eq!(
+      Header::new(320, 240, (1, 3_000_000_001)),
+      Err(HeaderRefusal::FrameRateUnrepresentable {
+        numerator: 1,
+        denominator: 3_000_000_001
+      })
+    );
+    for rate in [(u32::MAX, u32::MAX), (3_000_000_000, 100_000_000)] {
+      let header = Header::new(320, 240, rate).expect("a rate that reduces");
+      assert_eq!(header.first_packet()[18..22], rate.0.to_be_bytes());
+      assert_eq!(header.first_packet()[22..26], rate.1.to_be_bytes());
+    }
     let header = Header::new(320, 240, (30, 1)).expect("a header");
     assert_eq!(
       header.with_aspect_ratio(1 << 24, 1),

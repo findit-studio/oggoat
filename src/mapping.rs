@@ -268,6 +268,34 @@ impl Instant {
   }
 }
 
+/// The most a term of a time base FFmpeg keeps: 2³¹ − 1, its signed
+/// 32-bit terms' greatest.
+const TIME_BASE_TERM_MAX: u32 = i32::MAX as u32;
+
+/// `numerator / denominator` in lowest terms, both other than zero.
+const fn reduced(numerator: u32, denominator: u32) -> (u32, u32) {
+  let (mut a, mut b) = (numerator, denominator);
+  while b != 0 {
+    (a, b) = (b, a % b);
+  }
+  (numerator / a, denominator / a)
+}
+
+/// A frame rate FFmpeg's reader keeps as stated: its terms reduced, both
+/// within [`TIME_BASE_TERM_MAX`], and those terms; refused by name where
+/// they are not ([`HeaderRefusal::FrameRateUnrepresentable`]). Both terms
+/// are other than zero.
+const fn representable(numerator: u32, denominator: u32) -> Result<(u32, u32), HeaderRefusal> {
+  let (n, d) = reduced(numerator, denominator);
+  if n > TIME_BASE_TERM_MAX || d > TIME_BASE_TERM_MAX {
+    return Err(HeaderRefusal::FrameRateUnrepresentable {
+      numerator,
+      denominator,
+    });
+  }
+  Ok((n, d))
+}
+
 /// Where a mapping's rule puts a packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Placed {
@@ -378,6 +406,26 @@ pub enum HeaderRefusal {
   FlacCommentTooLong {
     /// The comment's bytes.
     bytes: usize,
+  },
+  /// Theora or VP8: a frame rate whose terms, reduced, are not both
+  /// within 2³¹ − 1. FFmpeg keeps a stream's time base in signed 32-bit
+  /// terms, reduced (`avpriv_set_pts_info`): it would read another clock
+  /// than the one stated — of VP8 the nearest it holds, of Theora one of
+  /// 25 frames a second (`theora_header`, `oggparsetheora.c` 94–101 in
+  /// FFmpeg 9.0.1) — and the frames at other times. A rate that reduces
+  /// within them is kept: of VP8 as stated, of Theora written reduced
+  /// where its terms are past them
+  /// ([`Uncarried::TheoraFrameRateReduced`]).
+  ///
+  /// [`Uncarried::TheoraFrameRateReduced`]: crate::mux::Uncarried::TheoraFrameRateReduced
+  #[error(
+    "a frame rate of {numerator}/{denominator}, which reduces to no terms within 2^31 - 1: FFmpeg's reader keeps a time base in signed 32-bit terms"
+  )]
+  FrameRateUnrepresentable {
+    /// The frames.
+    numerator: u32,
+    /// The seconds they take.
+    denominator: u32,
   },
   /// Theora: the first packet is not an identification header — 42 bytes
   /// opening `\x80theora`, version 3.2, a frame rate.
@@ -1018,6 +1066,34 @@ mod tests {
       out.extend_from_slice(packet);
     }
     out
+  }
+
+  /// **A frame rate is held to the terms FFmpeg keeps, reduced**: 25/1,
+  /// 2³¹ − 1 over 1, 4 294 967 295 over itself (1/1), 4 294 967 294 over
+  /// 2 and 3 000 000 000 over 100 000 000 reduce within 2³¹ − 1, and are
+  /// kept; 2³¹ over 1, 1 over 3 000 000 001 and 3 000 000 001 over
+  /// 100 000 001 do not, and are refused by name.
+  #[test]
+  fn a_frame_rate_is_held_to_the_terms_ffmpeg_keeps() {
+    for ((numerator, denominator), kept) in [
+      ((25, 1), Some((25, 1))),
+      ((i32::MAX as u32, 1), Some((i32::MAX as u32, 1))),
+      ((u32::MAX, u32::MAX), Some((1, 1))),
+      ((u32::MAX - 1, 2), Some((i32::MAX as u32, 1))),
+      ((3_000_000_000, 100_000_000), Some((30, 1))),
+      ((1 << 31, 1), None),
+      ((1, 3_000_000_001), None),
+      ((3_000_000_001, 100_000_001), None),
+    ] {
+      assert_eq!(
+        representable(numerator, denominator),
+        kept.ok_or(HeaderRefusal::FrameRateUnrepresentable {
+          numerator,
+          denominator
+        }),
+        "{numerator}/{denominator}"
+      );
+    }
   }
 
   /// **An instant is exact**: 1/30 s and 1/60 s are 16 666 666⅔ ns
