@@ -140,7 +140,8 @@
 //! And a frame after a gap ends on the page the frame before it ends on,
 //! as Theora's does: one longer than that page holds beside it is refused
 //! by name ([`PacketRefusal::GapFrameTooLarge`],
-//! [`super::GAP_FRAME_BYTES_MAX`]).
+//! [`super::GAP_FRAME_BYTES_MAX`]), naming the tick before it, where a
+//! frame the encoder makes takes the gap instead.
 
 use super::{
   Before, HeaderRefusal, Packet, PacketRefusal, Placed, TickRate, end_of, frame_placement,

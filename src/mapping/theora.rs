@@ -69,9 +69,9 @@
 //!   after it — until one is written, every frame after the gap is refused
 //!   the same. So is a frame after a gap longer than the page holds beside
 //!   the end of the frame before it, [`super::GAP_FRAME_BYTES_MAX`] bytes
-//!   ([`PacketRefusal::GapFrameTooLarge`]) — a packet of no bytes at the
-//!   tick before it, which repeats the frame before, takes the gap
-//!   instead;
+//!   ([`PacketRefusal::GapFrameTooLarge`]), naming the tick before it —
+//!   a packet of no bytes there, which repeats the frame before, takes the
+//!   gap instead;
 //! - the stream **ends on a page of no packet**, after the page of its
 //!   last frame: no page of frames is the last, which the reader would
 //!   time forward, and read a gap on a tick early (see [the
@@ -579,10 +579,11 @@ pub(crate) mod tests {
       Err(PacketRefusal::GapFrameTooLarge {
         pts: 13,
         bytes: 64_770,
-        most: 64_769
+        most: 64_769,
+        bridge: 12
       })
     );
-    // A packet of no bytes at the tick before takes the gap.
+    // A packet of no bytes at the tick the refusal names takes the gap.
     let (timeline, placed) = place(timeline, &[], 12).expect("a repeated frame");
     assert_eq!(placed.placement, Placement::WithPrevious);
     let (_, placed) = place(timeline, &large, 13).expect("in step");

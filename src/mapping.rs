@@ -609,16 +609,19 @@ pub enum PacketRefusal {
   /// beside the end of the frame before it ([`GAP_FRAME_BYTES_MAX`]).
   /// FFmpeg's reader reads the gap only where the frame ends on the page
   /// the frame before it ends on (see [`theora`](self::theora#the-page)).
-  /// A frame at the tick before it takes the gap instead, and leaves it
-  /// none — of Theora, a packet of no bytes, which repeats the frame
-  /// before it. Of VP8, a frame after the second invisible frame of a
-  /// run or later shares its page with more of the run, and the framing
-  /// refuses one that does not fit beside them
-  /// ([`PageRefusal::JoinTooLarge`]).
+  ///
+  /// The refusal leaves the timeline as it was. A frame written at
+  /// `bridge`, the tick before this one, takes the gap instead and leaves
+  /// it none — of Theora, a packet of no bytes, which repeats the frame
+  /// before it; of VP8, a frame its encoder makes there — and this frame
+  /// is then taken after it, at any length. Of VP8, a frame after the
+  /// second invisible frame of a run or later shares its page with more
+  /// of the run, and the framing refuses one that does not fit beside
+  /// them ([`PageRefusal::JoinTooLarge`]).
   ///
   /// [`PageRefusal::JoinTooLarge`]: crate::page::PageRefusal::JoinTooLarge
   #[error(
-    "a frame of {bytes} bytes at {pts} ticks after a gap: it must end on the page of the frame before it, which holds {most} at most beside that one's end"
+    "a frame of {bytes} bytes at {pts} ticks after a gap: it must end on the page of the frame before it, which holds {most} at most beside that one's end; a frame at {bridge} ticks, which takes the gap, is to be written first"
   )]
   GapFrameTooLarge {
     /// The frame's presentation time.
@@ -627,6 +630,9 @@ pub enum PacketRefusal {
     bytes: usize,
     /// The longest a frame after a gap can be.
     most: usize,
+    /// The tick before this frame's: a frame there takes the gap, and
+    /// this one follows it in step.
+    bridge: i64,
   },
   /// FLAC: the stream's first frame is presented elsewhere than at zero.
   /// RFC 9639 lets a stream begin later (section 10.1), but FFmpeg's
@@ -811,6 +817,9 @@ pub(crate) const fn frame_placement(
         pts,
         bytes: len,
         most: GAP_FRAME_BYTES_MAX,
+        // A gap lies before `pts`, so the tick before it is after the
+        // frame before: a frame there, short, takes the gap.
+        bridge: pts - 1,
       });
     }
     return Ok(Placement::WithPrevious);

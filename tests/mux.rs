@@ -898,7 +898,8 @@ fn a_refused_call_changes_nothing() {
           refusal: PacketRefusal::GapFrameTooLarge {
             pts: 5,
             bytes: 64_770,
-            most: 64_769
+            most: 64_769,
+            bridge: 4
           }
         }
       );
@@ -3032,24 +3033,41 @@ fn a_frame_after_a_gap_is_as_long_as_a_page_holds_beside_the_one_before() {
       }
       let long = frame(false, 9, len);
       if len > oggoat::mapping::GAP_FRAME_BYTES_MAX {
+        let refusal = muxer.write(0, Packet::new(&long, 6, 1)).map(|_| ());
         assert_eq!(
-          muxer.write(0, Packet::new(&long, 6, 1)).map(|_| ()),
+          refusal,
           Err(MuxRefusal::Packet {
             track: 0,
             refusal: PacketRefusal::GapFrameTooLarge {
               pts: 6,
               bytes: 64_770,
-              most: 64_769
+              most: 64_769,
+              bridge: 5
             }
           }),
+          "{context}"
+        );
+        let Err(MuxRefusal::Packet {
+          refusal: PacketRefusal::GapFrameTooLarge { bridge, .. },
+          ..
+        }) = refusal
+        else {
+          unreachable!()
+        };
+        // The tick the refusal names, which its text names too.
+        assert!(
+          refusal
+            .unwrap_err()
+            .to_string()
+            .contains("a frame at 5 ticks, which takes the gap, is to be written first"),
           "{context}"
         );
         let repeat = match video {
           Kind::Vp8 => frame(false, 8, 20),
           _ => Vec::new(),
         };
-        write(&mut muxer, 0, &repeat, 5, 1, &mut out);
-        times.push(5);
+        write(&mut muxer, 0, &repeat, bridge, 1, &mut out);
+        times.push(bridge);
       }
       write(&mut muxer, 0, &long, 6, 1, &mut out);
       times.push(6);

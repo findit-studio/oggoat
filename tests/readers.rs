@@ -35,11 +35,12 @@
 //! (`libraries_play`) — fifteen laws. Each library opens a file's first
 //! stream of its codec, and no other: of a file of two Opus tracks
 //! (`an_empty_opus_track_beside_another_is_reported_or_refused`), the
-//! second is read by FFmpeg alone. The other nine laws write no stream
+//! second is read by FFmpeg alone. The other ten laws write no stream
 //! either library opens — FLAC (`flac_reads_back_by_every_reader`,
 //! `a_flac_stream_that_begins_late_is_refused`), Theora
 //! (`theora_reads_back_by_every_reader`,
-//! `a_theora_header_is_as_long_as_ffmpegs_reader_keeps`), VP8
+//! `a_theora_header_is_as_long_as_ffmpegs_reader_keeps`,
+//! `a_frame_too_long_after_a_gap_is_taken_after_a_frame_at_the_tick_named`), VP8
 //! (`vp8_reads_back_by_every_reader`,
 //! `vp8_runs_are_counted_as_ffmpegs_writer_counts_them`,
 //! `vp8_with_invisible_frames_reads_back_by_every_reader`), and both
@@ -3134,6 +3135,126 @@ fn a_frame_refused_after_a_gap_is_taken_after_a_frame_at_the_tick_named() {
         assert_eq!(ours.0, pts, "{context}: picture {number}'s time");
       }
     }
+  }
+}
+
+/// **A frame too long to follow a gap is taken after a frame at the tick
+/// its refusal names**: libtheora's frames of noise, each longer than a
+/// page holds beside the frame before it ([`GAP_FRAME_BYTES_MAX`]), the
+/// first two at ticks 0 and 1 and the third at 10. The third is refused
+/// by name ([`PacketRefusal::GapFrameTooLarge`]), naming tick 9 in its
+/// field and its text, and refused the same when offered again; a packet
+/// of no bytes written at the tick named takes the gap, and the same
+/// frame is then taken. FFmpeg's demuxer reads the four packets at 0, 1,
+/// 9 and 10, and FFmpeg decodes the encoder's three pictures at 0, 1 and
+/// 10, each as it decodes FFmpeg's own file of them.
+///
+/// Before this law the refusal named no tick, where the refusals of the
+/// other gaps did.
+///
+/// [`GAP_FRAME_BYTES_MAX`]: oggoat::mapping::GAP_FRAME_BYTES_MAX
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn a_frame_too_long_after_a_gap_is_taken_after_a_frame_at_the_tick_named() {
+  let law = "a_frame_too_long_after_a_gap_is_taken_after_a_frame_at_the_tick_named";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["libtheora"]) {
+    return;
+  }
+  let encoded = tools.encode(
+    &["testsrc2=size=320x240:rate=25:duration=0.12,noise=alls=100:allf=t+u"],
+    &["-c:v", "libtheora", "-q:v", "10"],
+  );
+  let frames = packets_of(&encoded, 0);
+  assert_eq!(frames.len(), 3, "the encoder's frames");
+  assert!(
+    frames
+      .iter()
+      .all(|frame| frame.data.len() > oggoat::mapping::GAP_FRAME_BYTES_MAX),
+    "frames too long to follow a gap"
+  );
+  let tracks = [Track::new(
+    Serial::new(serial(0)),
+    codec(&encoded.streams[0]),
+  )];
+  let mut writer = Writer::open(Vec::new(), &tracks, Options::default()).expect("a table");
+  for (frame, pts) in frames[..2].iter().zip(0..) {
+    writer
+      .write(0, Packet::new(&frame.data, pts, 1))
+      .expect("a frame in step");
+  }
+  let long = &frames[2].data;
+  for _ in 0..2 {
+    let refused = writer
+      .write(0, Packet::new(long, 10, 1))
+      .expect_err("a frame too long after a gap");
+    assert!(
+      refused
+        .to_string()
+        .ends_with("a frame at 9 ticks, which takes the gap, is to be written first"),
+      "{refused}"
+    );
+    let WriteError::Refused(refused) = refused else {
+      panic!("{refused}")
+    };
+    assert_eq!(
+      refused,
+      MuxRefusal::Packet {
+        track: 0,
+        refusal: PacketRefusal::GapFrameTooLarge {
+          pts: 10,
+          bytes: long.len(),
+          most: oggoat::mapping::GAP_FRAME_BYTES_MAX,
+          bridge: 9,
+        },
+      }
+    );
+  }
+  writer
+    .write(0, Packet::new(&[], 9, 1))
+    .expect("a packet of no bytes at the tick named");
+  writer
+    .write(0, Packet::new(long, 10, 1))
+    .expect("the frame, in step");
+  let (bytes, report) = writer.finish_into_sink().expect("an end");
+  assert_eq!(report.uncarried().len(), 1, "{report:?}");
+  assert!(
+    matches!(report.uncarried()[0], Uncarried::EncoderComment { .. }),
+    "{report:?}"
+  );
+  let path = encoded.dir.path().join("bridged.ogg");
+  std::fs::write(&path, bytes).expect("the file");
+  let probed = tools.probe(&path);
+  assert!(
+    only_keyframes_mended(&probed.complaints),
+    "{}",
+    probed.complaints
+  );
+  let read = probed.packets_of(0);
+  let written: [(&[u8], i64); 4] = [
+    (&frames[0].data, 0),
+    (&frames[1].data, 1),
+    (&[], 9),
+    (long, 10),
+  ];
+  assert_eq!(read.len(), written.len());
+  for (number, (read, (data, pts))) in read.iter().zip(written).enumerate() {
+    assert_eq!(read.data, data, "packet {number}");
+    assert_eq!(read.pts, Some(pts), "packet {number}");
+  }
+  let (reference, _) = tools.decode(&encoded.ffmpeg_ogg);
+  let reference = decoded_frames(&reference);
+  let (pictures, complaints) = tools.decode_at_read_times(&path);
+  // The key frame after the gap ends on the page of the frame before it,
+  // which FFmpeg's reader takes for no key frame's.
+  assert!(only_keyframes_mended(&complaints), "{complaints}");
+  let pictures = decoded_frames(&pictures);
+  assert_eq!(pictures.len(), 3);
+  assert_eq!(reference.len(), 3);
+  for (number, ((ours, theirs), pts)) in pictures.iter().zip(&reference).zip([0, 1, 10]).enumerate()
+  {
+    assert_eq!(ours.1, theirs.1, "picture {number}");
+    assert_eq!(ours.0, pts, "picture {number}'s time");
   }
 }
 
