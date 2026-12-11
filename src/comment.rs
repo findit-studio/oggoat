@@ -40,10 +40,16 @@
 //! of chapters, one of each number, in the order of their header pages.
 //!
 //! So two definitions of one chapter — the comment's own and a field, two
-//! fields, or, among the comments of a file, two streams' — are kept
-//! where the reader ends with what each states: the same start, and the
-//! same title or none. Where it ends otherwise it keeps one and drops the
-//! other, and the comment is refused by name
+//! fields, or, among the comments of a file, two streams' — are judged
+//! by the chapter the reader ends with: each is kept where the reader
+//! ends with what it states, the same start, and the same title where it
+//! states one. A start field states none, and neither does a chapter of
+//! the comment's own of no title: a title read after it titles the
+//! chapter, as the reader reads it. A start a definition after a title
+//! states drops that title, which it keeps no title before — so of two
+//! streams, an earlier one's title and a later one's chapter of no title
+//! are a title dropped. Where the reader drops what a definition states
+//! — a start, or a title — the comment is refused by name
 //! ([`CommentRefusal::ChapterConflict`]; a muxer judges every track's
 //! comment together, `mux::MuxOpenError::ChapterConflict`).
 //!
@@ -77,16 +83,30 @@
 //! - **it is a picture the reader does not read as written**: a
 //!   `METADATA_BLOCK_PICTURE` field, in any case, is no field to the
 //!   reader but a picture, the base64 of a FLAC picture block
-//!   (`ff_flac_parse_picture`, `flac_picture.c`). It drops one that is not
-//!   base64 to its padding, or not a whole block with a MIME type it
-//!   knows and data; it reads a type past 20 as 0, and a description up
-//!   to a NUL ([`CommentLoss::Picture`]). Of a picture it keeps the type,
-//!   the description, the width, the height and the data; the MIME type
+//!   (`ff_flac_parse_picture`, `flac_picture.c`). It decodes the base64
+//!   up to its first character that is none of the alphabet's, passing
+//!   over a last one left of a group that makes no byte, and drops the
+//!   picture where that character is other than `=` or a NUL — after a
+//!   `=`, whatever follows it is passed over (`av_base64_decode`,
+//!   `base64.c`). It drops a block with no MIME type it knows, or no
+//!   data within the block, and passes over bytes after the data; it
+//!   reads a type past 20 as 0, and a description up to a NUL
+//!   ([`CommentLoss::Picture`]). Of a picture it keeps the type, the
+//!   description, the width, the height and the data; the MIME type
 //!   chooses its decoder, and the depth and the count of colours it has
 //!   no place for, of any picture.
 //!
 //! A field the reader takes for a chapter's is read as the chapter, and
 //! not as a field.
+//!
+//! A field the reader renames, and that meets no other field of the
+//! name it gives it, is not reported: its value is kept whole, under the
+//! reader's name. `TRACKNUMBER=3` alone is read as `track`, and a caller
+//! that asks FFmpeg's reader for `TRACKNUMBER` finds none — so with
+//! `ALBUMARTIST`, `DISCNUMBER`, `DISCSUBTITLE` and `DESCRIPTION`. The
+//! rename is the reader's own, of every file, and loses nothing a
+//! caller wrote; only a rename that meets another field is a loss
+//! ([`CommentLoss::Merged`]).
 //!
 //! # Encoding
 //!
@@ -251,8 +271,11 @@ pub enum CommentLoss {
   /// The value holds a `;`, which the reader joins merged values with:
   /// the field reads as two would.
   Semicolon,
-  /// A `METADATA_BLOCK_PICTURE` the reader drops, or reads another type
-  /// or a shorter description of.
+  /// A `METADATA_BLOCK_PICTURE` FFmpeg's reader drops, or reads another
+  /// type or a shorter description of. One the reader reads as its block
+  /// states it is not reported, whatever bytes follow the block's data
+  /// or the base64's padding: the reader passes them over, as it does
+  /// the last character of base64 left of a group.
   Picture,
 }
 
@@ -645,7 +668,8 @@ enum Definition<'a> {
   /// defined by then.
   Title(&'a [u8]),
   /// A chapter of the comment's own: its start, and its title as read,
-  /// which a title of no byte is not.
+  /// where it states one — a title of no byte it does not. Of no title,
+  /// it states only its start, as a start field does.
   Chapter(i64, Option<&'a [u8]>),
 }
 
@@ -669,9 +693,11 @@ pub(crate) struct Conflict {
 /// The reader keeps a chapter of each number: the last start of it
 /// defines it, and the last title after that start titles it. A start of
 /// another time, or a title other than the one it ends with — the
-/// comment's own chapter's, or a field's after a start — is not kept. A
-/// chapter defined once is kept as it is, so only a number defined twice
-/// is looked into.
+/// comment's own chapter's, or a field's after a start — is not kept;
+/// a definition that states no title — a start field, a chapter of the
+/// comment's own of no title — is kept whatever title the chapter ends
+/// with. A chapter defined once is kept as it is, so only a number
+/// defined twice is looked into.
 pub(crate) fn conflict<'t, 'a: 't>(
   table: impl Iterator<Item = (usize, &'t Comment<'a>)> + Clone,
 ) -> Option<Conflict> {
@@ -754,7 +780,10 @@ fn conflict_of<'t, 'a: 't>(
           if start_ms != kept.start_ms {
             Some(kept.start)
           } else {
-            (own != title).then(|| kept.titled())
+            // A chapter of no title states only its start.
+            own
+              .is_some_and(|own| Some(own) != title)
+              .then(|| kept.titled())
           }
         }
         // A title before any start is a field of its own.
@@ -932,11 +961,11 @@ const PICTURE_TYPES: [&[u8]; 10] = [
 /// Whether FFmpeg's reader reads a picture field's value as it is
 /// written (`vorbis_parse_single_comment`, `oggparsevorbis.c` 113–131;
 /// `av_base64_decode`, `base64.c`; `ff_flac_parse_picture`,
-/// `flac_picture.c` 32–150): base64 to its padding, of a FLAC picture
-/// block — a type it names (20 at most), a MIME type it knows, a
-/// description of no NUL, a width and a height a signed 32 bits state,
-/// the depth and the colours, and data of a byte at least, which ends the
-/// block.
+/// `flac_picture.c` 32–150): base64 the reader decodes ([`Base64`]), of
+/// a FLAC picture block — a type it names (20 at most), a MIME type it
+/// knows, a description of no NUL, a width and a height a signed 32 bits
+/// state, the depth and the colours, and data of a byte at least within
+/// the block, after which the reader passes over what is left.
 #[cfg(feature = "alloc")]
 fn picture_reads(value: &[u8]) -> bool {
   let Some(block) = Base64::new(value) else {
@@ -976,28 +1005,30 @@ fn picture_reads(value: &[u8]) -> bool {
         && width <= i32::MAX as usize
         && height <= i32::MAX as usize
         && data > 0
-        && data_end == block.len(),
+        && data_end <= block.len(),
     )
   };
   reads() == Some(true)
 }
 
-/// Base64 text, as FFmpeg's `av_base64_decode` reads it: up to the first
-/// `=`, or the end.
+/// Base64 text, as FFmpeg's `av_base64_decode` reads it: the characters
+/// of the alphabet up to the first that is not, a last one left of a
+/// group of four making no byte.
 #[cfg(feature = "alloc")]
 struct Base64<'a>(&'a [u8]);
 
 #[cfg(feature = "alloc")]
 impl<'a> Base64<'a> {
-  /// The text of `value` the reader decodes, where it decodes it all:
-  /// nothing but padding after it, and no character left over that makes
-  /// no byte.
+  /// The text of `value` the reader decodes, where it takes what it
+  /// decodes: the first character after it is a `=` or a NUL, which ends
+  /// the reader's string, or there is none. The reader refuses the value
+  /// where it is any other (`base64.c` 74–138, `map2`).
   fn new(value: &'a [u8]) -> Option<Self> {
     let text = value
       .iter()
       .take_while(|&&byte| sextet(byte).is_some())
       .count();
-    (value[text..].iter().all(|&byte| byte == b'=') && text % 4 != 1).then(|| Self(&value[..text]))
+    matches!(value.get(text), None | Some(b'=' | 0)).then(|| Self(&value[..text]))
   }
 
   /// The bytes it decodes to.
@@ -1195,7 +1226,7 @@ mod tests {
   /// the chapter without; a negative number as well. A definition the
   /// reader keeps beside the other — the same start, a title before its
   /// chapter is defined, a start of a value `sscanf` does not read, a
-  /// field of no value — is the caller's.
+  /// field of no value, a name of eleven bytes — is the caller's.
   #[test]
   fn a_chapter_defined_twice_otherwise_is_refused() {
     let chapters = [
@@ -1252,6 +1283,9 @@ mod tests {
       ("CHAPTER1", "00:00:10.000"),
       ("CHAPTERS", "00:00:10.000"),
       ("CHAPTERxx1", "00:00:10.000"),
+      // Eleven bytes: no start, as `ogm_chapter` takes one of ten at
+      // most, and no title, which ends in `NAME` — a field.
+      ("CHAPTER0010", "00:00:05.000"),
     ] {
       assert_eq!(judge(&[(name, value)]), Ok(()), "{name}={value}");
     }
@@ -1376,7 +1410,8 @@ mod tests {
 
   /// **What FFmpeg's reader does not keep of a field is told, each by its
   /// place**: an empty value — a chapter's title too — a name another
-  /// field's in another case, or one the reader renames to it, a value of
+  /// field's in another case, or one the reader renames to it (each of
+  /// the five the reader renames), a value of
   /// a `;`, a picture it does not read as written. A field it keeps as
   /// written is not told of, nor is one it takes for a chapter's: a
   /// start, or a title after the start of its chapter — in this comment,
@@ -1443,15 +1478,42 @@ mod tests {
     let mut told = Vec::new();
     kept.losses([].iter(), |at, loss| told.push((at, loss)));
     assert_eq!(told, []);
+    // Each name the reader renames (`ff_vorbiscomment_metadata_conv`,
+    // listed here as FFmpeg lists them) beside the name it renames it to:
+    // merged, both ways.
+    for pair in [
+      [("ALBUMARTIST", "a"), ("album_artist", "b")],
+      [("TRACKNUMBER", "a"), ("track", "b")],
+      [("DISCNUMBER", "a"), ("disc", "b")],
+      [("DISCSUBTITLE", "a"), ("disc_subtitle", "b")],
+      [("DESCRIPTION", "a"), ("comment", "b")],
+    ] {
+      let mut told = Vec::new();
+      Comment::new()
+        .with_fields(&pair)
+        .losses([].iter(), |at, loss| told.push((at, loss)));
+      assert_eq!(
+        told,
+        [
+          (field(0), CommentLoss::Merged { with: 1 }),
+          (field(1), CommentLoss::Merged { with: 0 }),
+        ],
+        "{pair:?}"
+      );
+    }
   }
 
-  /// **A picture is read as written only where FFmpeg's reader reads all
-  /// of it**: base64 to its padding, a whole block, a type it names, a
-  /// MIME type it knows, a description of no NUL, a width and a height of
-  /// 31 bits, data. Each departure from a block it reads is told apart.
+  /// **A picture is reported only where FFmpeg's reader reads other than
+  /// its block**: base64 the reader decodes — up to a `=`, whatever
+  /// follows it, a NUL or the end, a last character left of a group
+  /// passed over — of a block of a type it names, a MIME type of the ten
+  /// it knows (`ff_id3v2_mime_tags`, listed here as FFmpeg lists them), a
+  /// description of no NUL, a width and a height of 31 bits, and data
+  /// within the block, whatever follows the data. Each departure from a
+  /// block it reads is told apart, and so is base64 it refuses.
   #[test]
   #[cfg(feature = "alloc")]
-  fn a_picture_is_read_as_written_only_where_ffmpegs_reader_reads_all_of_it() {
+  fn a_picture_is_reported_only_where_ffmpegs_reader_reads_other_than_its_block() {
     use std::format;
 
     let block = |kind, mime: &[u8], description: &[u8], size, data: &[u8]| {
@@ -1460,8 +1522,22 @@ mod tests {
     let reads = |block: &[u8]| picture_reads(base64(block).as_bytes());
     let good = block(3, b"image/png", b"front", (1, 1), b"data");
     assert!(reads(&good));
-    for mime in PICTURE_TYPES {
-      assert!(reads(&block(0, mime, b"", (1, 1), b"d")), "{mime:?}");
+    for mime in [
+      "image/gif",
+      "image/jpeg",
+      "image/jpg",
+      "image/jxl",
+      "image/png",
+      "image/tiff",
+      "image/bmp",
+      "image/webp",
+      "JPG",
+      "PNG",
+    ] {
+      assert!(
+        reads(&block(0, mime.as_bytes(), b"", (1, 1), b"d")),
+        "{mime}"
+      );
     }
     assert!(reads(&block(20, b"image/jpeg", b"", (1, 1), b"d")));
     // FFmpeg compares a MIME type up to a NUL.
@@ -1473,10 +1549,23 @@ mod tests {
       (i32::MAX as u32, 1),
       b"d"
     )));
-    // Unpadded base64, and padding past it.
+    // Bytes after the data, which the reader passes over.
+    assert!(reads(&[&good[..], b"trail"].concat()));
+    // Unpadded base64; padding past it, and anything after a `=`; a NUL,
+    // which ends the reader's string.
     let text = base64(&good);
-    assert!(picture_reads(text.trim_end_matches('=').as_bytes()));
-    assert!(picture_reads(format!("{text}==").as_bytes()));
+    assert!(text.ends_with('='));
+    let bare = text.trim_end_matches('=');
+    for text in [
+      bare.into(),
+      format!("{text}=="),
+      format!("{text}xyz"),
+      format!("{text}=garbage"),
+      format!("{bare}=*"),
+      format!("{bare}\0*"),
+    ] {
+      assert!(picture_reads(text.as_bytes()), "{text:?}");
+    }
     for (case, block) in [
       ("type", block(21, b"image/png", b"", (1, 1), b"d")),
       ("mime", block(3, b"image/PNG", b"", (1, 1), b"d")),
@@ -1486,19 +1575,22 @@ mod tests {
       ("width", block(3, b"image/png", b"", (1 << 31, 1), b"d")),
       ("height", block(3, b"image/png", b"", (1, 1 << 31), b"d")),
       ("no data", block(3, b"image/png", b"", (1, 1), b"")),
-      ("past the data", [&good[..], b"x"].concat()),
       ("short of the data", good[..good.len() - 1].to_vec()),
       ("short", good[..20].to_vec()),
     ] {
       assert!(!reads(&block), "{case}");
     }
+    // The reader refuses base64 that stops at a character of none of the
+    // alphabet's other than `=` and a NUL: a space, a line's end, a
+    // character of the URL-safe alphabet.
+    let half = bare.len() / 2;
     for text in [
       String::new(),
-      format!("{text}x"),
-      format!("{text}=x"),
       format!(" {text}"),
-      format!("{}\0", text.trim_end_matches('=')),
-      text.replace('+', "-").replace('/', "_") + "-_",
+      format!("{bare}*"),
+      format!("{bare}\n"),
+      format!("{}\n{}", &bare[..half], &bare[half..]),
+      format!("{}-{}", &bare[..half], &bare[half..]),
     ] {
       assert!(!picture_reads(text.as_bytes()), "{text:?}");
     }
@@ -1508,7 +1600,13 @@ mod tests {
     let text = base64(&whole);
     assert_eq!(whole.len() % 3, 0);
     assert!(picture_reads(text.as_bytes()));
-    assert!(!picture_reads(format!("{text}A").as_bytes()));
+    assert!(picture_reads(format!("{text}A").as_bytes()));
+    assert!(picture_reads(format!("{text}A=").as_bytes()));
+    // Two make a byte, which the block reads as more after its data.
+    assert!(picture_reads(format!("{text}AA").as_bytes()));
+    // Its last group cut to a character, which the reader passes over:
+    // it decodes a group short, and short of the data.
+    assert!(!picture_reads(&text.as_bytes()[..text.len() - 3]));
   }
 
   /// **A buffer shorter than the comment is refused, and not written**.

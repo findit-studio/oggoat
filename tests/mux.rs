@@ -1762,7 +1762,10 @@ fn the_end_comes_in_the_order_of_the_last_packets() {
 /// otherwise — another start, another title, a title field of a later
 /// track's — are refused by name, the definition the reader keeps named,
 /// in the order the reader reads the comments, a Theora track's first.
-/// The same definition twice, and chapters of other numbers, are taken.
+/// The same definition twice, and chapters of other numbers, are taken;
+/// and so is a chapter of no title read before one of a title, or before
+/// a title field — it states only its start, as a start field does —
+/// where the other way round the later start drops the title, refused.
 /// And what the reader loses of each comment's fields is reported by its
 /// place, in the table's order, where a field is a field to the reader —
 /// a title field of a chapter a comment read before it defines is the
@@ -1829,12 +1832,16 @@ fn chapters_are_judged_across_the_table_and_what_a_field_loses_is_reported() {
     .map(|_| ()),
     conflict(0, 1, CommentAt::Field(0), CommentAt::Chapter(0))
   );
-  // The same definition twice, and other numbers, are taken.
+  // The same definition twice, and other numbers, are taken; and a
+  // chapter of no title before a title, of a chapter or of a field.
   let same = [("CHAPTER001", "00:00:00.000"), ("CHAPTER001NAME", "first")];
+  let named = [("CHAPTER001NAME", "first")];
   for (a, b) in [
     (chapters(&first), chapters(&first)),
     (chapters(&first), chapters(&other)),
     (chapters(&first), Comment::new().with_fields(&same)),
+    (chapters(&untitled), chapters(&first)),
+    (chapters(&untitled), Comment::new().with_fields(&named)),
   ] {
     let muxer = open(&[track(1, Kind::Opus, a), track(2, Kind::Vorbis, b)]).expect("a table");
     assert_eq!(muxer.report().uncarried(), []);
