@@ -1701,7 +1701,11 @@ fn two_flacs(sink: Sink, blocks: [flac::StreamInfo; 2], frames: [u32; 2]) -> Fla
 /// - of the same blocks and two frames and four, 8192 samples and no
 ///   MD5, the MD5 dropped reported ([`Uncarried::FlacMd5Dropped`]), and
 ///   16 384 samples; and of four frames and none, 16 384 samples past the
-///   block's, the MD5 dropped, and no total of none.
+///   block's, the MD5 dropped, and no total of none;
+/// - of a block of 2³² + 12 288 samples and an MD5 and three frames, and a
+///   block of no total and an MD5 and none (REVIEW-7, 62): written at open
+///   of no total — none of the total's high bits left — and restated to
+///   12 288 samples and no MD5, and to no MD5, each MD5 dropped reported.
 ///
 /// Over a sink that cannot seek nothing is owed, and the stream is held
 /// to its block: of three frames, written as before; of two, refused at
@@ -1755,6 +1759,25 @@ fn over_a_sink_that_seeks_a_flac_tracks_first_page_is_restated_at_its_end() {
     assert_eq!(oracle.1, [], "{frames:?}");
     assert_eq!(patched(seeks), oracle.0, "{frames:?}: patched");
   }
+
+  // A total of 2³² or more, and a track of no frame that states an MD5.
+  let large = info
+    .with_total_samples((1 << 32) + 3 * 4096, Some(md5))
+    .expect("a total");
+  let empty = info.with_total_samples(0, Some(md5)).expect("a total");
+  let seeks = two_flacs(Sink::Seekable, [large, empty], [3, 0]);
+  let unknown = two_flacs(Sink::Unseekable, [none, none], [3, 0]);
+  assert_eq!(seeks.0, unknown.0, "as written");
+  assert_eq!(
+    seeks.2,
+    [
+      Uncarried::NoPackets { track: 1 },
+      Uncarried::FlacMd5Dropped { track: 1 },
+      Uncarried::FlacMd5Dropped { track: 0 },
+    ]
+  );
+  let oracle = two_flacs(Sink::Unseekable, [samples(3 * 4096), none], [3, 0]);
+  assert_eq!(patched(seeks), oracle.0, "patched");
 
   // Over a sink that cannot seek, the block holds the stream to it.
   let tracks = [Track::new(Serial::new(1), Codec::Flac(handed))];

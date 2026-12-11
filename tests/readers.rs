@@ -1751,11 +1751,34 @@ fn a_flac_stream_is_held_to_the_samples_its_streaminfo_states() {
 ///   reads the samples they hold, to their end, and checks no MD5;
 ///   libavformat hands out the block of no total and their duration;
 ///   FFmpeg decodes them.
+/// - **every frame of a block stating 2³² + 9261, the file cut off before
+///   `finish`** (REVIEW-7, 62): the page as written at open, of no total —
+///   none of the total's high bits left. libFLAC and libavformat read a
+///   total of 0, as of the cut above.
+/// - **a second track of no frame, whose block states an MD5 and a total
+///   of 0** (REVIEW-7, 62): its page restated to no MD5, the MD5 dropped
+///   reported by name beside the track of no packet
+///   ([`Uncarried::NoPackets`]). libFLAC reads it of no MD5, and no
+///   sample, and checks none; libavformat hands out that block. The first
+///   track reads as of every frame.
+/// - **the first frame alone, over a file opened to append** (REVIEW-7,
+///   63 and 64; on Unix): the patch's first byte goes to the file's end,
+///   the writer stands one byte past where it wrote it, and `finish` stops
+///   there with [`WriteError::Moved`] — the report, the MD5 dropped,
+///   handed back with the error. The file is the stream as written at
+///   open and one byte after it: libFLAC reads 1024 samples of no total
+///   and no MD5, libavformat hands out that block and 1024, and FFmpeg
+///   decodes 1024.
 ///
 /// Before this law a caller that did not know the samples at open wrote
 /// the block of no total and no MD5, and lost the MD5 of a stream whose
 /// every frame came; or the block as handed over, and had a stream of
-/// fewer frames refused at its end, the file left unfinished.
+/// fewer frames refused at its end, the file left unfinished. Before
+/// REVIEW-7's cases a writer that left the high bits of a total of 2³² or
+/// more in the page written at open, or that kept the MD5 of a track of
+/// no frame and a total of 0, passed it; and over a file opened to append
+/// the writer wrote a whole first page after the stream's last, and the
+/// report was lost with the writer.
 #[test]
 #[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
 fn over_a_file_a_flac_tracks_streaminfo_is_restated_of_the_samples_written() {
@@ -1788,10 +1811,10 @@ fn over_a_file_a_flac_tracks_streaminfo_is_restated_of_the_samples_written() {
   assert_ne!(finished.md5(), [0; 16]);
   let options = Options::default().with_page_duration(Duration::from_millis(50));
   let tracks = [Track::new(Serial::new(serial(0)), Codec::Flac(finished))];
-  let open = |name: &str| {
+  let open = |name: &str, tracks: &[Track<'_>]| {
     let path = encoded.dir.path().join(name);
     let sink = std::fs::File::create(&path).expect("a file");
-    let writer = Writer::open_seekable(sink, &tracks, options).expect("a table");
+    let writer = Writer::open_seekable(sink, tracks, options).expect("a table");
     (writer, path)
   };
   let write = |writer: &mut Writer<std::fs::File>, frames: &[&EncodedPacket]| {
@@ -1821,11 +1844,8 @@ fn over_a_file_a_flac_tracks_streaminfo_is_restated_of_the_samples_written() {
     )
   };
   // What every reader reads of a file whose block is `block`, of
-  // `samples` samples written.
-  let read_as = |path: &Path, block: flac::StreamInfo, samples: i64| {
-    let bytes = std::fs::read(path).expect("the file");
-    let first = &support::pages(&bytes)[0];
-    assert_eq!(first.body[17..], block.first_packet(1)[17..], "the page");
+  // `samples` samples written, and `after` the bytes after its stream.
+  let read_as = |path: &Path, block: flac::StreamInfo, samples: i64, after: &[u8]| {
     if let Some(read) = tools.flac(path, serial(0)) {
       assert_eq!(read, flac_plays(&block, [0, 1024, samples]), "libFLAC");
     }
@@ -1840,41 +1860,144 @@ fn over_a_file_a_flac_tracks_streaminfo_is_restated_of_the_samples_written() {
         "libavformat"
       );
     }
+    let bytes = std::fs::read(path).expect("the file");
+    let stream = bytes
+      .strip_suffix(after)
+      .expect("the bytes after the stream");
+    let first = &support::pages(stream)[0];
+    assert_eq!(first.body[17..], block.first_packet(1)[17..], "the page");
     let (count, md5) = decoded(path);
     assert_eq!(count as i64, samples, "FFmpeg's decoder");
     md5
   };
 
   // Every frame: the block as handed over.
-  let (mut writer, path) = open("every.ogg");
+  let (mut writer, path) = open("every.ogg", &tracks);
   write(&mut writer, &frames);
   let (sink, report) = writer.finish_into_sink().expect("an end");
   drop(sink);
   assert!(report.is_empty(), "{report:?}");
-  assert_eq!(read_as(&path, finished, 9261), digest);
+  assert_eq!(read_as(&path, finished, 9261, b""), digest);
 
   // The first frame alone: the samples written, and no MD5, reported.
-  let (mut writer, path) = open("first.ogg");
+  let (mut writer, path) = open("first.ogg", &tracks);
   write(&mut writer, &frames[..1]);
   let (sink, report) = writer.finish_into_sink().expect("an end");
   drop(sink);
   assert_eq!(report.uncarried(), [Uncarried::FlacMd5Dropped { track: 0 }]);
   let restated = finished.with_total_samples(1024, None).expect("a total");
-  read_as(&path, restated, 1024);
+  read_as(&path, restated, 1024, b"");
 
   // Every frame, the file cut off before its end: the block of no total.
-  let (mut writer, path) = open("cut.ogg");
+  let cut = |name: &str, tracks: &[Track<'_>]| {
+    let (mut writer, path) = open(name, tracks);
+    write(&mut writer, &frames);
+    drop(writer.into_sink());
+    let bytes = std::fs::read(&path).expect("the file");
+    let pages = support::pages(&bytes);
+    let samples = pages.last().expect("a page").granule as i64;
+    assert!(
+      pages.len() > 3 && (1024..9261).contains(&samples),
+      "{samples}"
+    );
+    (path, samples)
+  };
+  let (path, samples) = cut("cut.ogg", &tracks);
+  let unknown = finished.with_total_samples(0, None).expect("a total");
+  read_as(&path, unknown, samples, b"");
+
+  // A block of a total of 2³² or more, cut off so: no total, of none of
+  // its bits.
+  let large = finished
+    .with_total_samples((1 << 32) + 9261, Some(finished.md5()))
+    .expect("a total");
+  let (path, samples) = cut(
+    "large.ogg",
+    &[Track::new(Serial::new(serial(0)), Codec::Flac(large))],
+  );
+  read_as(&path, unknown, samples, b"");
+
+  // A second track of no frame, whose block states an MD5 and no total:
+  // restated to no MD5, the MD5 dropped reported.
+  let stated = finished
+    .with_total_samples(0, Some(finished.md5()))
+    .expect("a total");
+  let both = [
+    Track::new(Serial::new(serial(0)), Codec::Flac(finished)),
+    Track::new(Serial::new(serial(1)), Codec::Flac(stated)),
+  ];
+  let (mut writer, path) = open("empty.ogg", &both);
   write(&mut writer, &frames);
-  drop(writer.into_sink());
+  let (sink, report) = writer.finish_into_sink().expect("an end");
+  drop(sink);
+  assert_eq!(
+    report.uncarried(),
+    [
+      Uncarried::NoPackets { track: 1 },
+      Uncarried::FlacMd5Dropped { track: 1 }
+    ]
+  );
+  if let Some(read) = tools.flac(&path, serial(0)) {
+    assert_eq!(read, flac_plays(&finished, [0, 1024, 9261]), "libFLAC");
+  }
+  if let Some(read) = tools.flac(&path, serial(1)) {
+    assert_eq!(read, flac_plays(&unknown, [0, 0, 0]), "libFLAC");
+  }
+  if let Some(read) = tools.avformat(&path) {
+    assert_eq!(read.refused, None);
+    let blocks: Vec<&[u8]> = read
+      .streams
+      .iter()
+      .map(|stream| &stream.extradata[..])
+      .collect();
+    let (whole, empty) = (finished.first_packet(1), unknown.first_packet(1));
+    assert_eq!(blocks, [&whole[17..], &empty[17..]], "libavformat");
+  }
   let bytes = std::fs::read(&path).expect("the file");
   let pages = support::pages(&bytes);
-  let samples = pages.last().expect("a page").granule as i64;
-  assert!(
-    pages.len() > 3 && (1024..9261).contains(&samples),
-    "{samples}"
+  let firsts: Vec<(u32, &[u8])> = pages
+    .iter()
+    .filter(|page| page.is_first())
+    .map(|page| (page.serial, &page.body[17..]))
+    .collect();
+  assert_eq!(
+    firsts,
+    [
+      (serial(0), &finished.first_packet(1)[17..]),
+      (serial(1), &unknown.first_packet(1)[17..])
+    ],
+    "the pages"
   );
-  let unknown = finished.with_total_samples(0, None).expect("a total");
-  read_as(&path, unknown, samples);
+
+  // The first frame alone, over a file opened to append: the patch's
+  // first byte goes to the file's end, and the writer stops there, the
+  // report handed back with the error.
+  #[cfg(unix)]
+  {
+    let path = encoded.dir.path().join("append.ogg");
+    let sink = std::fs::OpenOptions::new()
+      .create_new(true)
+      .append(true)
+      .open(&path)
+      .expect("a file");
+    let mut writer = Writer::open_seekable(sink, &tracks, options).expect("a table");
+    write(&mut writer, &frames[..1]);
+    let error = writer.finish_into_sink().expect_err("the writer moved");
+    let length = std::fs::metadata(&path).expect("the file").len();
+    assert!(
+      matches!(
+        *error.error(),
+        WriteError::Moved { expected: 1, found } if found == length
+      ),
+      "{error:?}"
+    );
+    assert_eq!(
+      error.report().map(MuxReport::uncarried),
+      Some(&[Uncarried::FlacMd5Dropped { track: 0 }][..])
+    );
+    drop(error.into_sink());
+    read_as(&path, unknown, 1024, b"O");
+  }
 
   // Over a sink that cannot seek, the first frame alone is refused at its
   // end, as the block handed over states 9261.
