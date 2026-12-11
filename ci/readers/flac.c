@@ -11,6 +11,7 @@
  * The reader laws run it (`tests/support/cli.rs`); `ci/readers.sh`
  * builds it against libFLAC 1.5.0, built from its release. */
 #include <FLAC/stream_decoder.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -66,7 +67,21 @@ int main(int argc, char **argv) {
   }
   FLAC__stream_decoder_set_md5_checking(decoder, true);
   if (argc == 3) {
-    FLAC__stream_decoder_set_ogg_serial_number(decoder, strtol(argv[2], NULL, 10));
+    /* A serial number is the 32 bits of a page's header, which libogg
+     * holds in an `int`: read as the unsigned number it is, and handed on
+     * as libogg's `int` of those bits, the same where `long` is 32 bits
+     * (LLP64) as where it is 64. */
+    char *end = NULL;
+    errno = 0;
+    unsigned long serial = strtoul(argv[2], &end, 10);
+    if (errno != 0 || end == argv[2] || *end != '\0' || argv[2][0] == '-' ||
+        serial > 0xFFFFFFFFul) {
+      fprintf(stderr, "not a serial number: %s\n", argv[2]);
+      FLAC__stream_decoder_delete(decoder);
+      return 2;
+    }
+    long bits = serial <= 0x7FFFFFFFul ? (long)serial : -(long)(0xFFFFFFFFul - serial) - 1;
+    FLAC__stream_decoder_set_ogg_serial_number(decoder, bits);
   }
   struct read read = {0, 0};
   FLAC__StreamDecoderInitStatus status =
