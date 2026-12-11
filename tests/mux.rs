@@ -1807,7 +1807,8 @@ fn over_a_sink_that_seeks_a_flac_tracks_first_page_is_restated_at_its_end() {
 /// A file written by another handle since open does not stand where the
 /// stream ends, and is refused the patches by name
 /// ([`WriteError::Moved`]); so is a file opened to append, which takes
-/// the patch at its end, after it.
+/// the patch at its end, after it — on Unix, where POSIX has a file opened
+/// so write at its end, wherever it was sent.
 #[test]
 #[cfg(feature = "std")]
 #[cfg_attr(miri, ignore = "writes files")]
@@ -1897,21 +1898,26 @@ fn a_writer_over_a_file_writes_the_patches_where_its_stream_began() {
   let bytes = std::fs::read(&path).expect("the file");
   assert_eq!(bytes[28 + 17..79], info.first_packet(1)[17..]);
 
-  // A file opened to append, which writes the patch at its end.
-  let path = dir.path().join("append.ogg");
-  let file = std::fs::OpenOptions::new()
-    .append(true)
-    .create(true)
-    .open(&path)
-    .expect("a file");
-  let mut writer = Writer::open_seekable(file, &tracks, Options::default()).expect("a table");
-  fill(&mut writer, [3, 2]);
-  let error = writer.finish_into_sink().expect_err("a file that appends");
-  let after = std::fs::metadata(&path).expect("the file").len();
-  assert!(
-    matches!(error.error(), WriteError::Moved { expected: 79, found } if *found == after),
-    "{error}"
-  );
+  // A file opened to append, which writes the patch at its end. POSIX
+  // states it of a file opened with `O_APPEND`: the offset is set to the
+  // file's end before each write.
+  #[cfg(unix)]
+  {
+    let path = dir.path().join("append.ogg");
+    let file = std::fs::OpenOptions::new()
+      .append(true)
+      .create(true)
+      .open(&path)
+      .expect("a file");
+    let mut writer = Writer::open_seekable(file, &tracks, Options::default()).expect("a table");
+    fill(&mut writer, [3, 2]);
+    let error = writer.finish_into_sink().expect_err("a file that appends");
+    let after = std::fs::metadata(&path).expect("the file").len();
+    assert!(
+      matches!(error.error(), WriteError::Moved { expected: 79, found } if *found == after),
+      "{error}"
+    );
+  }
 }
 
 /// **A track a library reader never opens is reported, by the reader**:

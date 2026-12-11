@@ -4065,7 +4065,7 @@ fn what_opusfile_hands_out_of_a_picture_is_reported_by_name() {
   let mut description = b"cover".to_vec();
   let grouped = loop {
     let block = sized_block(3, b"image/png", &description, [1, 1, 16, 0], PNG_1X1);
-    if block.len() % 3 == 0 {
+    if block.len().is_multiple_of(3) {
       break block;
     }
     description.push(b'.');

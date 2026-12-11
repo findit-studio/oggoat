@@ -1842,7 +1842,7 @@ pub(crate) mod tests {
         [1, 1, 16, 0],
         PNG_1X1,
       );
-      if block.len() % 3 == 0 {
+      if block.len().is_multiple_of(3) {
         break base64(&block);
       }
       description.push('.');
