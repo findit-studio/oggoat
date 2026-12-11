@@ -267,6 +267,39 @@ fn a_stream_opens_with_every_tracks_first_page() {
   assert_eq!(firsts, [202, 204, 200, 201, 203]);
   let read_as: Vec<Option<usize>> = (0..5).map(|track| grouped.reader_index(track)).collect();
   assert_eq!(read_as, [Some(2), Some(3), Some(0), Some(4), Some(1)]);
+  // Of every table of six tracks, each Theora or Opus, each track is read
+  // as the stream whose first page is its place among the first pages.
+  for pattern in 0u32..1 << 6 {
+    let kinds: Vec<Kind> = (0..6)
+      .map(|track| {
+        if pattern >> track & 1 == 1 {
+          Kind::Theora
+        } else {
+          Kind::Opus
+        }
+      })
+      .collect();
+    let table: Vec<Track<'_>> = kinds
+      .iter()
+      .enumerate()
+      .map(|(index, kind)| Track::new(Serial::new(300 + index as u32), material.codec(*kind)))
+      .collect();
+    let mut muxer = Muxer::open(&table, Options::default()).expect("a table");
+    let mut out = Vec::new();
+    drain(muxer.headers().expect("header pages"), &mut out);
+    let firsts: Vec<u32> = support::pages(&out)
+      .iter()
+      .filter(|page| page.is_first())
+      .map(|page| page.serial)
+      .collect();
+    for track in 0..6 {
+      let place = firsts
+        .iter()
+        .position(|&serial| serial == 300 + track as u32);
+      assert_eq!(muxer.reader_index(track), place, "{kinds:?}, track {track}");
+    }
+    assert_eq!(muxer.reader_index(6), None);
+  }
   assert!(pages[..5].iter().all(|page| page.is_first()));
   assert!(pages.iter().all(|page| page.granule == 0));
   let header_bytes = out.len();

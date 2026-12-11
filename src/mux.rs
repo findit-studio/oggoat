@@ -1595,7 +1595,17 @@ impl Muxer {
   /// where a Theora track's first page is put first (see [the
   /// module](self), on the order of the pages).
   pub fn reader_index(&self, track: usize) -> Option<usize> {
-    (0..self.streams.len()).find(|&nth| self.track_at(nth) == track)
+    let theora = |stream: &Stream| matches!(stream.timeline, Timeline::Theora(_));
+    let own = theora(self.streams.get(track)?);
+    // In one pass: the tracks of its kind before it, and every Theora
+    // track, which comes before a track of another kind.
+    let (mut before, mut theoras) = (0, 0);
+    for (nth, stream) in self.streams.iter().enumerate() {
+      let is = theora(stream);
+      theoras += usize::from(is);
+      before += usize::from(nth < track && is == own);
+    }
+    Some(if own { before } else { theoras + before })
   }
 }
 
