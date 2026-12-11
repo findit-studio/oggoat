@@ -155,8 +155,8 @@ use std::{collections::TryReserveError, vec::Vec};
 use crate::{
   comment::{Comment, CommentRefusal},
   mapping::{
-    EndRefusal, HeaderRefusal, Packet, PacketRefusal, Placed, TickRate, flac, opus, theora, vorbis,
-    vp8,
+    EndRefusal, HeaderRefusal, Instant, Packet, PacketRefusal, Placed, TickRate, flac, opus,
+    theora, vorbis, vp8,
   },
   page::{
     BODY_BYTES_MAX, Counts, GranulePosition, Handed, Laying, LogicalStream, Page, PageRefusal,
@@ -871,8 +871,8 @@ pub struct Muxer {
   /// another track's packets, before it leaves: a page's span, or a
   /// second where no span is set.
   hold_nanos: i128,
-  /// The latest time a page of data handed out states, in nanoseconds.
-  latest: Option<i128>,
+  /// The latest time a page of data handed out states.
+  latest: Option<Instant>,
   phase: Phase,
 }
 
@@ -1165,7 +1165,7 @@ impl Muxer {
     }
     stream.end = Some(placed.end);
     stream.cut = placed.ends;
-    let at = stream.rate.nanos(placed.start);
+    let at = stream.rate.instant(placed.start);
     if passed_over {
       stream.times_reported = true;
       self.note(Uncarried::InvisibleFrameTimes { track });
@@ -1323,10 +1323,12 @@ impl Muxer {
     let (Some(position), Some(_)) = (stream.pages.handed_position(), stream.end) else {
       return;
     };
-    let time = stream.rate.nanos(stream.timeline.ticks_through(position));
+    // Exactly: of clocks that no nanosecond divides, a page a third of
+    // one short of a span is not late.
+    let time = stream.rate.instant(stream.timeline.ticks_through(position));
     let latest = self.latest.map_or(time, |latest| latest.max(time));
     self.latest = Some(latest);
-    if time.saturating_add(self.hold_nanos) <= latest && !stream.late_reported {
+    if time.spans_to(self.hold_nanos, &latest) && !stream.late_reported {
       self.streams[track].late_reported = true;
       self.note(Uncarried::PagesLate { track });
     }
@@ -1440,7 +1442,7 @@ impl Muxer {
     data: &[u8],
     laying: &mut Laying,
     step: &mut PacketStep,
-    at: i128,
+    at: Instant,
     ends: bool,
   ) -> Result<Option<(usize, Handed)>, Cut> {
     loop {
@@ -1542,7 +1544,7 @@ impl Muxer {
   /// into the stream: since its last packet's end — or of video, whose
   /// last frame stays, since the frame before it began, no later than the
   /// end of what leaves.
-  fn stalls(&self, track: usize, at: i128) -> bool {
+  fn stalls(&self, track: usize, at: Instant) -> bool {
     let stream = &self.streams[track];
     let since = if stream.timeline.is_video() {
       stream.previous_start
@@ -1551,7 +1553,7 @@ impl Muxer {
     };
     !stream.pages.is_ended()
       && stream.pages.holds()
-      && since.is_some_and(|time| stream.rate.nanos(time).saturating_add(self.hold_nanos) <= at)
+      && since.is_some_and(|time| stream.rate.instant(time).spans_to(self.hold_nanos, &at))
   }
 
   /// Hands out what `track`'s page held may leave without the packets
@@ -1750,8 +1752,8 @@ enum Work<'p> {
     data: &'p [u8],
     laying: Laying,
     step: PacketStep,
-    /// Where the packet begins, in nanoseconds.
-    at: i128,
+    /// Where the packet begins.
+    at: Instant,
     /// Whether the track ends with it.
     ends: bool,
   },

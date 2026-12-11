@@ -3129,6 +3129,50 @@ fn a_frame_after_a_gap_is_as_long_as_a_page_holds_beside_the_one_before() {
   }
 }
 
+/// **A page late by a span to the part of a nanosecond is reported, and
+/// one late by less is not**: a VP8 key frame at zero in a track of 30
+/// frames a second, and one in a track of 60, each track ended right
+/// after it. The second track's last pages state 1/60 s and leave after
+/// the first's, which state 1/30 s: 16 666 666⅔ ns before them. Pages of
+/// 16 666 666 ns are a span or less, and reported late
+/// ([`Uncarried::PagesLate`]); of 16 666 667 ns or 16 666 668 ns they
+/// are not.
+///
+/// Before this law the times were each rounded to a nanosecond, and a
+/// span of 16 666 667 ns reported.
+#[test]
+fn a_page_late_by_part_of_a_nanosecond_less_than_a_span_is_not_reported() {
+  let tracks = [30, 60].map(|rate| {
+    Track::new(
+      Serial::new(rate),
+      Codec::Vp8(vp8::Header::new(320, 240, (rate, 1)).expect("a VP8 header")),
+    )
+  });
+  for (nanos, late) in [(16_666_666, true), (16_666_667, false), (16_666_668, false)] {
+    let options = Options::new().with_page_duration(Duration::from_nanos(nanos));
+    let mut muxer = Muxer::open(&tracks, options).expect("a table");
+    let mut out = Vec::new();
+    drain(muxer.headers().expect("header pages"), &mut out);
+    let key = synth::vp8_frame(true, true, 0, 40);
+    for track in 0..2 {
+      write(&mut muxer, track, &key, 0, 1, &mut out);
+      drain(muxer.end_track(track).expect("an end"), &mut out);
+    }
+    assert_eq!(
+      muxer.report().uncarried(),
+      if late {
+        &[Uncarried::PagesLate { track: 1 }][..]
+      } else {
+        &[]
+      },
+      "{nanos} ns"
+    );
+    drain(muxer.finish().expect("an end"), &mut out);
+    let streams = read_back(&out);
+    assert!(streams.iter().all(|stream| stream.ended), "{nanos} ns");
+  }
+}
+
 /// **A page a span late is reported, and one a tick less is not**: two
 /// VP8 tracks at 25 frames a second, pages of 200 ms — five frames. The
 /// first holds its key frame, which ends at the first tick, or that and

@@ -209,11 +209,17 @@ impl TickRate {
     }
   }
 
-  /// `ticks` ticks, in nanoseconds, rounded toward zero. The product is
-  /// below 2⁶³ · 2³² · 2³⁰, within 127 bits.
-  #[cfg(feature = "alloc")]
-  pub(crate) const fn nanos(&self, ticks: i64) -> i128 {
-    (ticks as i128) * (self.seconds as i128) * 1_000_000_000 / (self.ticks as i128)
+  /// `ticks` ticks, exactly, as nanoseconds and a part of one. The
+  /// product is below 2⁶³ · 2³² · 2³⁰, within 127 bits.
+  #[cfg(any(feature = "alloc", test))]
+  pub(crate) const fn instant(&self, ticks: i64) -> Instant {
+    let product = (ticks as i128) * (self.seconds as i128) * 1_000_000_000;
+    let per = self.ticks as i128;
+    Instant {
+      nanos: product.div_euclid(per),
+      rest: product.rem_euclid(per) as u64,
+      per: self.ticks as u64,
+    }
   }
 
   /// Whether `left` ticks of this clock end before `right` ticks of
@@ -223,6 +229,42 @@ impl TickRate {
     // rates positive: each product is within 128 bits.
     (left as i128) * (self.seconds as i128) * (other.ticks as i128)
       < (right as i128) * (other.seconds as i128) * (self.ticks as i128)
+  }
+}
+
+/// A time, exactly: whole nanoseconds, rounded down, and `rest` of `per`
+/// parts of the next — of a clock of `per` ticks in some seconds, which
+/// no nanosecond need divide.
+#[cfg(any(feature = "alloc", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Instant {
+  nanos: i128,
+  /// Below `per`.
+  rest: u64,
+  per: u64,
+}
+
+#[cfg(any(feature = "alloc", test))]
+impl Instant {
+  /// Whether this instant, `span` nanoseconds on, is `other` or before
+  /// it: whether `other` is that long after it, or longer.
+  pub(crate) const fn spans_to(&self, span: i128, other: &Self) -> bool {
+    // The whole nanoseconds decide, but where they are the same; then
+    // the parts, rest / per ≤ other.rest / other.per, each product
+    // below 2³² · 2³².
+    let whole = self.nanos.saturating_add(span);
+    whole < other.nanos
+      || whole == other.nanos
+        && (self.rest as u128) * (other.per as u128) <= (other.rest as u128) * (self.per as u128)
+  }
+
+  /// The later of the two.
+  pub(crate) const fn max(self, other: Self) -> Self {
+    if self.spans_to(0, &other) {
+      other
+    } else {
+      self
+    }
   }
 }
 
@@ -940,6 +982,44 @@ mod tests {
       out.extend_from_slice(packet);
     }
     out
+  }
+
+  /// **An instant is exact**: 1/30 s and 1/60 s are 16 666 666⅔ ns
+  /// apart, which a span of 16 666 666 ns reaches and one of 16 666 667
+  /// does not; of a time before zero, the nanoseconds round down and the
+  /// part is above it; and the later of two is the later to the part.
+  #[test]
+  fn an_instant_is_exact() {
+    let (thirty, sixty) = (TickRate::new(30, 1), TickRate::new(60, 1));
+    let (early, late) = (sixty.instant(1), thirty.instant(1));
+    assert!(early.spans_to(16_666_666, &late));
+    assert!(!early.spans_to(16_666_667, &late));
+    assert!(early.spans_to(0, &early));
+    assert!(!late.spans_to(1, &late));
+    // -312 of 48 000 is -6 500 000 ns exactly; -1 of 30, -33 333 334 ns
+    // and two thirds of one on.
+    let skip = TickRate::new(48_000, 1).instant(-312);
+    assert_eq!((skip.nanos, skip.rest), (-6_500_000, 0));
+    let before = thirty.instant(-1);
+    assert_eq!(
+      (before.nanos, before.rest, before.per),
+      (-33_333_334, 20, 30)
+    );
+    assert!(before.spans_to(33_333_333, &thirty.instant(0)));
+    assert!(!before.spans_to(33_333_334, &thirty.instant(0)));
+    // A third of a second, and a tick of a clock a little slower: the
+    // same nanosecond, the second later by its part.
+    let (third, more) = (
+      TickRate::new(3, 1).instant(1),
+      TickRate::new(2_999_999_998, 1_000_000_000).instant(1),
+    );
+    assert_eq!((third.nanos, more.nanos), (333_333_333, 333_333_333));
+    assert!(third.spans_to(0, &more) && !more.spans_to(0, &third));
+    assert_eq!(third.max(more), more);
+    assert_eq!(more.max(third), more);
+    // The same time of two clocks is the same.
+    let same = TickRate::new(6, 2).instant(1);
+    assert!(third.spans_to(0, &same) && same.spans_to(0, &third));
   }
 
   /// **Xiph's lacing splits into the three packets it was made of**: at
