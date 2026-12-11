@@ -86,10 +86,14 @@ use oggoat::{
   mapping::{EndRefusal, HeaderRefusal, Packet, PacketRefusal, flac, opus, theora, vorbis, vp8},
   mux::{Codec, MuxOpenError, MuxRefusal, MuxReport, Muxer, Options, Reader, Track, Uncarried},
   page::Serial,
+  picture::{FIELD, Picture},
 };
 use support::{
   RawStream,
-  cli::{Encoded, EncodedPacket, EncodedStream, LibraryRead, ProbedPacket, Tools, number, tools},
+  cli::{
+    AvRead, Encoded, EncodedPacket, EncodedStream, LibraryRead, OpusPicture, ProbedPacket, Tools,
+    number, tools,
+  },
   read_with_ogg_crate,
 };
 use symphonia::core::{
@@ -3339,16 +3343,138 @@ fn picture_block(
   (width, height): (u32, u32),
   data: &[u8],
 ) -> Vec<u8> {
+  sized_block(
+    kind,
+    mime.as_bytes(),
+    description.as_bytes(),
+    [width, height, 24, 0],
+    data,
+  )
+}
+
+/// A FLAC picture block: its type, MIME type, description, width,
+/// height, depth and count of colours, and data.
+fn sized_block(kind: u32, mime: &[u8], description: &[u8], size: [u32; 4], data: &[u8]) -> Vec<u8> {
   let mut block = kind.to_be_bytes().to_vec();
   for text in [mime, description] {
     block.extend_from_slice(&(text.len() as u32).to_be_bytes());
-    block.extend_from_slice(text.as_bytes());
+    block.extend_from_slice(text);
   }
-  for word in [width, height, 24, 0, data.len() as u32] {
+  for word in size.into_iter().chain([data.len() as u32]) {
     block.extend_from_slice(&word.to_be_bytes());
   }
   block.extend_from_slice(data);
   block
+}
+
+/// The fields of a FLAC picture block, as written: its type, MIME type,
+/// description, width, height, depth and count of colours, and data.
+struct Stated {
+  kind: u32,
+  mime: Vec<u8>,
+  description: Vec<u8>,
+  size: [u32; 4],
+  data: Vec<u8>,
+}
+
+impl Stated {
+  fn of(block: &[u8]) -> Self {
+    let word = |at: usize| u32::from_be_bytes(block[at..at + 4].try_into().expect("a word"));
+    let mime = word(4) as usize;
+    let description = word(8 + mime) as usize;
+    let at = 12 + mime + description;
+    let data = word(at + 16) as usize;
+    Self {
+      kind: word(0),
+      mime: block[8..8 + mime].to_vec(),
+      description: block[12 + mime..at].to_vec(),
+      size: [word(at), word(at + 4), word(at + 8), word(at + 12)],
+      data: block[at + 20..at + 20 + data].to_vec(),
+    }
+  }
+}
+
+/// An image of 16 by 8 pixels of FFmpeg's encoder `encoder`.
+fn image(tools: &Tools, encoder: &str) -> Vec<u8> {
+  let output = std::process::Command::new(&tools.ffmpeg)
+    .args(["-v", "error", "-f", "lavfi", "-i", "color=c=red:size=16x8"])
+    .args(["-frames:v", "1", "-c:v", encoder, "-f", "image2pipe", "-"])
+    .output()
+    .expect("ffmpeg runs");
+  assert!(
+    output.status.success() && !output.stdout.is_empty(),
+    "{encoder}: {}",
+    String::from_utf8_lossy(&output.stderr)
+  );
+  output.stdout
+}
+
+/// A PNG of 1 by 1 pixel, of grey and alpha: a depth of 16 to opusfile.
+const PNG_1X1: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\x0DIHDR\0\0\0\x01\0\0\0\x01\x08\x04\0\0\0\xB5\x1C\x0C\x02\0\0\0\x0BIDAT\x78\xDA\x63\xFC\xFF\x1F\0\x03\x03\x02\0\xEF\xA3\x29\x89\0\0\0\0IEND\xAE\x42\x60\x82";
+
+/// A PNG of `width` by `height` pixels of red, green, blue and alpha of 8
+/// bits each, its pixels in deflate's stored blocks: FFmpeg's PNG encoder
+/// needs zlib, which the pinned build has none of.
+fn png(width: u32, height: u32) -> Vec<u8> {
+  fn crc32(bytes: &[u8]) -> u32 {
+    !bytes.iter().fold(!0u32, |crc, &byte| {
+      (0..8).fold(crc ^ u32::from(byte), |crc, _| {
+        if crc & 1 == 1 {
+          crc >> 1 ^ 0xEDB8_8320
+        } else {
+          crc >> 1
+        }
+      })
+    })
+  }
+  let row = 1 + 4 * width as usize;
+  let pixels: Vec<u8> = (0..height)
+    .flat_map(|_| (0..row).map(|at| if at == 0 { 0 } else { 0x80 }))
+    .collect();
+  let mut zlib = vec![0x78, 0x01];
+  let blocks = pixels.chunks(0xFFFF).count();
+  for (nth, block) in pixels.chunks(0xFFFF).enumerate() {
+    zlib.push(u8::from(nth + 1 == blocks));
+    let length = block.len() as u16;
+    zlib.extend(length.to_le_bytes());
+    zlib.extend((!length).to_le_bytes());
+    zlib.extend(block);
+  }
+  let (low, high) = pixels.iter().fold((1u32, 0u32), |(low, high), &byte| {
+    let low = (low + u32::from(byte)) % 65_521;
+    (low, (high + low) % 65_521)
+  });
+  zlib.extend((high << 16 | low).to_be_bytes());
+  let header = [
+    &width.to_be_bytes()[..],
+    &height.to_be_bytes(),
+    &[8, 6, 0, 0, 0],
+  ]
+  .concat();
+  let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+  for (name, data) in [
+    (&b"IHDR"[..], &header[..]),
+    (b"IDAT", &zlib),
+    (b"IEND", &[]),
+  ] {
+    out.extend((data.len() as u32).to_be_bytes());
+    let named = [name, data].concat();
+    out.extend(&named);
+    out.extend(crc32(&named).to_be_bytes());
+  }
+  out
+}
+
+/// The picture types' names FFmpeg's reader hands out
+/// (`ff_id3v2_picture_types`), of the few the laws state.
+fn type_name(kind: u32) -> &'static str {
+  match kind {
+    1 => "32x32 pixels 'file icon'",
+    3 => "Cover (front)",
+    4 => "Cover (back)",
+    18 => "Illustration",
+    _ => "Other",
+  }
 }
 
 /// A picture of FFmpeg's encoding: a BMP of two by two pixels.
@@ -3370,8 +3496,9 @@ fn bmp(tools: &Tools) -> Vec<u8> {
 /// FFmpeg's reader hands over the two first as one joined with `;` — as
 /// it does the field of the `;` — and the renamed two under one name;
 /// passes the empty value over, and the empty title; drops the broken
-/// picture; and reads the last picture's type as "Other". The report
-/// names each ([`Uncarried::CommentField`]), and nothing else. The cover
+/// picture, as opusfile does; and reads the last picture's type as
+/// "Other", which opusfile reads as 21. The report names each
+/// ([`Uncarried::CommentField`]), and nothing else. The cover
 /// reads back whole, its type and description too. The control, a comment
 /// of nothing FFmpeg drops, reports nothing, and reads field by field.
 #[test]
@@ -3414,8 +3541,24 @@ fn what_ffmpegs_reader_does_not_keep_of_a_field_is_reported() {
       lost(field(3), CommentLoss::Semicolon),
       lost(field(4), CommentLoss::Merged { with: 5 }),
       lost(field(5), CommentLoss::Merged { with: 4 }),
-      lost(field(6), CommentLoss::Picture),
-      lost(field(8), CommentLoss::Picture),
+      lost(
+        field(6),
+        CommentLoss::Picture {
+          reader: Reader::Ffmpeg
+        }
+      ),
+      lost(
+        field(6),
+        CommentLoss::Picture {
+          reader: Reader::Opusfile
+        }
+      ),
+      lost(
+        field(8),
+        CommentLoss::Picture {
+          reader: Reader::Ffmpeg
+        }
+      ),
       lost(CommentAt::Chapter(0), CommentLoss::Empty),
     ]
   );
@@ -3526,10 +3669,13 @@ fn what_ffmpegs_reader_does_not_keep_of_a_field_is_reported() {
 /// and more after its padding, and a block of five bytes after its data —
 /// and two controls it drops: the cover's base64 broken by a line's end,
 /// which `av_base64_decode` refuses, and a block whose data runs a byte
-/// past it. The report names the two controls alone
+/// past it. The report names the two controls as FFmpeg's
 /// ([`CommentLoss::Picture`]). libavformat hands an application three
 /// attached pictures, each the BMP, of its type and its description, and
-/// nothing of the controls.
+/// nothing of the controls. opusfile, whose stream this is, refuses the
+/// two first forms — of a length no multiple of four — and both
+/// controls, and reads the block of five bytes more: the report names
+/// what it refuses as opusfile's.
 ///
 /// Before this law the three forms were reported, though FFmpeg's reader
 /// reads each as its block states it.
@@ -3573,14 +3719,45 @@ fn a_picture_ffmpeg_reads_as_its_block_states_is_not_reported() {
     .collect();
   let comment = Comment::new().with_fields(&fields);
   let (ours, report) = mux_reported(&encoded, comment, Options::default(), true);
-  let lost = |at| Uncarried::CommentField {
+  let lost = |at, reader| Uncarried::CommentField {
     track: 0,
     at: CommentAt::Field(at),
-    loss: CommentLoss::Picture,
+    loss: CommentLoss::Picture { reader },
   };
-  assert_eq!(report.uncarried(), [lost(3), lost(4)]);
+  let (ffmpeg, opusfile) = (Reader::Ffmpeg, Reader::Opusfile);
+  assert_eq!(
+    report.uncarried(),
+    [
+      lost(0, opusfile),
+      lost(1, opusfile),
+      lost(3, ffmpeg),
+      lost(3, opusfile),
+      lost(4, ffmpeg),
+      lost(4, opusfile),
+    ]
+  );
   std::fs::write(&path, &ours).expect("the file");
   libraries_play(&tools, &path, &encoder_spans(&encoded), "pictures");
+  if let Some(read) = tools.opusfile_pictures(&path) {
+    let read = read.expect("opusfile opens the file");
+    assert!(
+      matches!(
+        read[..],
+        [
+          OpusPicture::Refused(-132),
+          OpusPicture::Refused(-132),
+          OpusPicture::Read { .. },
+          OpusPicture::Refused(-132),
+          OpusPicture::Refused(-132)
+        ]
+      ),
+      "{read:?}"
+    );
+    let OpusPicture::Read { data, size, .. } = &read[2] else {
+      unreachable!()
+    };
+    assert_eq!((data, *size), (&bmp, [2, 2, 24, 0]));
+  }
   let Some(read) = tools.avformat(&path) else {
     return;
   };
@@ -3593,6 +3770,584 @@ fn a_picture_ffmpeg_reads_as_its_block_states_is_not_reported() {
     assert_eq!(stream.picture.as_deref(), Some(&bmp[..]));
     assert_eq!(stream.tag("comment"), Some("Cover (front)"));
     assert_eq!(stream.tag("title"), Some(description.as_str()));
+  }
+}
+
+/// **What opusfile hands out of a picture other than its block states is
+/// reported by opusfile's name, apart from FFmpeg's**: libopus's stream
+/// with the review's table of an Opus track's pictures (REVIEW-6, 55) — a
+/// PNG of 1 by 1 of a padded value, the value with `xyz` after its
+/// padding, with `=garbage` after it, five bytes after the data, the value
+/// unpadded, a NUL and `xyz` after the padding, a JPEG of FFmpeg's of 16
+/// by 8 stated so, stated 0 by 0, stated 640 by 480, the PNG stated 0 by 0
+/// of a depth, a file's icon of the PNG, the PNG of `image/webp` — and
+/// controls opusfile reads as stated: the PNG of its depth, an icon of a
+/// PNG of 32 by 32, and a GIF and a JPEG of FFmpeg's made blocks of their
+/// own ([`Picture::from_image`]). opusfile (`opus_picture_tag_parse`)
+/// refuses what the review has it refuse, and hands out each other
+/// picture's width, height, depth and colours, of the image where it
+/// reads them. The report names opusfile's [`CommentLoss::Picture`] where
+/// it refuses a picture or reads other than the block, its
+/// [`CommentLoss::PictureDimensions`] where it hands out another size,
+/// and FFmpeg's where libavformat, after `avformat_find_stream_info`,
+/// hands out another width or height — and of the PNG stated 0 by 0,
+/// which this build hands out so, and a build of a PNG decoder would not
+/// ([`oggoat::picture`]). Nothing else is reported.
+///
+/// Before this law the writer reported none of the pictures opusfile
+/// refuses, nor any size a reader hands out.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn what_opusfile_hands_out_of_a_picture_is_reported_by_name() {
+  let law = "what_opusfile_hands_out_of_a_picture_is_reported_by_name";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["libopus", "mjpeg", "gif"]) {
+    return;
+  }
+  let encoded = tools.encode(&[SOUND], &["-c:a", "libopus"]);
+  let path = encoded.dir.path().join("oggoat.ogg");
+  let jpeg = image(&tools, "mjpeg");
+  let gif = image(&tools, "gif");
+  // A global palette of 256 colours.
+  assert_eq!(gif[10] & 0x87, 0x87);
+  let icon = png(32, 32);
+  let png_block = |size| sized_block(3, b"image/png", b"cover", size, PNG_1X1);
+  let jpeg_block = |size| sized_block(3, b"image/jpeg", b"cover", size, &jpeg);
+  // A block whose base64 ends in `==`, as the review made it.
+  let mut description = b"cove".to_vec();
+  let padded = loop {
+    let block = sized_block(3, b"image/png", &description, [1, 1, 24, 0], PNG_1X1);
+    if block.len() % 3 == 1 {
+      break block;
+    }
+    description.push(b'.');
+  };
+  let text = base64(&padded);
+  assert!(text.ends_with("=="));
+  let whole = |block: Vec<u8>| {
+    let value = base64(&block);
+    (block, value)
+  };
+  let mut rows = vec![
+    whole(png_block([1, 1, 24, 0])),
+    (padded.clone(), format!("{text}xyz")),
+    (padded.clone(), format!("{text}=garbage")),
+    (
+      png_block([1, 1, 24, 0]),
+      base64(&[&png_block([1, 1, 24, 0])[..], b"trail"].concat()),
+    ),
+    (padded.clone(), text.trim_end_matches('=').to_owned()),
+    (padded.clone(), format!("{text}\0xyz")),
+    whole(jpeg_block([16, 8, 24, 0])),
+    whole(jpeg_block([0, 0, 0, 0])),
+    whole(jpeg_block([640, 480, 24, 0])),
+    whole(png_block([0, 0, 24, 0])),
+    whole(sized_block(
+      1,
+      b"image/png",
+      b"cover",
+      [1, 1, 24, 0],
+      PNG_1X1,
+    )),
+    whole(sized_block(
+      3,
+      b"image/webp",
+      b"cover",
+      [1, 1, 24, 0],
+      PNG_1X1,
+    )),
+    // The controls.
+    whole(png_block([1, 1, 16, 0])),
+    whole(sized_block(1, b"image/png", b"", [32, 32, 32, 0], &icon)),
+  ];
+  for data in [&gif, &jpeg] {
+    let picture = Picture::from_image(3, "made", data).expect("a picture");
+    let mut value = vec![0; picture.encoded_len()];
+    let value = picture.encode_into(&mut value).expect("a value").to_owned();
+    let size = [
+      picture.width(),
+      picture.height(),
+      picture.depth(),
+      picture.colours(),
+    ];
+    let block = sized_block(3, picture.mime().as_bytes(), b"made", size, data);
+    assert_eq!(value, base64(&block));
+    rows.push((block, value));
+  }
+  let fields: Vec<(&str, &str)> = rows
+    .iter()
+    .map(|(_, value)| (FIELD, value.as_str()))
+    .collect();
+  let comment = Comment::new().with_fields(&fields);
+  let (ours, report) = mux_reported(&encoded, comment, Options::default(), true);
+  let (ffmpeg, opusfile) = (Reader::Ffmpeg, Reader::Opusfile);
+  let refused = |reader| CommentLoss::Picture { reader };
+  let resized = |reader| CommentLoss::PictureDimensions { reader };
+  let told: [&[CommentLoss]; 16] = [
+    &[resized(opusfile)],
+    &[refused(opusfile)],
+    &[refused(opusfile)],
+    &[resized(opusfile)],
+    &[refused(opusfile)],
+    &[resized(opusfile)],
+    &[],
+    &[resized(ffmpeg), resized(opusfile)],
+    &[resized(ffmpeg), resized(opusfile)],
+    &[resized(ffmpeg), refused(opusfile)],
+    &[refused(opusfile)],
+    &[],
+    &[],
+    &[],
+    &[],
+    &[],
+  ];
+  let mut expected = vec![Uncarried::CommentNul { track: 0 }];
+  for (at, losses) in told.iter().enumerate() {
+    expected.extend(losses.iter().map(|&loss| Uncarried::CommentField {
+      track: 0,
+      at: CommentAt::Field(at),
+      loss,
+    }));
+  }
+  assert_eq!(report.uncarried(), expected);
+  let reported = |at: usize, loss: CommentLoss| told[at].contains(&loss);
+  std::fs::write(&path, &ours).expect("the file");
+  libraries_play(&tools, &path, &encoder_spans(&encoded), "pictures");
+  if let Some(read) = tools.opusfile_pictures(&path) {
+    let read = read.expect("opusfile opens the file");
+    let handed: Vec<Option<[u32; 4]>> = read
+      .iter()
+      .map(|picture| match picture {
+        OpusPicture::Refused(error) => {
+          assert_eq!(*error, -132);
+          None
+        }
+        OpusPicture::Read { size, .. } => Some(*size),
+      })
+      .collect();
+    let (png, jpeg) = (Some([1, 1, 16, 0]), Some([16, 8, 24, 0]));
+    assert_eq!(
+      handed,
+      [
+        png,
+        None,
+        None,
+        png,
+        None,
+        png,
+        jpeg,
+        jpeg,
+        jpeg,
+        None,
+        None,
+        Some([1, 1, 24, 0]),
+        png,
+        Some([32, 32, 32, 0]),
+        Some([16, 8, 24, 256]),
+        jpeg,
+      ]
+    );
+    // Each entry of opusfile's, as opusfile hands the picture out.
+    for (at, ((block, _), picture)) in rows.iter().zip(&read).enumerate() {
+      let stated = Stated::of(block);
+      match picture {
+        OpusPicture::Refused(_) => {
+          assert!(reported(at, refused(opusfile)), "{at}");
+          assert!(!reported(at, resized(opusfile)), "{at}");
+        }
+        OpusPicture::Read {
+          kind,
+          mime,
+          description,
+          size,
+          data,
+          ..
+        } => {
+          let whole = *kind == i64::from(stated.kind)
+            && *mime == stated.mime
+            && *description == stated.description
+            && *data == stated.data;
+          assert_eq!(reported(at, refused(opusfile)), !whole, "{at}");
+          assert_eq!(
+            reported(at, resized(opusfile)),
+            *size != stated.size,
+            "{at}"
+          );
+        }
+      }
+    }
+  }
+  if let Some(read) = tools.avformat(&path) {
+    assert_eq!(read.refused, None);
+    assert_eq!(read.streams.len(), 1 + rows.len());
+    let sizes: Vec<(i64, i64)> = read.streams[1..]
+      .iter()
+      .map(|stream| (stream.width, stream.height))
+      .collect();
+    let (png, jpeg) = ((1, 1), (16, 8));
+    assert_eq!(
+      sizes,
+      [
+        png,
+        png,
+        png,
+        png,
+        png,
+        png,
+        jpeg,
+        jpeg,
+        (16, 16),
+        (0, 0),
+        png,
+        png,
+        png,
+        (32, 32),
+        (16, 8),
+        jpeg,
+      ]
+    );
+    // Each entry of FFmpeg's, as libavformat hands the picture out.
+    for (at, ((block, _), stream)) in rows.iter().zip(&read.streams[1..]).enumerate() {
+      let stated = Stated::of(block);
+      assert!(!reported(at, refused(ffmpeg)), "{at}");
+      assert_eq!(stream.picture.as_deref(), Some(&stated.data[..]), "{at}");
+      assert_eq!(stream.tag("comment"), Some(type_name(stated.kind)), "{at}");
+      assert_eq!(
+        stream.tag("title").map(str::as_bytes),
+        (!stated.description.is_empty()).then_some(&stated.description[..]),
+        "{at}"
+      );
+      let block_size = (i64::from(stated.size[0]), i64::from(stated.size[1]));
+      if !reported(at, resized(ffmpeg)) {
+        assert_eq!((stream.width, stream.height), block_size, "{at}");
+      } else if (stream.width, stream.height) == block_size {
+        // Reported of what another build hands out otherwise.
+        assert_eq!(at, 9, "the PNG stated 0 by 0 alone");
+      }
+    }
+  }
+}
+
+/// **The width and the height a reader hands out of a picture are
+/// reported where they may be other than its block's, by the reader's
+/// name, and a block of its image's own size is not**: libopus's stream
+/// with the review's pictures (REVIEW-6, 56: `dims.py`, `dims2.py`) — a
+/// JPEG, a GIF, a BMP and a TIFF of FFmpeg's, of 16 by 8, each stated 16
+/// by 8, 0 by 0, 640 by 480, 0 by 8 and 1 by 1; a PNG of 1 by 1, twelve
+/// bytes of `image/jpeg` that are no image, and a byte of `image/gif`,
+/// each stated of ten sizes from 1 by 1 to 2³² − 1 each way. libavformat,
+/// after `avformat_find_stream_info`, hands out the block's size of each
+/// that is not reported. The report names FFmpeg's
+/// ([`CommentLoss::PictureDimensions`]) of every block that does not state
+/// its image's own size, as the image's header does: where this build
+/// hands out the block's all the same — of a GIF, of a PNG, which it has
+/// no decoder of, and of data that is no image, which it cannot tell the
+/// size of — the case is listed here; the twelve bytes stated 1 by 1,
+/// handed out 1 by 1, are one. opusfile's entries are as opusfile hands
+/// each picture out: its refusal ([`CommentLoss::Picture`]), and another
+/// width, height, depth or count of colours.
+///
+/// Before this law no size a reader hands out was reported, and the
+/// module said FFmpeg's reader kept the block's.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn the_size_a_reader_hands_out_of_a_picture_is_reported_where_it_is_not_the_blocks() {
+  let law = "the_size_a_reader_hands_out_of_a_picture_is_reported_where_it_is_not_the_blocks";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["libopus", "mjpeg", "gif", "bmp", "tiff"]) {
+    return;
+  }
+  let encoded = tools.encode(&[SOUND], &["-c:a", "libopus"]);
+  let path = encoded.dir.path().join("oggoat.ogg");
+  let few: &[(u32, u32)] = &[(16, 8), (0, 0), (640, 480), (0, 8), (1, 1)];
+  let many: &[(u32, u32)] = &[
+    (1, 1),
+    (0, 0),
+    (640, 480),
+    (0, 1),
+    (1, 0),
+    (46_340, 46_340),
+    (16_384, 16_384),
+    (i32::MAX as u32, 1),
+    (1 << 31, 1),
+    (u32::MAX, u32::MAX),
+  ];
+  let images = [
+    (
+      "a JPEG",
+      "image/jpeg",
+      image(&tools, "mjpeg"),
+      Some((16, 8)),
+      few,
+    ),
+    (
+      "a GIF",
+      "image/gif",
+      image(&tools, "gif"),
+      Some((16, 8)),
+      few,
+    ),
+    (
+      "a BMP",
+      "image/bmp",
+      image(&tools, "bmp"),
+      Some((16, 8)),
+      few,
+    ),
+    (
+      "a TIFF",
+      "image/tiff",
+      image(&tools, "tiff"),
+      Some((16, 8)),
+      few,
+    ),
+    ("a PNG", "image/png", PNG_1X1.to_vec(), Some((1, 1)), many),
+    (
+      "twelve bytes",
+      "image/jpeg",
+      b"\xFF\xD8\xFF\xE0jpegdata".to_vec(),
+      None,
+      many,
+    ),
+    ("a byte", "image/gif", b"x".to_vec(), None, many),
+  ];
+  // Reported, and handed out as stated by this build: a GIF's size is the
+  // block's where it takes it, a PNG's in a build of no PNG decoder, and
+  // data that is no image has none of its own.
+  let as_stated: [(&str, &[(u32, u32)]); 4] = [
+    ("a GIF", &[(640, 480), (1, 1)]),
+    (
+      "a PNG",
+      &[
+        (0, 0),
+        (640, 480),
+        (0, 1),
+        (1, 0),
+        (46_340, 46_340),
+        (16_384, 16_384),
+        (i32::MAX as u32, 1),
+      ],
+    ),
+    ("twelve bytes", &[(1, 1), (0, 0), (640, 480)]),
+    ("a byte", &[(1, 1), (0, 0), (640, 480)]),
+  ];
+  for (name, mime, data, own, sizes) in &images {
+    let values: Vec<String> = sizes
+      .iter()
+      .map(|&size| base64(&picture_block(3, mime, "", size, data)))
+      .collect();
+    let fields: Vec<(&str, &str)> = values.iter().map(|value| (FIELD, value.as_str())).collect();
+    let comment = Comment::new().with_fields(&fields);
+    let (ours, report) = mux_reported(&encoded, comment, Options::default(), true);
+    let of = |reader: Reader| -> Vec<(usize, CommentLoss)> {
+      report
+        .uncarried()
+        .iter()
+        .filter_map(|entry| match *entry {
+          Uncarried::CommentField {
+            track: 0,
+            at: CommentAt::Field(at),
+            loss:
+              loss @ (CommentLoss::Picture { reader: by }
+              | CommentLoss::PictureDimensions { reader: by }),
+          } if by == reader => Some((at, loss)),
+          _ => None,
+        })
+        .collect()
+    };
+    let ffmpeg: Vec<(usize, CommentLoss)> = (0..sizes.len())
+      .filter(|&at| Some(sizes[at]) != *own)
+      .map(|at| {
+        let loss = CommentLoss::PictureDimensions {
+          reader: Reader::Ffmpeg,
+        };
+        (at, loss)
+      })
+      .collect();
+    assert_eq!(of(Reader::Ffmpeg), ffmpeg, "{name}");
+    assert_eq!(
+      report.uncarried().len(),
+      ffmpeg.len() + of(Reader::Opusfile).len(),
+      "{name}"
+    );
+    std::fs::write(&path, &ours).expect("the file");
+    if let Some(read) = tools.opusfile_pictures(&path) {
+      let read = read.expect("opusfile opens the file");
+      let mut opusfile = Vec::new();
+      for (at, (&(width, height), picture)) in sizes.iter().zip(&read).enumerate() {
+        match picture {
+          OpusPicture::Refused(_) => opusfile.push((
+            at,
+            CommentLoss::Picture {
+              reader: Reader::Opusfile,
+            },
+          )),
+          OpusPicture::Read {
+            kind,
+            mime: read_mime,
+            description,
+            size,
+            data: read_data,
+            ..
+          } => {
+            assert_eq!(
+              (*kind, &read_mime[..], &description[..], read_data),
+              (3, mime.as_bytes(), &b""[..], data),
+              "{name}"
+            );
+            if *size != [width, height, 24, 0] {
+              opusfile.push((
+                at,
+                CommentLoss::PictureDimensions {
+                  reader: Reader::Opusfile,
+                },
+              ));
+            }
+          }
+        }
+      }
+      assert_eq!(of(Reader::Opusfile), opusfile, "{name}");
+    }
+    if let Some(read) = tools.avformat(&path) {
+      assert_eq!(read.refused, None, "{name}");
+      assert_eq!(read.streams.len(), 1 + sizes.len(), "{name}");
+      let mut kept = Vec::new();
+      for (&size, stream) in sizes.iter().zip(&read.streams[1..]) {
+        assert_eq!(stream.picture.as_deref(), Some(&data[..]), "{name}");
+        let stated = (i64::from(size.0), i64::from(size.1));
+        if Some(size) == *own {
+          assert_eq!((stream.width, stream.height), stated, "{name} {size:?}");
+        } else if (stream.width, stream.height) == stated {
+          kept.push(size);
+        }
+      }
+      let listed = as_stated
+        .iter()
+        .find(|(listed, _)| listed == name)
+        .map_or(&[][..], |(_, sizes)| sizes);
+      assert_eq!(kept, listed, "{name}");
+    }
+  }
+}
+
+/// **A picture made of an image's bytes reads in every reader as its
+/// block states, and nothing of it is reported**: a JPEG, a GIF, a BMP and
+/// a TIFF of FFmpeg's, of 16 by 8, a PNG of 1 by 1 and an icon of a PNG
+/// of 32 by 32, each made a block of its own size, depth and colours
+/// ([`Picture::from_image`]) — what a caller of nothing but the image's
+/// bytes writes — on libopus's stream. The report is empty. libavformat,
+/// after `avformat_find_stream_info`, hands out each picture's data,
+/// type, description, width and height as the block states them;
+/// opusfile, each one's type, MIME type, description, width, height,
+/// depth, colours and data.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn a_picture_made_of_an_images_bytes_reads_as_its_block_states() {
+  let law = "a_picture_made_of_an_images_bytes_reads_as_its_block_states";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["libopus", "mjpeg", "gif", "bmp", "tiff"]) {
+    return;
+  }
+  let encoded = tools.encode(&[SOUND], &["-c:a", "libopus"]);
+  let path = encoded.dir.path().join("oggoat.ogg");
+  let images = [
+    (
+      3,
+      "the cover",
+      image(&tools, "mjpeg"),
+      "image/jpeg",
+      [16, 8, 24, 0],
+    ),
+    (
+      4,
+      "the back",
+      image(&tools, "gif"),
+      "image/gif",
+      [16, 8, 24, 256],
+    ),
+    (0, "", image(&tools, "bmp"), "image/bmp", [16, 8, 24, 0]),
+    (
+      18,
+      "a drawing",
+      image(&tools, "tiff"),
+      "image/tiff",
+      [16, 8, 24, 0],
+    ),
+    (3, "", PNG_1X1.to_vec(), "image/png", [1, 1, 16, 0]),
+    (1, "an icon", png(32, 32), "image/png", [32, 32, 32, 0]),
+  ];
+  let pictures: Vec<Picture<'_>> = images
+    .iter()
+    .map(|(kind, description, data, _, _)| {
+      Picture::from_image(*kind, description, data).expect("a picture")
+    })
+    .collect();
+  for (picture, (_, _, _, mime, size)) in pictures.iter().zip(&images) {
+    assert_eq!(picture.mime(), *mime);
+    let made = [
+      picture.width(),
+      picture.height(),
+      picture.depth(),
+      picture.colours(),
+    ];
+    assert_eq!(made, *size, "{mime}");
+  }
+  let values: Vec<String> = pictures
+    .iter()
+    .map(|picture| {
+      let mut value = vec![0; picture.encoded_len()];
+      picture.encode_into(&mut value).expect("a value").to_owned()
+    })
+    .collect();
+  let fields: Vec<(&str, &str)> = values.iter().map(|value| (FIELD, value.as_str())).collect();
+  let comment = Comment::new().with_fields(&fields);
+  let (ours, report) = mux_reported(&encoded, comment, Options::default(), true);
+  assert_eq!(report.uncarried(), []);
+  std::fs::write(&path, &ours).expect("the file");
+  libraries_play(&tools, &path, &encoder_spans(&encoded), "pictures made");
+  if let Some(read) = tools.avformat(&path) {
+    let AvRead {
+      refused, streams, ..
+    } = read;
+    assert_eq!(refused, None);
+    assert_eq!(streams.len(), 1 + images.len());
+    for ((kind, description, data, mime, [width, height, ..]), stream) in
+      images.iter().zip(&streams[1..])
+    {
+      assert_eq!(stream.picture.as_deref(), Some(&data[..]), "{mime}");
+      assert_eq!(stream.tag("comment"), Some(type_name(*kind)), "{mime}");
+      assert_eq!(
+        stream.tag("title"),
+        (!description.is_empty()).then_some(*description)
+      );
+      assert_eq!(
+        (stream.width, stream.height),
+        (i64::from(*width), i64::from(*height)),
+        "{mime}"
+      );
+    }
+  }
+  if let Some(read) = tools.opusfile_pictures(&path) {
+    let read = read.expect("opusfile opens the file");
+    assert_eq!(read.len(), images.len());
+    for ((kind, description, data, mime, size), picture) in images.iter().zip(&read) {
+      let OpusPicture::Read {
+        kind: read_kind,
+        mime: read_mime,
+        description: read_description,
+        size: read_size,
+        data: read_data,
+        ..
+      } = picture
+      else {
+        panic!("{mime}: {picture:?}");
+      };
+      assert_eq!(*read_kind, i64::from(*kind));
+      assert_eq!(read_mime, mime.as_bytes());
+      assert_eq!(read_description, description.as_bytes());
+      assert_eq!(read_size, size, "{mime}");
+      assert_eq!(read_data, data, "{mime}");
+    }
   }
 }
 

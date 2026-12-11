@@ -71,6 +71,24 @@ pub struct AvStream {
   pub tags: Vec<(String, String)>,
 }
 
+/// What opusfile hands an application of a picture of the comment of a
+/// file's first Opus stream (`ci/readers/opusfile.c`, `pictures`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpusPicture {
+  /// `opus_picture_tag_parse` refused it, with this error.
+  Refused(i64),
+  /// It read it.
+  Read {
+    kind: i64,
+    mime: Vec<u8>,
+    description: Vec<u8>,
+    /// The width, the height, the depth and the count of colours.
+    size: [u32; 4],
+    format: i64,
+    data: Vec<u8>,
+  },
+}
+
 /// A chapter libavformat hands over.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct AvChapter {
@@ -545,6 +563,38 @@ impl Tools {
     self.library(self.opusfile.as_deref(), "OGGOAT_OPUSFILE", path)
   }
 
+  /// What opusfile hands an application of each picture of the comment
+  /// of `path`'s first Opus stream, in their order — or the error it
+  /// refused the file with — or `None`, the reading skipped, where
+  /// `OGGOAT_OPUSFILE` names no reader.
+  pub fn opusfile_pictures(&self, path: &Path) -> Option<Result<Vec<OpusPicture>, i64>> {
+    let output = self.run(
+      self.opusfile.as_deref(),
+      "OGGOAT_OPUSFILE",
+      path,
+      Some("pictures"),
+    )?;
+    let mut pictures = Vec::new();
+    for line in output.lines() {
+      let words: Vec<&str> = line.split(' ').collect();
+      let number = |nth: usize| -> i64 { words[nth].parse().expect("a number") };
+      match words[0] {
+        "refused" => return Some(Err(number(1))),
+        "picture" if number(1) != 0 => pictures.push(OpusPicture::Refused(number(1))),
+        "picture" => pictures.push(OpusPicture::Read {
+          kind: number(2),
+          mime: unhex(words[3]),
+          description: unhex(words[4]),
+          size: [5, 6, 7, 8].map(|nth| words[nth].parse().expect("a number")),
+          format: number(9),
+          data: unhex(words[10]),
+        }),
+        other => panic!("a line of opusfile's reader: {other}"),
+      }
+    }
+    Some(Ok(pictures))
+  }
+
   /// What libvorbisfile reads of `path`, or `None`, the reading skipped,
   /// where `OGGOAT_VORBISFILE` names no reader.
   pub fn vorbisfile(&self, path: &Path) -> Option<LibraryRead> {
@@ -555,7 +605,8 @@ impl Tools {
   /// `path`, its MD5 checked, or `None`, the reading skipped, where
   /// `OGGOAT_FLAC` names no reader.
   pub fn flac(&self, path: &Path, serial: u32) -> Option<LibraryRead> {
-    let output = self.run(self.flac.as_deref(), "OGGOAT_FLAC", path, Some(serial))?;
+    let serial = serial.to_string();
+    let output = self.run(self.flac.as_deref(), "OGGOAT_FLAC", path, Some(&serial))?;
     Some(
       output
         .lines()
@@ -623,15 +674,15 @@ impl Tools {
     )
   }
 
-  /// What the reader `program` prints of `path` — of the stream of serial
-  /// number `serial`, where it is given — or `None`, the reading skipped,
-  /// where `variable` names no program.
+  /// What the reader `program` prints of `path` — given `argument` after
+  /// it, where there is one: a stream's serial number, or what to read —
+  /// or `None`, the reading skipped, where `variable` names no program.
   fn run(
     &self,
     program: Option<&Path>,
     variable: &str,
     path: &Path,
-    serial: Option<u32>,
+    argument: Option<&str>,
   ) -> Option<String> {
     let Some(program) = program else {
       skip(
@@ -642,8 +693,8 @@ impl Tools {
     };
     let mut command = Command::new(program);
     command.arg(path);
-    if let Some(serial) = serial {
-      command.arg(serial.to_string());
+    if let Some(argument) = argument {
+      command.arg(argument);
     }
     let output = command.output().expect("the reader program runs");
     assert!(

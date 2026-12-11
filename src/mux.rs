@@ -118,9 +118,10 @@
 //!   reader reads it up to the NUL.
 //! - **A comment's field FFmpeg's reader does not keep as written**
 //!   ([`Uncarried::CommentField`]): an empty value, a name another
-//!   field's to it, a value of a `;`, a picture it does not read (see
-//!   [`crate::comment`], on what the reader keeps of a field). The field
-//!   is written whole.
+//!   field's to it, a value of a `;`, a picture it does not read as its
+//!   block states (see [`crate::comment`], on what the reader keeps of a
+//!   field) — and a picture opusfile does not, of the Opus track it opens
+//!   ([`crate::picture`]). The field is written whole.
 //! - **FLAC metadata blocks past STREAMINFO**
 //!   ([`Uncarried::FlacBlocks`]). A seek table, a picture or an
 //!   application block in the extradata is not written: the stream's
@@ -664,10 +665,11 @@ pub enum Uncarried {
   /// A place of the track's comment — a field, or a chapter's title —
   /// that FFmpeg's reader does not keep as it is written, and what it
   /// loses there (see [`crate::comment`], on what the reader keeps of a
-  /// field). The field is written whole, and a reader of the comment's
-  /// own fields reads it so. One for each such place and each thing lost
-  /// there, in the order of the fields and then of the chapters. Known at
-  /// open.
+  /// field); or a picture that opusfile does not, of the Opus track it
+  /// opens, the loss naming opusfile ([`crate::picture`]). The field is
+  /// written whole, and a reader of the comment's own fields reads it so.
+  /// One for each such place, each reader and each thing lost there, in
+  /// the order of the fields and then of the chapters. Known at open.
   CommentField {
     /// The track.
     track: usize,
@@ -787,29 +789,13 @@ pub enum Uncarried {
   },
 }
 
-/// A library that reads one codec's Ogg streams, and opens the file's
-/// first stream of its codec alone, with no way to open another
-/// ([`Uncarried::NotFirstOfCodec`]). libFLAC is not one: it opens a FLAC
-/// stream by its serial number (`FLAC__stream_decoder_set_ogg_serial_number`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Reader {
-  /// opusfile: the first Opus stream of the file's first link
-  /// (`op_open_file` and the rest).
-  Opusfile,
-  /// libvorbisfile: the first Vorbis stream of the file's first link
-  /// (`ov_open` and the rest).
-  Vorbisfile,
-}
-
-impl core::fmt::Display for Reader {
-  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-    f.write_str(match self {
-      Self::Opusfile => "opusfile",
-      Self::Vorbisfile => "libvorbisfile",
-    })
-  }
-}
+/// A reader of the files a muxer writes ([`crate::Reader`]): of
+/// [`Uncarried::NotFirstOfCodec`], a library that reads one codec's Ogg
+/// streams, and opens the file's first stream of its codec alone, with no
+/// way to open another — opusfile, or libvorbisfile. libFLAC is not one:
+/// it opens a FLAC stream by its serial number
+/// (`FLAC__stream_decoder_set_ogg_serial_number`).
+pub use crate::Reader;
 
 /// What a muxer's output does not hold of what it was handed: what is
 /// known at open, and what is learned while it writes
@@ -1095,6 +1081,12 @@ fn unopened_by(tracks: &[Track<'_>], track: usize) -> Option<Reader> {
     .then_some(reader)
 }
 
+/// Whether `track` is the Opus stream opusfile opens, whose comment's
+/// pictures it reads ([`crate::picture`]): the file's first Opus track.
+fn opened_by_opusfile(tracks: &[Track<'_>], track: usize) -> bool {
+  matches!(tracks[track].codec, Codec::Opus(_)) && unopened_by(tracks, track).is_none()
+}
+
 /// The comments a reader reads before `track`'s.
 fn read_before<'t, 'a>(
   tracks: &'t [Track<'a>],
@@ -1192,9 +1184,11 @@ impl Muxer {
       });
     }
     for (track, entry) in tracks.iter().enumerate() {
-      entry
-        .comment
-        .losses(read_before(tracks, track), |_, _| entries += 1);
+      entry.comment.losses(
+        read_before(tracks, track),
+        opened_by_opusfile(tracks, track),
+        |_, _| entries += 1,
+      );
     }
 
     let mut packets = zeroed(header_bytes)?;
@@ -1231,11 +1225,11 @@ impl Muxer {
       if entry.comment.holds_nul() {
         uncarried.push(Uncarried::CommentNul { track });
       }
-      entry
-        .comment
-        .losses(read_before(tracks, track), |at, loss| {
-          uncarried.push(Uncarried::CommentField { track, at, loss });
-        });
+      entry.comment.losses(
+        read_before(tracks, track),
+        opened_by_opusfile(tracks, track),
+        |at, loss| uncarried.push(Uncarried::CommentField { track, at, loss }),
+      );
     }
     let mut out = Out {
       bytes: &mut packets,
