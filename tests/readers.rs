@@ -1930,13 +1930,7 @@ fn over_a_file_a_flac_tracks_streaminfo_is_restated_of_the_samples_written() {
   write(&mut writer, &frames);
   let (sink, report) = writer.finish_into_sink().expect("an end");
   drop(sink);
-  assert_eq!(
-    report.uncarried(),
-    [
-      Uncarried::NoPackets { track: 1 },
-      Uncarried::FlacMd5Dropped { track: 1 }
-    ]
-  );
+  // The readers first, then the page's bytes, then the report.
   if let Some(read) = tools.flac(&path, serial(0)) {
     assert_eq!(read, flac_plays(&finished, [0, 1024, 9261]), "libFLAC");
   }
@@ -1967,6 +1961,13 @@ fn over_a_file_a_flac_tracks_streaminfo_is_restated_of_the_samples_written() {
       (serial(1), &unknown.first_packet(1)[17..])
     ],
     "the pages"
+  );
+  assert_eq!(
+    report.uncarried(),
+    [
+      Uncarried::NoPackets { track: 1 },
+      Uncarried::FlacMd5Dropped { track: 1 }
+    ]
   );
 
   // The first frame alone, over a file opened to append: the patch's
