@@ -592,13 +592,14 @@ impl<W: io::Write> Writer<W> {
       stands(&mut self.sink, seek, at.saturating_add(1))?;
       // The page is as written at open until a byte of the rest is taken.
       // A part of the rest puts the new checksum over the old body, and a
-      // reader drops the page — libavformat and opusfile refuse the file
-      // — so the bytes the sink takes are counted. `Write::write` states:
-      // "If an error is returned then no bytes in the buffer were written
-      // to this writer." A failure before the first byte of the rest is
-      // taken leaves the page whole; any later one, at the rest or where
-      // the sink stands after it, may leave it torn — a buffered sink
-      // delivers the rest only there — and the stream is not whole.
+      // reader drops the page — libavformat, opusfile and libvorbisfile
+      // refuse the file — so the bytes the sink takes are counted.
+      // `Write::write` states: "If an error is returned then no bytes in
+      // the buffer were written to this writer." A failure before the
+      // first byte of the rest is taken leaves the page whole; any later
+      // one, at the rest or where the sink stands after it, may leave it
+      // torn — a buffered sink delivers the rest only there — and the
+      // stream is not whole.
       write_counted(&mut self.sink, rest).map_err(|(error, taken)| Unfinished {
         error: WriteError::Io(error),
         whole: taken == 0,
