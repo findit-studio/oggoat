@@ -67,10 +67,22 @@
 //!
 //! # The seek back
 //!
-//! | opened by | over | a FLAC track's first page |
-//! |---|---|---|
-//! | [`Writer::open`] | any sink: a pipe, a socket, a file | the block as handed over; a stream of other samples refused |
-//! | [`Writer::open_seekable`] | a sink that seeks: a file | no total and no MD5, and at `finish` the block of the samples written |
+//! | opened by | over | a FLAC track's first page | cut off before `finish` |
+//! |---|---|---|---|
+//! | [`Writer::open`] | any sink: a pipe, a socket, a file | the block as handed over; a stream of other samples refused | states the total and MD5 handed over |
+//! | [`Writer::open_seekable`] | a sink that seeks: a file | no total and no MD5, and at `finish` the block of the samples written | states no total and no MD5 |
+//!
+//! A file cut off before `finish` — the writer given up
+//! ([`Writer::into_sink`]), or a finish that failed before its last page —
+//! holds its FLAC tracks' first pages as written at open. Opened by
+//! [`Writer::open`], they state the total and the MD5 the caller handed
+//! over, which a stream cut short falls short of: libFLAC reads that
+//! total and fails the MD5 (the review's case: a track of 9261 samples
+//! cut after 3072, read as a total of 9261, 3072 decoded, the MD5
+//! failed). Opened by [`Writer::open_seekable`], the same file states no
+//! total and no MD5, and is read as the samples it holds. A stream cut
+//! short is the caller's to discard: over [`Writer::open`] the writer
+//! writes the block as handed, since it cannot go back to it.
 //!
 //! A stream is written from wherever the sink stands at open, and a
 //! patch goes that far in, plus [`Patch::offset`](crate::mux::Patch::offset)
