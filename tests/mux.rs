@@ -2167,7 +2167,7 @@ fn a_finish_that_fails_after_its_last_page_hands_back_the_report_where_the_strea
   /// Two FLAC tracks, serial numbers 1 and 2, each of a block that states
   /// 3 × 4096 samples and an MD5, and each two frames of 4096: each owes
   /// a patch.
-  fn two_flacs<W: Write + Seek>(sink: W) -> Result<(W, MuxReport), SinkError<W>> {
+  fn two_patches<W: Write + Seek>(sink: W) -> Result<(W, MuxReport), SinkError<W>> {
     let info = flac::StreamInfo::from_extradata(&Material::new().flac).expect("STREAMINFO");
     let handed = info
       .with_total_samples(3 * 4096, Some([0x51; 16]))
@@ -2319,7 +2319,7 @@ fn a_finish_that_fails_after_its_last_page_hands_back_the_report_where_the_strea
   assert_eq!(moved, at as u64);
 
   // Two FLAC tracks, each owing a patch: the second's faults.
-  let two = |fault| two_flacs(Faulty::new(ROOM, fault));
+  let two = |fault| two_patches(Faulty::new(ROOM, fault));
   let (good, report) = two(Fault::Never).expect("an end");
   assert_eq!(
     report.uncarried(),
@@ -2364,7 +2364,7 @@ fn a_finish_that_fails_after_its_last_page_hands_back_the_report_where_the_strea
   // So too through a buffered sink, which writes the second patch's rest
   // out where the writer asks where it stands.
   let error =
-    two_flacs(BufWriter::new(Faulty::new(ROOM, inside(3, 25)))).expect_err("a patch torn");
+    two_patches(BufWriter::new(Faulty::new(ROOM, inside(3, 25)))).expect_err("a patch torn");
   assert!(matches!(error.error(), WriteError::Io(_)), "{error}");
   assert_eq!(error.report(), None);
   let (torn, _) = error.into_sink().into_parts();
