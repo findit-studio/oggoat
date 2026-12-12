@@ -1827,13 +1827,16 @@ fn over_a_sink_that_seeks_a_flac_tracks_first_page_is_restated_at_its_end() {
 /// seek, of the blocks restated. `Writer::open` writes as over a sink
 /// that cannot seek, whatever the options say.
 ///
-/// A file written by another handle since open does not stand where the
-/// stream ends, and is refused the patches by name
-/// ([`WriteError::Moved`]); so is a file opened to append, which takes
-/// a patch's first byte at its end — on Unix, where POSIX has a file
-/// opened so write at its end, wherever it was sent — and no more: the
-/// file holds the stream as written and that one byte. Each error hands
-/// back the report the same stream has where it is patched.
+/// A file written since open through a handle that shares its position
+/// (`File::try_clone`, as `dup`) does not stand where the stream ends,
+/// and is refused the patches by name ([`WriteError::Moved`]); so is a
+/// file opened to append, which takes a patch's first byte at its end —
+/// on Unix, where POSIX has a file opened so write at its end, wherever
+/// it was sent — and no more: the file holds the stream as written and
+/// that one byte. Each error hands back the report the same stream has
+/// where it is patched. A handle opened on its own moves no position of
+/// the writer's, and its writes are not seen (REVIEW-8, 67): no law
+/// holds them, as the module docs of `io` say.
 #[test]
 #[cfg(feature = "std")]
 #[cfg_attr(miri, ignore = "writes files")]
@@ -1915,8 +1918,8 @@ fn a_writer_over_a_file_writes_the_patches_where_its_stream_began() {
   let unpatched = two_flacs(Sink::Unseekable, [info, info], [2, 2]).0;
   let end = unpatched.len() as u64;
 
-  // A file another handle wrote to since open — a byte where the pages
-  // then ended: no byte of a patch, the stream as written about it, and
+  // A file a handle sharing its position wrote to since open — a byte
+  // where the pages then ended: no byte of a patch, the stream as written about it, and
   // the report.
   let dir = tempfile::tempdir().expect("a directory");
   let path = dir.path().join("shared.ogg");
@@ -2013,12 +2016,13 @@ fn write_late<W: std::io::Write>(writer: &mut Writer<W>) {
 /// (`SinkError::report`): the review's case (REVIEW-7, 63) — two Opus
 /// tracks and a FLAC track of one frame of a block that states more and
 /// an MD5, in pages of 20 ms, the FLAC track ended by the finish — over a
-/// file another handle writes a byte to before the finish. The finish is
-/// refused by name ([`WriteError::Moved`]), every page in the file, and
-/// the report it hands back is the report of the same stream finished
-/// over a file of its own: the entries learned at the finish among them,
-/// the FLAC track's MD5 dropped and its pages late, which the report
-/// before the finish does not hold.
+/// file a handle sharing its position (`try_clone`) writes a byte to
+/// before the finish. The finish is refused by name
+/// ([`WriteError::Moved`]), every page in the file, and the report it
+/// hands back is the report of the same stream finished over a file of
+/// its own: the entries learned at the finish among them, the FLAC
+/// track's MD5 dropped and its pages late, which the report before the
+/// finish does not hold.
 ///
 /// Before this law the report went with the writer, and those entries of
 /// a file every reader reads could not be had.

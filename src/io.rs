@@ -70,25 +70,39 @@
 //! patch goes that far in, plus [`Patch::offset`](crate::mux::Patch::offset)
 //! ([`Muxer::patches`]). The patches are written after the last page, and
 //! only where they are owed — a table with a FLAC track — and before a
-//! byte of them, `finish` asks where the sink stands: a sink moved or
-//! written by another hand since open does not stand where the pages
-//! end, and would take the patches in the wrong place. It gets none
-//! ([`WriteError::Moved`], the report with it), and its stream is the one
-//! written, whose FLAC tracks state no total and no MD5 — read so by
-//! every reader. Otherwise each patch is written at its place, and the
-//! sink left at the stream's end again.
+//! byte of them, `finish` asks where the sink stands: its own position,
+//! which its writes move. A sink whose position moved since open does
+//! not stand where the pages end, and would take the patches in the
+//! wrong place — one sent elsewhere by a seek, or written through a
+//! handle that shares its position (`File::try_clone`, `dup`). It gets
+//! none ([`WriteError::Moved`], the report with it), and its stream is
+//! the one written, whose FLAC tracks state no total and no MD5 — read
+//! so by every reader. Otherwise each patch is written at its place, and
+//! the sink left at the stream's end again.
+//!
+//! **A handle opened on its own is not seen.** A file opened again, by
+//! this process or another, has a position of its own, and its writes
+//! move none of the writer's: `finish` cannot tell them, and ends well. A
+//! page such a handle wrote over reads back wrong — its checksum fails,
+//! and a reader passes it over (the review's case: four bytes written
+//! 1000 bytes into a FLAC track of 9261 samples, libFLAC decoding 6189 of
+//! them and failing the MD5). The writer does not ask where the file
+//! ends, which would refuse a stream written inside a larger file; and
+//! no writer can guard against one that writes after `finish` all the
+//! same. A file is the caller's to keep from other writers while it is
+//! written.
 //!
 //! A sink may take the seek and write elsewhere all the same. **A file
 //! opened to append is one**: it seeks wherever it is sent and writes at
-//! its end. So each patch is written its first byte first — the byte
-//! already there, since every page opens with `OggS` — and `finish` asks
-//! where the sink stands before it writes the other 78, and again after
-//! them. A sink that does not stand past the byte did not take it at its
-//! place: the same error, and the sink holds the stream as written and
-//! that one byte after it, which a reader seeking the next page passes
-//! over as it passes any byte that opens none — no page past the stream's
-//! end. Open such a sink with [`Writer::open`]: it is written to, and
-//! never back.
+//! its end, which moves its position there. So each patch is written its
+//! first byte first — the byte already there, since every page opens with
+//! `OggS` — and `finish` asks where the sink stands before it writes the
+//! other 78, and again after them. A sink that does not stand past the
+//! byte did not take it at its place: the same error, and the sink holds
+//! the stream as written and that one byte after it, which a reader
+//! seeking the next page passes over as it passes any byte that opens
+//! none — no page past the stream's end. Open such a sink with
+//! [`Writer::open`]: it is written to, and never back.
 
 use std::{
   fmt,
@@ -117,10 +131,13 @@ pub enum WriteError {
   #[error("the sink failed: {0}")]
   Io(#[source] io::Error),
   /// A sink that seeks did not stand where the writer's bytes put it, at
-  /// [`Writer::finish`]: before the patches, moved or written by another
-  /// hand since open; or after a patch's first byte, having written it
-  /// elsewhere than it was sent — a file opened to append, which then
-  /// holds that one byte after the stream. No more of a patch is written
+  /// [`Writer::finish`]: before the patches, its position moved since
+  /// open — by a seek, or by a write through a handle that shares it
+  /// (`File::try_clone`, `dup`); or after a patch's first byte, having
+  /// written it elsewhere than it was sent — a file opened to append,
+  /// which then holds that one byte after the stream. A handle opened on
+  /// its own moves no position of the writer's, and its writes are not
+  /// seen ([the module](self#the-seek-back)). No more of a patch is written
   /// at the wrong place: the stream holds every page, its FLAC tracks'
   /// first pages stating no total and no MD5 (see
   /// [the module](self#the-seek-back)), and the error the report
