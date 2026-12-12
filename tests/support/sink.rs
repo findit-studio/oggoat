@@ -1,5 +1,8 @@
 //! A sink that seeks, keeps what it takes, and fails where a law tells it
 //! to: the sinks of the laws on a finish that fails after its last page.
+//! It takes a write into the bytes it holds as a law tells it to, as well:
+//! whole, or a few bytes at a time ([`Faulty::trickling`]), or after the
+//! write is interrupted ([`Faulty::interrupting`]).
 
 use std::io::{self, Seek, SeekFrom, Write};
 
@@ -12,8 +15,9 @@ pub enum Fault {
   /// one numbered `write` takes `takes` bytes of those it is handed — and
   /// is refused, of none — and every later one is refused. The writer's
   /// patches are those writes: a patch's first byte, then its other 78,
-  /// each taken whole by this sink where it is taken at all — so the
-  /// first patch is writes 0 and 1, and the second writes 2 and 3.
+  /// each taken whole by a sink that does not trickle where it is taken
+  /// at all — so the first patch is writes 0 and 1, and the second writes
+  /// 2 and 3.
   Inside {
     /// The write that fails, counted from 0.
     write: u8,
@@ -27,10 +31,6 @@ pub enum Fault {
     /// The write that takes no byte, counted from 0.
     write: u8,
   },
-  /// Into the bytes it holds: each write there is interrupted
-  /// ([`io::ErrorKind::Interrupted`]) before it is taken, when it is made
-  /// again.
-  Interrupts,
   /// At each flush.
   Flush,
   /// At a seek to its end from its start: the writer's seek back to the
@@ -39,18 +39,23 @@ pub enum Fault {
 }
 
 /// A sink that seeks and keeps its bytes, in a buffer of the room given
-/// at its making, so that a write within that room asks no memory. It is
-/// small — its faults counted in bytes — so that an error that holds it
-/// is no larger than a `Result` is let be. One
-/// that appends writes at its end wherever it was sent, as a file opened
-/// to append does. Its errors are of a kind alone, which asks no memory
-/// either.
+/// at its making, so that a write within that room asks no memory, and a
+/// write past it panics: a writer that writes without end fails a law,
+/// and does not hang it. It is small — its faults counted in bytes — so
+/// that an error that holds it is no larger than a `Result` is let be.
+/// One that appends writes at its end wherever it was sent, as a file
+/// opened to append does. Its errors are of a kind alone, which asks no
+/// memory either.
 #[derive(Debug)]
 pub struct Faulty {
   bytes: Vec<u8>,
   at: usize,
   appends: bool,
   fault: Fault,
+  /// The most bytes a write into the bytes it holds takes, or 0 of no
+  /// bound.
+  at_most: u8,
+  interrupts: bool,
   inside: u8,
   interrupted: bool,
 }
@@ -63,6 +68,8 @@ impl Faulty {
       at: 0,
       appends: false,
       fault,
+      at_most: 0,
+      interrupts: false,
       inside: 0,
       interrupted: false,
     }
@@ -73,6 +80,25 @@ impl Faulty {
     Self {
       appends: true,
       ..Self::new(room, fault)
+    }
+  }
+
+  /// The same sink, each write into the bytes it holds taking at most
+  /// `at_most` of those it is handed, as `Write::write` may: a write cut
+  /// short, which the writer makes again for the rest.
+  pub fn trickling(self, at_most: u8) -> Self {
+    assert_ne!(at_most, 0, "a write that takes a byte");
+    Self { at_most, ..self }
+  }
+
+  /// The same sink, each write into the bytes it holds interrupted
+  /// ([`io::ErrorKind::Interrupted`]) before it is taken or refused, when
+  /// it is made again. An interrupted write is not counted among those of
+  /// a [`Fault`].
+  pub fn interrupting(self) -> Self {
+    Self {
+      interrupts: true,
+      ..self
     }
   }
 
@@ -88,7 +114,7 @@ impl Write for Faulty {
       self.at = self.bytes.len();
     }
     if self.at < self.bytes.len() {
-      if self.fault == Fault::Interrupts && !self.interrupted {
+      if self.interrupts && !self.interrupted {
         self.interrupted = true;
         return Err(io::ErrorKind::Interrupted.into());
       }
@@ -105,6 +131,9 @@ impl Write for Faulty {
         Fault::Stalls { write } if this > write => return Err(io::ErrorKind::Other.into()),
         Fault::Stalls { write } if this == write => return Ok(0),
         _ => {}
+      }
+      if self.at_most != 0 {
+        bytes = &bytes[..usize::from(self.at_most).min(bytes.len())];
       }
     }
     assert!(self.at <= self.bytes.len(), "a write past the sink's end");

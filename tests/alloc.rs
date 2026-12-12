@@ -749,17 +749,20 @@ fn a_report_handed_back_with_an_error_asks_for_no_memory() {
 /// are written and an MD5, so that a patch is owed and the MD5 dropped.
 /// Of one track: a sink that fails the patch's first byte, its other 78
 /// before it takes one, a part of them, the seek back to the stream's end,
-/// or the flush, and one that writes at its end and fails the flush; of
-/// two tracks: a sink that fails the second patch's first byte, its other
-/// 78 before it takes one, a part of them, or the seek back; and through a
-/// buffered sink, one that takes a part of the 78 as it writes them out.
-/// From the first frame to the error nothing is asked of the allocator,
-/// and each error is [`WriteError::Io`] — [`WriteError::Moved`] of the
-/// sink that writes at its end — with the report of a good end where the
-/// sink took the whole stream, and none where it took a part of a patch.
+/// or the flush; one that takes none of the 78, or 25 of them and then
+/// none, and says so (`Ok(0)`); and one that writes at its end and fails
+/// the flush. Of two tracks: a sink that fails the second patch's first
+/// byte, its other 78 before it takes one, a part of them, or the seek
+/// back. And through a buffered sink, of one track or two, one that takes
+/// a part of the last patch's 78 as it writes them out. From the first
+/// frame to the error nothing is asked of the allocator, and each error
+/// is [`WriteError::Io`] — [`WriteError::Moved`] of the sink that writes
+/// at its end — with the report of a good end where the sink took the
+/// whole stream, and none where it took a part of a patch.
 ///
 /// Before this law a writer that asked for memory where the error was
-/// `Io`, or where two patches were owed, passed every law.
+/// `Io`, where two patches were owed, or where a write took no byte and
+/// said so, passed every law.
 #[cfg(feature = "std")]
 #[test]
 fn a_report_handed_back_with_any_error_after_the_last_page_asks_for_no_memory() {
@@ -801,6 +804,7 @@ fn a_report_handed_back_with_any_error_after_the_last_page_asks_for_no_memory() 
     })
   }
   let inside = |write, takes| Fault::Inside { write, takes };
+  let stalls = |write| Fault::Stalls { write };
   let goods = [1, 2].map(|count| {
     let (ended, _) = finished(count, Faulty::new(ROOM, Fault::Never));
     ended.expect("an end").1
@@ -811,6 +815,8 @@ fn a_report_handed_back_with_any_error_after_the_last_page_asks_for_no_memory() 
     (1, Faulty::new(ROOM, inside(0, 0)), false, true),
     (1, Faulty::new(ROOM, inside(1, 0)), false, true),
     (1, Faulty::new(ROOM, inside(1, 25)), false, false),
+    (1, Faulty::new(ROOM, stalls(1)), false, true),
+    (1, Faulty::new(ROOM, stalls(2)).trickling(25), false, false),
     (1, Faulty::new(ROOM, Fault::SeekEnd), false, true),
     (1, Faulty::new(ROOM, Fault::Flush), false, true),
     (1, Faulty::appending(ROOM, Fault::Flush), true, true),
@@ -841,14 +847,24 @@ fn a_report_handed_back_with_any_error_after_the_last_page_asks_for_no_memory() 
       "{fault}"
     );
   }
-  // Through a buffered sink, made before the watch.
-  let (ended, asked) = finish(
-    &tracks[..1],
-    &frames,
-    BufWriter::new(Faulty::new(ROOM, inside(1, 25))),
-  );
-  let error = ended.expect_err("a sink that fails");
-  assert_eq!((asked.allocations, asked.reallocations), (0, 0), "{error}");
-  assert!(matches!(error.error(), WriteError::Io(_)), "{error}");
-  assert_eq!(error.report(), None);
+  // Through a buffered sink, made before the watch: the last patch's rest
+  // taken in part as it is written out.
+  for (count, write) in [(1, 1), (2, 3)] {
+    let (ended, asked) = finish(
+      &tracks[..count],
+      &frames,
+      BufWriter::new(Faulty::new(ROOM, inside(write, 25))),
+    );
+    let error = ended.expect_err("a sink that fails");
+    assert_eq!(
+      (asked.allocations, asked.reallocations),
+      (0, 0),
+      "{count}: {error}"
+    );
+    assert!(
+      matches!(error.error(), WriteError::Io(_)),
+      "{count}: {error}"
+    );
+    assert_eq!(error.report(), None, "{count}");
+  }
 }
