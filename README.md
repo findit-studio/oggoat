@@ -3,7 +3,7 @@
 </div>
 <div align="center">
 
-A pure-Rust Ogg container writer: streaming, constant memory, with the Opus, Vorbis, FLAC and VP8 mappings.
+A pure-Rust Ogg container writer: sans-I/O, constant memory, fallible allocation, with the Opus, Vorbis, FLAC, Theora and VP8 mappings.
 
 [<img alt="github" src="https://img.shields.io/badge/github-findit--studio/oggoat-8da0cb?style=for-the-badge&logo=Github" height="22">][Github-url]
 <img alt="LoC" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fgist.githubusercontent.com%2Fal8n%2F327b2a8aef9003246e45c6e47fe63937%2Fraw%2Foggoat" height="22">
@@ -19,11 +19,97 @@ A pure-Rust Ogg container writer: streaming, constant memory, with the Opus, Vor
 
 ## Overview
 
-Ogg is the container behind Opus, Vorbis, FLAC and VP8 streams, and a pure-Rust crate that writes it, together with those codec mappings, is the gap `oggoat` is meant to fill. The goal is a streaming writer that works in constant memory, with the codec mappings alongside the container. Reading is planned ([#1]).
+`oggoat` writes Ogg. It takes packets and hands back the bytes of finished pages: it reads no file and writes none, it holds one page a stream whatever the stream's length, and where memory cannot be had it says so by name. It was made for [findit-studio/mediaio#97], whose audit of FFmpeg's Ogg writer found a list node allocated for every page and its failure handed to `memset` as a length of `SIZE_MAX`. Here a page has no node.
+
+| module | what it is | it needs |
+|---|---|---|
+| `crc` | the page checksum, by carry-less multiplication where the processor has it | `core` |
+| `page` | the framing: one logical stream's packets laid into pages, in a buffer the caller gives (an array, a slice, a boxed slice or a vector: `page::PageBuffer`) | `core` |
+| `comment` | the comment header, metadata and chapters, encoded into a buffer the caller gives | `core` |
+| `mapping` | each codec's header packets and granule position rule: Opus, Vorbis, FLAC, Theora, VP8 | `core` |
+| `mux` | the multiplexer: several streams, each packet placed by its mapping; allocates once, at open | `alloc` |
+| `io` | the adapter that writes a multiplexer's pages to a `std::io::Write` | `std` |
+
+Nothing below `io` performs I/O, and nothing below `mux` allocates.
 
 ## Status
 
-In design. No API yet.
+The writer is written and held to five readers; nothing is published. Reading is planned ([#1]). Speex is not mapped.
+
+## Example
+
+```rust
+use oggoat::{
+  comment::{Chapter, Comment},
+  mapping::{Packet, opus},
+  mux::{Codec, Muxer, Options, Track},
+  page::Serial,
+};
+
+// An encoder's extradata: an `OpusHead` of two channels, a pre-skip
+// of 312 samples, 48 kHz.
+let extradata = b"OpusHead\x01\x02\x38\x01\x80\xBB\x00\x00\x00\x00\x00";
+let fields = [("TITLE", "An example")];
+let chapters = [Chapter::new(0, 0).with_title("The first")];
+let track = Track::new(Serial::new(1), Codec::Opus(opus::Head::parse(extradata)?))
+  .with_comment(Comment::new().with_fields(&fields).with_chapters(&chapters));
+
+let mut muxer = Muxer::open(&[track], Options::default())?;
+let mut out = Vec::new();
+let mut pages = muxer.headers()?;
+while let Some(page) = pages.next() {
+  out.extend_from_slice(page.header());
+  out.extend_from_slice(page.body());
+}
+drop(pages);
+
+// A packet of 20 ms, as its encoder times it: the first begins the
+// pre-skip before the stream's zero.
+let mut pages = muxer.write(0, Packet::new(&[0xF8, 0xFF, 0xFE], -312, 960))?;
+while let Some(page) = pages.next() {
+  out.extend_from_slice(page.header());
+  out.extend_from_slice(page.body());
+}
+drop(pages);
+
+let mut pages = muxer.finish()?;
+while let Some(page) = pages.next() {
+  out.extend_from_slice(page.header());
+  out.extend_from_slice(page.body());
+}
+```
+
+`io::Writer` is the same over a sink, each call writing its pages. `page::LogicalStream` is the framing alone, for what brings its own packets and positions.
+
+## What it holds itself to
+
+- **No I/O in the core.** Every call answers pages as bytes; the caller writes them, to whatever it writes to.
+- **Constant memory.** A muxer allocates a page buffer a track, one buffer for the header packets, its table and its report, at open, sized once. A packet allocates nothing, whatever its size: a page's worth of a large packet is handed out as the packet's own bytes, uncopied.
+- **Fallible allocation.** Each allocation is asked for with `try_reserve_exact`, and its failure is `MuxOpenError::OutOfMemory`, not a panic and not an abort.
+- **Positions made of the packets.** A granule position is what a reader seeks and trims by, so it is made of what the packet's own bytes say: an Opus packet's samples from its first byte, a FLAC frame's from its header, a Vorbis packet's from its mode and the setup header's block sizes, a video frame's kind from its first byte. A duration the caller states is held to them; a packet that states none (`Packet::without_duration`) lasts what it holds.
+- **Refusals by name.** What a stream cannot state, or FFmpeg's reader would not read back as stated (times that disagree with a packet's samples, a gap in a sound stream's times, an Opus stream shorter than its pre-skip, a FLAC stream that begins anywhere but at zero, a short Vorbis block right after a long one that ends at zero, a video stream that opens on a frame that is not a key frame, a video frame after a gap that no layout has read at its time or that is longer than a page holds beside the frame before it, a video frame said to last nothing, a VP8 key frame inside a run of invisible frames, a frame that with the run of invisible frames before it is longer than a page holds, as no page may end inside the run, a video frame rate whose terms, reduced, pass 2³¹ − 1, a VP8 aspect ratio over zero, a Theora header longer than FFmpeg's reader keeps, an OpusHead longer than its version's fields, which opusfile refuses, or past a page, or of a channel count its mapping family does not have, a FLAC stream that holds more or fewer samples than its STREAMINFO states, where it states a number, length-prefixed extradata with bytes after its third packet, a chapter defined two ways, in one track's comment or across the tracks', a file with no packet to play, a first Opus stream with no packet and a pre-skip, which opusfile refuses) is refused before anything is changed, by a variant that names it, and the same packet, corrected, is taken. A video frame refused after a gap names the tick a frame is in step at, after the frame before it; every frame after the gap is refused the same until one is written there — of Theora, a packet of no bytes, which repeats the frame before; of VP8, which has none, a frame the encoder makes at that tick (refused once more where that frame itself follows a page read as zero or a run of two or more invisible frames, at the tick after it) — and then the frame is taken.
+- **Nothing left out in silence.** What a muxer was handed and its pages do not hold, or FFmpeg's reader does not read as handed (the comment header in an encoder's extradata, a FLAC stream's other metadata blocks, a comment's value or chapter title cut at a NUL, a comment field FFmpeg's reader drops, merges with another, splits at a semicolon or reads as another picture, the times of a VP8 frame that is not shown, a video frame's duration other than a tick, a track that ended with no packet, a Vorbis track of one packet, which plays nothing, a Vorbis first packet, and an Opus or Vorbis last packet cut to no sample, whose duration FFmpeg's reader reads otherwise, an Opus channel mapping family opusfile does not open, an Opus or a Vorbis track after the file's first of its codec, which opusfile or libvorbisfile never opens, a FLAC STREAMINFO that states an MD5 beside no number of samples, a Theora frame rate written reduced, the order of a track's last pages where it ended late) is in its report, `Muxer::report`. A FLAC track after the first is not: libFLAC opens a FLAC stream by its serial number (`FLAC__stream_decoder_set_ogg_serial_number`), and the first where it is given none, so a player of a file of several opens each by its serial.
+- **The sink is the caller's.** `io::Writer` takes its sink by value and hands it back whatever happens: with the report at a good end, and with the error where the table is refused, a track may not end, or the sink fails.
+
+## What the caller owes it
+
+- **Times in the stream's own clock.** A packet's time and duration count the track's ticks (`Codec::tick_rate`): samples for Vorbis and FLAC, frames for Theora and VP8, and **1/48000 of a second for Opus, whatever rate the encoder was fed**. An encoder that states another clock has its times converted by the caller — mediaio's clocks (`mediaio::time::Timebase::checked_rescale_with`) convert them exactly, each end of a packet on its own, as `tests/clock.rs` holds; times left unconverted disagree with the packets' samples and are refused by name.
+- **A FLAC STREAMINFO of the samples written.** A STREAMINFO block states the samples of the stream and their MD5, and a reader takes the stream's length from it and libFLAC checks the samples it decodes against it. A caller that writes other samples than the block it was handed states — a stream cut short — restates it (`flac::StreamInfo::with_total_samples`): the samples written, or zero, and the MD5 zeroed, which states it is not known (RFC 9639, section 8.2), unless it knows the MD5 of exactly the samples it writes. The MD5 is not this crate's to count, which would mean decoding the frames; a number of samples the frames do not end at is refused by name.
+- **A reader's stream numbers.** The streams' first pages are written in the order of the table a muxer is opened with, but a Theora track's come first, as the Theora specification has them (Appendix A.3.2): `Muxer::reader_index` names the stream a reader reads each track as.
+- **Packets in the order of their times, and each track ended when its packets end.** A page held leaves once the other tracks' packets are a page's span past it, so pages lie in the order of their times; but a track's last page, and a video track's last frame, stay until the track ends. A track left for `Muxer::finish` to end after the others have gone on has them lie late, which the report names (`Uncarried::PagesLate`).
+
+## Features
+
+- `std` (default): `io`, and the detection at run time of the processor's carry-less multiply.
+- `alloc`: `mux`. Without it the crate is `no_std` and allocates nothing: `crc`, `page`, `comment` and `mapping` over buffers the caller gives.
+
+## The checksum
+
+A page's CRC-32 (polynomial `0x04C11DB7`, not reflected) is folded by carry-less multiplication on x86 and x86_64 (`PCLMULQDQ`) and aarch64 (`PMULL`) from 64 bytes up, and by table below that and wherever the processor has neither. `crc::Road::taken` says which, and is the one asking that chooses it. `cargo bench --bench crc` measures the two beside each other, and `cargo test --release --lib crc::` holds both to the checksum's definition at every length a page has; a test build counts the runs folded, so that on a processor that has the multiply the laws fail where `crc::update` passes over it.
+
+## Tests
+
+The laws in `tests/` read what was written back through FFmpeg's Ogg demuxer and libavformat's API, opusfile, libvorbisfile, libFLAC, [symphonia] and the [`ogg`] crate, none of them a dependency of the library. Those that need FFmpeg look for `ffmpeg` and `ffprobe` on the `PATH`, or where `OGGOAT_FFMPEG` and `OGGOAT_FFPROBE` point, and one that finds no program, or a build without the encoder it needs, is skipped and says why. The libraries are read through four small programs, `ci/readers/`, which `ci/readers.sh` builds — opusfile's and libvorbisfile's against the libraries, libFLAC's against libFLAC 1.5.0 built from its release, libavformat's against the pinned FFmpeg's — and which `OGGOAT_OPUSFILE`, `OGGOAT_VORBISFILE`, `OGGOAT_FLAC` and `OGGOAT_AVFORMAT` point to; a law skips their reading, and says why, where they are not named. With `OGGOAT_READERS=required` a law that does not run, or skips a reader, fails: CI's `readers` lane sets it, over a pinned FFmpeg with every encoder the laws are about and the four readers built. opusfile and libvorbisfile read every file the laws write with an Opus or a Vorbis track — each its codec's first stream, the only one it opens — and hold it to the samples offered; libFLAC reads every FLAC track of a file the laws play, by its serial number, and checks the MD5 its STREAMINFO states. Which reader checks what, of which codec, is tabled at the head of `tests/readers.rs`.
 
 #### License
 
@@ -40,3 +126,6 @@ Copyright (c) 2026 FinDIT Studio authors.
 [crates-url]: https://crates.io/crates/oggoat
 [codecov-url]: https://app.codecov.io/gh/findit-studio/oggoat/
 [#1]: https://github.com/findit-studio/oggoat/issues/1
+[findit-studio/mediaio#97]: https://github.com/findit-studio/mediaio/issues/97
+[symphonia]: https://crates.io/crates/symphonia
+[`ogg`]: https://crates.io/crates/ogg
