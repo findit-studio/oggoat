@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 pub mod cli;
+pub mod sink;
 pub mod synth;
 
 use std::collections::BTreeMap;

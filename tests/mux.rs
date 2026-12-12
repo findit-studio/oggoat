@@ -1964,6 +1964,51 @@ fn a_writer_over_a_file_writes_the_patches_where_its_stream_began() {
   }
 }
 
+/// The review's stream whose last pages lie late (REVIEW-7, 63, rep3):
+/// two Opus tracks of `head`, serial numbers 100 and 101, and a FLAC track
+/// of a block that states 3 × 4096 samples and an MD5, serial number 102.
+#[cfg(feature = "std")]
+fn late_tracks(head: &[u8]) -> [Track<'_>; 3] {
+  let head = opus::Head::parse(head).expect("an OpusHead");
+  let info = flac::StreamInfo::from_extradata(&Material::new().flac).expect("STREAMINFO");
+  let handed = info
+    .with_total_samples(3 * 4096, Some([0x51; 16]))
+    .expect("a total");
+  [
+    Track::new(Serial::new(100), Codec::Opus(head)),
+    Track::new(Serial::new(101), Codec::Opus(head)),
+    Track::new(Serial::new(102), Codec::Flac(handed)),
+  ]
+}
+
+/// The pages of the review's stream: 20 ms.
+#[cfg(feature = "std")]
+fn late_options() -> Options {
+  Options::default().with_page_duration(Duration::from_millis(20))
+}
+
+/// The packets of the review's stream ([`late_tracks`]): each Opus track
+/// 50 packets of 960 samples from −312 and one cut to no sample, then the
+/// FLAC track one frame of 4096 — which `finish` ends, short of its block.
+#[cfg(feature = "std")]
+fn write_late<W: std::io::Write>(writer: &mut Writer<W>) {
+  let packet = [0xF8, 0xFF, 0xFE];
+  for track in 0..2 {
+    for index in 0..50 {
+      writer
+        .write(track, Packet::new(&packet, index * 960 - 312, 960))
+        .expect("a packet");
+    }
+    writer
+      .write(track, Packet::new(&packet, 50 * 960 - 312, 0))
+      .expect("a packet cut to no sample");
+  }
+  let frame = synth::flac_frame(4096, 0, 5, 40);
+  writer
+    .write(2, Packet::new(&frame, 0, 4096))
+    .expect("a frame");
+}
+
 /// **A finish refused after its last page hands the report back**
 /// (`SinkError::report`): the review's case (REVIEW-7, 63) — two Opus
 /// tracks and a FLAC track of one frame of a block that states more and
@@ -1983,34 +2028,9 @@ fn a_writer_over_a_file_writes_the_patches_where_its_stream_began() {
 fn a_finish_refused_after_its_last_page_hands_back_the_report() {
   use std::io::Write;
   let head = synth::opus_head(1, 312);
-  let head = opus::Head::parse(&head).expect("an OpusHead");
-  let info = flac::StreamInfo::from_extradata(&Material::new().flac).expect("STREAMINFO");
-  let handed = info
-    .with_total_samples(3 * 4096, Some([0x51; 16]))
-    .expect("a total");
-  let tracks = [
-    Track::new(Serial::new(100), Codec::Opus(head)),
-    Track::new(Serial::new(101), Codec::Opus(head)),
-    Track::new(Serial::new(102), Codec::Flac(handed)),
-  ];
-  let options = Options::default().with_page_duration(Duration::from_millis(20));
-  let packet = [0xF8, 0xFF, 0xFE];
-  let frame = synth::flac_frame(4096, 0, 5, 40);
-  let fill = |writer: &mut Writer<std::fs::File>| {
-    for track in 0..2 {
-      for index in 0..50 {
-        writer
-          .write(track, Packet::new(&packet, index * 960 - 312, 960))
-          .expect("a packet");
-      }
-      writer
-        .write(track, Packet::new(&packet, 50 * 960 - 312, 0))
-        .expect("a packet cut to no sample");
-    }
-    writer
-      .write(2, Packet::new(&frame, 0, 4096))
-      .expect("a frame");
-  };
+  let tracks = late_tracks(&head);
+  let options = late_options();
+  let fill = write_late::<std::fs::File>;
   let dir = tempfile::tempdir().expect("a directory");
 
   let own = std::fs::File::create(dir.path().join("own.ogg")).expect("a file");
@@ -2054,6 +2074,90 @@ fn a_finish_refused_after_its_last_page_hands_back_the_report() {
     3,
     "every stream's last page"
   );
+}
+
+/// **A finish that fails after its last page — at a patch, at the flush —
+/// hands back the whole report with the error, and a sink moved before
+/// its flush fails is refused as moved** (REVIEW-8, 66): the review's
+/// stream whose last pages lie late ([`late_tracks`]), over a sink that
+/// seeks and keeps what it takes ([`support::sink::Faulty`]):
+///
+/// - of a sink that fails the patch's first byte, [`WriteError::Io`],
+///   every page in it as written — the FLAC track's first page stating no
+///   total and no MD5;
+/// - of a sink that fails the flush, `Io`, every page and the patch in it:
+///   the bytes of a good end;
+/// - of a sink that writes at its end wherever it is sent and fails the
+///   flush, [`WriteError::Moved`], after the FLAC track's first byte and
+///   before the flush: the stream as written and that byte.
+///
+/// Each error's report is the report of the same stream at a good end,
+/// the entries learned at the finish among them.
+///
+/// Before this law a writer that handed back the report with `Moved`
+/// alone, or that let the flush's error stand over `Moved`, passed every
+/// law.
+#[test]
+#[cfg(feature = "std")]
+fn a_finish_that_fails_after_its_last_page_hands_back_the_whole_report() {
+  use support::sink::{Fault, Faulty};
+  let head = synth::opus_head(1, 312);
+  let tracks = late_tracks(&head);
+  let finished = |sink: Faulty| {
+    let mut writer = Writer::open_seekable(sink, &tracks, late_options()).expect("a table");
+    write_late(&mut writer);
+    writer.finish_into_sink()
+  };
+  const ROOM: usize = 1 << 16;
+  let (good, report) = finished(Faulty::new(ROOM, Fault::Never)).expect("an end");
+  assert_eq!(
+    report.uncarried()[report.uncarried().len() - 2..],
+    [
+      Uncarried::FlacMd5Dropped { track: 2 },
+      Uncarried::PagesLate { track: 2 }
+    ]
+  );
+  let good = good.bytes();
+
+  // The patch's first byte refused: every page as written.
+  let error = finished(Faulty::new(ROOM, Fault::Patch)).expect_err("a patch refused");
+  assert!(matches!(error.error(), WriteError::Io(_)), "{error}");
+  assert_eq!(error.report(), Some(&report));
+  let written = error.into_sink();
+  let written = written.bytes();
+  assert_eq!(written.len(), good.len());
+  // The FLAC track's first page, the one the patch restates.
+  let pages = support::pages(written);
+  let first = pages
+    .iter()
+    .find(|page| page.serial == 102 && page.flags & support::FIRST != 0)
+    .expect("the FLAC track's first page");
+  let info = flac::StreamInfo::from_extradata(&Material::new().flac).expect("STREAMINFO");
+  assert_eq!(first.body[17..], info.first_packet(1)[17..], "no total");
+  assert_ne!(written, good);
+
+  // The flush refused: every page and the patch.
+  let error = finished(Faulty::new(ROOM, Fault::Flush)).expect_err("a flush refused");
+  assert!(matches!(error.error(), WriteError::Io(_)), "{error}");
+  assert_eq!(error.report(), Some(&report));
+  assert_eq!(error.into_sink().bytes(), good);
+
+  // A sink that writes at its end, and whose flush fails: moved, the
+  // flush never asked.
+  let error = finished(Faulty::appending(ROOM, Fault::Flush)).expect_err("a moved sink");
+  let at = match *error.error() {
+    WriteError::Moved { expected, found } if found == good.len() as u64 + 1 => expected - 1,
+    ref other => panic!("{other}"),
+  };
+  assert_eq!(error.report(), Some(&report));
+  let appended = error.into_sink();
+  let appended = appended.bytes();
+  assert_eq!(appended[..good.len()], *written);
+  assert_eq!(appended[good.len()..], *b"O");
+  // Where the patch was sent: the FLAC track's first page.
+  let at = usize::try_from(at).expect("a place");
+  assert_eq!(&written[at..at + 4], b"OggS");
+  assert_eq!(written[at + 14..at + 18], 102u32.to_le_bytes());
 }
 
 /// **A track a library reader never opens is reported, by the reader**:
@@ -2859,7 +2963,9 @@ impl std::io::Write for Flushing {
 /// error**: a good end flushes the sink once, after the last page, and
 /// hands it back; a flush that fails is [`WriteError::Io`] with the sink,
 /// every page in it — the caller is not told of a good end its sink did
-/// not take. A sink in a `BufWriter` takes its last bytes at that flush.
+/// not take — and the report of the good end (`SinkError::report`,
+/// REVIEW-8, 66). A sink in a `BufWriter` takes its last bytes at that
+/// flush.
 #[cfg(feature = "std")]
 #[test]
 fn the_end_flushes_the_sink_and_a_flush_that_fails_is_its_error() {
@@ -2913,6 +3019,7 @@ fn the_end_flushes_the_sink_and_a_flush_that_fails_is_its_error() {
   ];
   for error in errors {
     assert!(matches!(error.error(), WriteError::Io(_)), "{error}");
+    assert_eq!(error.report(), Some(&report));
     assert_eq!(error.to_string(), "the sink failed: the flush failed");
     let sink = error.into_sink();
     assert_eq!((sink.taken, sink.flushes), (whole.clone(), 1));

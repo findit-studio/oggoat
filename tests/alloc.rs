@@ -740,3 +740,61 @@ fn a_report_handed_back_with_an_error_asks_for_no_memory() {
     Some(&[Uncarried::FlacMd5Dropped { track: 0 }][..])
   );
 }
+
+/// **A finish that fails after its last page — at a patch, at the flush —
+/// hands its report back with no allocation** (REVIEW-8, 66): a FLAC
+/// track over a sink that seeks and keeps its bytes in the room it was
+/// made with ([`support::sink::Faulty`]), its block of more samples than
+/// are written and an MD5, so that a patch is owed and the MD5 dropped.
+/// Of a sink that fails the patch's first byte, and of one that fails the
+/// flush, the error is [`WriteError::Io`]; of one that writes at its end
+/// and fails the flush, [`WriteError::Moved`]. From the first frame to
+/// the error nothing is asked of the allocator, and each error carries
+/// the report, the MD5 dropped.
+///
+/// Before this law a writer that asked for memory where the error was
+/// `Io` passed every law.
+#[cfg(feature = "std")]
+#[test]
+fn a_report_handed_back_with_any_error_after_the_last_page_asks_for_no_memory() {
+  use oggoat::io::{WriteError, Writer};
+  use support::sink::{Fault, Faulty};
+
+  let block = synth::flac_streaminfo(2, 96_000, 24);
+  let handed = flac::StreamInfo::from_extradata(&block)
+    .expect("STREAMINFO")
+    .with_total_samples(48 * 4096, Some([0x51; 16]))
+    .expect("a total");
+  let tracks = [Track::new(Serial::new(1), Codec::Flac(handed))];
+  let frames: Vec<Vec<u8>> = (0..4)
+    .map(|number| synth::flac_frame(4096, number, 5, 40))
+    .collect();
+  for (sink, moved) in [
+    (Faulty::new(1 << 16, Fault::Patch), false),
+    (Faulty::new(1 << 16, Fault::Flush), false),
+    (Faulty::appending(1 << 16, Fault::Flush), true),
+  ] {
+    let mut writer = Writer::open_seekable(sink, &tracks, Options::new()).expect("a table");
+    let (error, asked) = watch(|| {
+      for (number, frame) in frames.iter().enumerate() {
+        writer
+          .write(0, Packet::new(frame, number as i64 * 4096, 4096))
+          .expect("a frame");
+      }
+      writer.finish_into_sink().expect_err("a sink that fails")
+    });
+    assert_eq!((asked.allocations, asked.reallocations), (0, 0), "{error}");
+    match error.error() {
+      WriteError::Moved { expected: 1, found } => {
+        assert!(moved);
+        assert_eq!(*found, error.sink().bytes().len() as u64);
+      }
+      WriteError::Io(_) => assert!(!moved),
+      other => panic!("{other}"),
+    }
+    assert_eq!(
+      error.report().map(MuxReport::uncarried),
+      Some(&[Uncarried::FlacMd5Dropped { track: 0 }][..])
+    );
+  }
+}
