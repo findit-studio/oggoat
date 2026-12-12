@@ -741,60 +741,114 @@ fn a_report_handed_back_with_an_error_asks_for_no_memory() {
   );
 }
 
-/// **A finish that fails after its last page — at a patch, at the flush —
-/// hands its report back with no allocation** (REVIEW-8, 66): a FLAC
-/// track over a sink that seeks and keeps its bytes in the room it was
-/// made with ([`support::sink::Faulty`]), its block of more samples than
+/// **A finish that fails after its last page — at a patch, at the seek
+/// back, at the flush — hands its report back, or none, with no
+/// allocation** (REVIEW-8, 66; REVIEW-9, 69 and 70): FLAC tracks over a
+/// sink that seeks and keeps its bytes in the room it was made with
+/// ([`support::sink::Faulty`]), each track's block of more samples than
 /// are written and an MD5, so that a patch is owed and the MD5 dropped.
-/// Of a sink that fails the patch's first byte, and of one that fails the
-/// flush, the error is [`WriteError::Io`]; of one that writes at its end
-/// and fails the flush, [`WriteError::Moved`]. From the first frame to
-/// the error nothing is asked of the allocator, and each error carries
-/// the report, the MD5 dropped.
+/// Of one track: a sink that fails the patch's first byte, its other 78
+/// before it takes one, a part of them, the seek back to the stream's end,
+/// or the flush, and one that writes at its end and fails the flush; of
+/// two tracks: a sink that fails the second patch's first byte, its other
+/// 78 before it takes one, a part of them, or the seek back; and through a
+/// buffered sink, one that takes a part of the 78 as it writes them out.
+/// From the first frame to the error nothing is asked of the allocator,
+/// and each error is [`WriteError::Io`] — [`WriteError::Moved`] of the
+/// sink that writes at its end — with the report of a good end where the
+/// sink took the whole stream, and none where it took a part of a patch.
 ///
 /// Before this law a writer that asked for memory where the error was
-/// `Io` passed every law.
+/// `Io`, or where two patches were owed, passed every law.
 #[cfg(feature = "std")]
 #[test]
 fn a_report_handed_back_with_any_error_after_the_last_page_asks_for_no_memory() {
-  use oggoat::io::{WriteError, Writer};
+  use std::io::{BufWriter, Seek, Write};
+
+  use oggoat::io::{SinkError, WriteError, Writer};
   use support::sink::{Fault, Faulty};
 
+  const ROOM: usize = 1 << 16;
   let block = synth::flac_streaminfo(2, 96_000, 24);
   let handed = flac::StreamInfo::from_extradata(&block)
     .expect("STREAMINFO")
     .with_total_samples(48 * 4096, Some([0x51; 16]))
     .expect("a total");
-  let tracks = [Track::new(Serial::new(1), Codec::Flac(handed))];
+  let tracks = [
+    Track::new(Serial::new(1), Codec::Flac(handed)),
+    Track::new(Serial::new(2), Codec::Flac(handed)),
+  ];
   let frames: Vec<Vec<u8>> = (0..4)
     .map(|number| synth::flac_frame(4096, number, 5, 40))
     .collect();
-  for (sink, moved) in [
-    (Faulty::new(1 << 16, Fault::Patch), false),
-    (Faulty::new(1 << 16, Fault::Flush), false),
-    (Faulty::appending(1 << 16, Fault::Flush), true),
-  ] {
-    let mut writer = Writer::open_seekable(sink, &tracks, Options::new()).expect("a table");
-    let (error, asked) = watch(|| {
+  // The writer opened, then its frames and its finish watched.
+  let finished = |count: usize, sink: Faulty| finish(&tracks[..count], &frames, sink);
+  fn finish<W: Write + Seek>(
+    tracks: &[Track<'_>],
+    frames: &[Vec<u8>],
+    sink: W,
+  ) -> (Result<(W, MuxReport), SinkError<W>>, Asked) {
+    let mut writer = Writer::open_seekable(sink, tracks, Options::new()).expect("a table");
+    watch(|| {
       for (number, frame) in frames.iter().enumerate() {
-        writer
-          .write(0, Packet::new(frame, number as i64 * 4096, 4096))
-          .expect("a frame");
+        for track in 0..tracks.len() {
+          writer
+            .write(track, Packet::new(frame, number as i64 * 4096, 4096))
+            .expect("a frame");
+        }
       }
-      writer.finish_into_sink().expect_err("a sink that fails")
-    });
-    assert_eq!((asked.allocations, asked.reallocations), (0, 0), "{error}");
+      writer.finish_into_sink()
+    })
+  }
+  let inside = |write, takes| Fault::Inside { write, takes };
+  let goods = [1, 2].map(|count| {
+    let (ended, _) = finished(count, Faulty::new(ROOM, Fault::Never));
+    ended.expect("an end").1
+  });
+  // The tracks, the sink, whether the error is `Moved`, and whether the
+  // stream is whole.
+  for (count, sink, moved, whole) in [
+    (1, Faulty::new(ROOM, inside(0, 0)), false, true),
+    (1, Faulty::new(ROOM, inside(1, 0)), false, true),
+    (1, Faulty::new(ROOM, inside(1, 25)), false, false),
+    (1, Faulty::new(ROOM, Fault::SeekEnd), false, true),
+    (1, Faulty::new(ROOM, Fault::Flush), false, true),
+    (1, Faulty::appending(ROOM, Fault::Flush), true, true),
+    (2, Faulty::new(ROOM, inside(2, 0)), false, true),
+    (2, Faulty::new(ROOM, inside(3, 0)), false, true),
+    (2, Faulty::new(ROOM, inside(3, 25)), false, false),
+    (2, Faulty::new(ROOM, Fault::SeekEnd), false, true),
+  ] {
+    let fault = format!("{count} {sink:?}");
+    let (ended, asked) = finished(count, sink);
+    let error = ended.expect_err("a sink that fails");
+    assert_eq!(
+      (asked.allocations, asked.reallocations),
+      (0, 0),
+      "{fault}: {error}"
+    );
     match error.error() {
       WriteError::Moved { expected: 1, found } => {
-        assert!(moved);
-        assert_eq!(*found, error.sink().bytes().len() as u64);
+        assert!(moved, "{fault}");
+        assert_eq!(*found, error.sink().bytes().len() as u64, "{fault}");
       }
-      WriteError::Io(_) => assert!(!moved),
-      other => panic!("{other}"),
+      WriteError::Io(_) => assert!(!moved, "{fault}"),
+      other => panic!("{fault}: {other}"),
     }
     assert_eq!(
-      error.report().map(MuxReport::uncarried),
-      Some(&[Uncarried::FlacMd5Dropped { track: 0 }][..])
+      error.report(),
+      whole.then_some(&goods[count - 1]),
+      "{fault}"
     );
   }
+  // Through a buffered sink, made before the watch.
+  let (ended, asked) = finish(
+    &tracks[..1],
+    &frames,
+    BufWriter::new(Faulty::new(ROOM, inside(1, 25))),
+  );
+  let error = ended.expect_err("a sink that fails");
+  assert_eq!((asked.allocations, asked.reallocations), (0, 0), "{error}");
+  assert!(matches!(error.error(), WriteError::Io(_)), "{error}");
+  assert_eq!(error.report(), None);
 }

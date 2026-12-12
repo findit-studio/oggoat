@@ -54,16 +54,29 @@
 //! before it lets the error become a [`WriteError`], which holds no sink.
 //!
 //! A finish that fails after its last page went into the sink — at the
-//! patches of a sink that seeks, or at the flush — has a whole stream
-//! behind it, and its report is whole too: the error carries it
-//! ([`SinkError::report`], [`SinkError::take_report`]), moved out of the
-//! writer as it is, with no memory asked for. A finish that fails before
-//! its last page — a track's end refused, or the sink failing as the last
-//! pages go in — leaves a stream cut short, which the caller discards as
-//! a whole, and its error carries no report: a report there always means
-//! the sink holds the whole stream. The entries known by then are not
-//! carried; a caller that wants them reads [`Writer::report`] before the
-//! finish.
+//! patches of a sink that seeks, or at the flush — carries the report
+//! where the sink took the whole stream ([`SinkError::report`],
+//! [`SinkError::take_report`]): every byte of it, and each FLAC track's
+//! first page whole, patched or as written at open. The report is whole
+//! then too, since every track has ended, and it is moved out of the
+//! writer as it is, with no memory asked for. Every other failed finish
+//! carries none, and leaves a stream cut short, which the caller
+//! discards as a whole: one that fails before its last page — a track's
+//! end refused, or the sink failing as the last pages go in — and one
+//! that fails once the sink took a byte of a patch past its first, before
+//! the sink stands at the patch's end, which may leave the page torn
+//! ([the seek back](#the-seek-back)). So a report with an error always
+//! means the sink took the whole stream. The entries known by then are
+//! not carried; a caller that wants them reads [`Writer::report`] before
+//! the finish.
+//!
+//! **What a sink took it may not have delivered.** A [`WriteError::Io`]
+//! after the last page went in — at a seek, at asking where the sink
+//! stands, or at the flush — may be the sink failing to write out bytes
+//! it took: a [`std::io::BufWriter`] writes out what it holds before each
+//! seek, and at the flush. A caller that writes through a buffered sink
+//! treats such an error as a stream not delivered, a report with it or
+//! not.
 //!
 //! # The seek back
 //!
@@ -121,6 +134,23 @@
 //! seeking the next page passes over as it passes any byte that opens
 //! none — no page past the stream's end. Open such a sink with
 //! [`Writer::open`]: it is written to, and never back.
+//!
+//! **A patch a sink took a part of may be torn.** The other 78 bytes of
+//! a page hold its new checksum and its new STREAMINFO: a sink that takes
+//! a part of them and fails — a disk full, or a buffered sink that
+//! writes them out only when asked where it stands — leaves the new
+//! checksum over the old body, a page every reader drops, and libavformat
+//! and opusfile refuse the file whole. So `finish` counts the bytes of
+//! them the sink takes, as `Write::write` answers ("If an error is
+//! returned then no bytes in the buffer were written to this writer"),
+//! and asks for no position to guess what landed. A failure before the
+//! first of them is taken leaves the page as written at open: the
+//! stream is whole, and the error carries the report. Any failure after
+//! — at the rest, or where the sink stands after it — carries none: the
+//! page may be torn, even where the bytes taken equal those there, and
+//! the stream is the caller's to discard. A failure at the seek back to
+//! the stream's end, after the last patch, leaves every page whole, and
+//! carries the report.
 
 use std::{
   fmt,
@@ -159,7 +189,9 @@ pub enum WriteError {
   /// at the wrong place: the stream holds every page, its FLAC tracks'
   /// first pages stating no total and no MD5 (see
   /// [the module](self#the-seek-back)), and the error the report
-  /// ([`SinkError::report`]).
+  /// ([`SinkError::report`]). A sink that took the rest of a patch and does
+  /// not stand at its end may have torn it, and the error carries no
+  /// report.
   #[error("the sink stood at byte {found}, where the stream put it at {expected}")]
   Moved {
     /// Where the writer's bytes put the sink, from its first.
@@ -190,18 +222,32 @@ impl<W> SinkError<W> {
     &self.sink
   }
 
-  /// The report, of a finish that failed after every page went into the
-  /// sink — at a patch of a sink that seeks ([`WriteError::Moved`],
-  /// [`WriteError::Io`]) or at the flush: whole, as
-  /// [`Writer::finish_into_sink`] hands it back at a good end, since every
-  /// track has ended. `Some` means the sink holds the whole stream.
+  /// The report, of a finish that failed after its last page went into
+  /// the sink where the sink took the whole stream: every byte of it, and
+  /// each FLAC track's first page whole — patched, or as written at open.
+  /// That is a failure at the flush, and one at the patches of a sink that
+  /// seeks ([`WriteError::Moved`], [`WriteError::Io`]) before it took a
+  /// byte of a patch past the first, or after it stood at the patch's
+  /// end — the seek back to the stream's end among them. The report is
+  /// whole, as [`Writer::finish_into_sink`] hands it back at a good end,
+  /// since every track has ended.
   ///
-  /// `None` of every other failure. A finish that failed before its last
-  /// page — a track's end refused, or the sink failing as the last pages
-  /// went in — left a stream cut short, which the caller discards as a
-  /// whole. The entries the report held by then are not carried, so that
-  /// a report here says the stream is whole; a caller that wants them
-  /// reads [`Writer::report`] before the finish, and keeps a copy
+  /// `Some` says what the sink took, not what it delivered: a
+  /// [`WriteError::Io`] at a seek, at asking where the sink stands, or at
+  /// the flush may be a buffered sink ([`std::io::BufWriter`]) failing to
+  /// write out what it holds, and a caller that writes through one treats
+  /// it as a stream not delivered
+  /// ([the module](self#finishing-and-a-callers-own-errors)).
+  ///
+  /// `None` of every other failure, which leaves a stream cut short for
+  /// the caller to discard as a whole: a finish that failed before its
+  /// last page — a track's end refused, or the sink failing as the last
+  /// pages went in — and one that failed after the sink took a byte of a
+  /// patch past the first, before it stood at the patch's end, which may
+  /// leave the page torn ([the module](self#the-seek-back)). The entries
+  /// the report held by then are not carried, so that a report here says
+  /// the sink took the whole stream; a caller that wants them reads
+  /// [`Writer::report`] before the finish, and keeps a copy
   /// ([`MuxReport::try_clone`]).
   pub const fn report(&self) -> Option<&MuxReport> {
     self.report.as_ref()
@@ -402,11 +448,15 @@ impl<W: io::Write> Writer<W> {
   /// Where a track's end is refused ([`Muxer::finish`]), or the sink
   /// fails, the sink comes back with the error ([`SinkError`]) — and the
   /// writer is gone: [`Self::end_track`] judges an end without giving it
-  /// up. Where it fails after the last page — at a patch, or at the
-  /// flush — the report comes back with them ([`SinkError::report`]).
-  /// Where it fails before the last page, the sink holds a stream cut
-  /// short, which the caller discards as a whole, and no report comes
-  /// back: the entries known by then are read before the finish, from
+  /// up. Where it fails after the last page, the sink having taken the
+  /// whole stream — at a patch, at the seek back to the stream's end, or
+  /// at the flush — the report comes back with them
+  /// ([`SinkError::report`]); through a buffered sink, an
+  /// [`WriteError::Io`] there may still be a stream not delivered. Where
+  /// it fails before the last page, or after the sink took a part of a
+  /// patch, which may be torn, the sink holds a stream cut short, which
+  /// the caller discards as a whole, and no report comes back: the
+  /// entries known by then are read before the finish, from
   /// [`Self::report`].
   pub fn finish(self) -> Result<W, SinkError<W>> {
     self.finish_into_sink().map(|(sink, _)| sink)
@@ -415,9 +465,10 @@ impl<W: io::Write> Writer<W> {
   /// [`Self::finish`], and the report with the sink: what the output
   /// does not hold of what the writer was handed, whole now that every
   /// track has ended ([`MuxReport`]). An error after the last page carries
-  /// that report; one before it, a stream cut short to discard, carries
-  /// none — the entries known by then are read before, from
-  /// [`Self::report`].
+  /// that report where the sink took the whole stream; one before it, or
+  /// one after the sink took a part of a patch, a stream cut short to
+  /// discard, carries none — the entries known by then are read before,
+  /// from [`Self::report`].
   pub fn finish_into_sink(mut self) -> Result<(W, MuxReport), SinkError<W>> {
     if let Err(error) = self.drain(|muxer| muxer.finish()) {
       return Err(SinkError {
@@ -427,19 +478,19 @@ impl<W: io::Write> Writer<W> {
       });
     }
     // Every page is in the sink, and every track ended: the report is
-    // whole, whatever the patches and the flush come to.
+    // whole, and goes with an error where the stream is whole too.
     self.failed = true;
     let ended = self.patch().and_then(|()| {
       let flushed = self.sink.flush();
-      self.wrote(flushed)
+      self.wrote(flushed).map_err(Unfinished::from)
     });
     let report = self.muxer.into_report();
     match ended {
       Ok(()) => Ok((self.sink, report)),
-      Err(error) => Err(SinkError {
+      Err(Unfinished { error, whole }) => Err(SinkError {
         error,
         sink: self.sink,
-        report: Some(report),
+        report: whole.then_some(report),
       }),
     }
   }
@@ -511,7 +562,7 @@ impl<W: io::Write> Writer<W> {
 
   /// Writes the muxer's patches at their places, over a sink that
   /// seeks, and leaves the sink at the stream's end.
-  fn patch(&mut self) -> Result<(), WriteError> {
+  fn patch(&mut self) -> Result<(), Unfinished> {
     let Some(seek) = self.seek else {
       return Ok(());
     };
@@ -535,12 +586,28 @@ impl<W: io::Write> Writer<W> {
       debug_assert_eq!(first, b"O");
       self.sink.write_all(first).map_err(WriteError::Io)?;
       stands(&mut self.sink, seek, at.saturating_add(1))?;
-      self.sink.write_all(rest).map_err(WriteError::Io)?;
+      // The page is as written at open until a byte of the rest is taken.
+      // A part of the rest puts the new checksum over the old body, and a
+      // reader drops the page — libavformat and opusfile refuse the file
+      // — so the bytes the sink takes are counted. `Write::write` states:
+      // "If an error is returned then no bytes in the buffer were written
+      // to this writer." A failure before the first byte of the rest is
+      // taken leaves the page whole; any later one, at the rest or where
+      // the sink stands after it, may leave it torn — a buffered sink
+      // delivers the rest only there — and the stream is not whole.
+      write_counted(&mut self.sink, rest).map_err(|(error, taken)| Unfinished {
+        error: WriteError::Io(error),
+        whole: taken == 0,
+      })?;
       stands(
         &mut self.sink,
         seek,
         at.saturating_add(patch.bytes().len() as u64),
-      )?;
+      )
+      .map_err(|error| Unfinished {
+        error,
+        whole: false,
+      })?;
     }
     seek(&mut self.sink, SeekFrom::Start(end)).map_err(WriteError::Io)?;
     Ok(())
@@ -560,6 +627,38 @@ impl<W: io::Write> Writer<W> {
     self.failed = false;
     Ok(())
   }
+}
+
+/// A finish that failed after its last page went into the sink: the
+/// error, and whether the stream the sink took is whole — each FLAC
+/// track's first page patched, or as written at open.
+struct Unfinished {
+  error: WriteError,
+  whole: bool,
+}
+
+impl From<WriteError> for Unfinished {
+  /// A failure that left every page whole.
+  fn from(error: WriteError) -> Self {
+    Self { error, whole: true }
+  }
+}
+
+/// Writes `bytes` as [`io::Write::write_all`] does — a write interrupted
+/// is made again, and one that takes no byte is an error — and of a
+/// failure, hands back how many of them the sink took before it.
+fn write_counted<W: io::Write>(sink: &mut W, bytes: &[u8]) -> Result<(), (io::Error, usize)> {
+  let mut taken = 0;
+  while let Some(left) = bytes.get(taken..).filter(|left| !left.is_empty()) {
+    match sink.write(left) {
+      Ok(0) => return Err((io::ErrorKind::WriteZero.into(), taken)),
+      // `Write::write` holds what it took to what it was handed.
+      Ok(took) => taken += took.min(left.len()),
+      Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+      Err(error) => return Err((error, taken)),
+    }
+  }
+  Ok(())
 }
 
 /// Whether a sink that seeks stands at `expected`, from its first byte.

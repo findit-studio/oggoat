@@ -2080,40 +2080,83 @@ fn a_finish_refused_after_its_last_page_hands_back_the_report() {
   );
 }
 
-/// **A finish that fails after its last page — at a patch, at the flush —
-/// hands back the whole report with the error, and a sink moved before
-/// its flush fails is refused as moved** (REVIEW-8, 66): the review's
-/// stream whose last pages lie late ([`late_tracks`]), over a sink that
-/// seeks and keeps what it takes ([`support::sink::Faulty`]):
+/// **A finish that fails after its last page hands back the report where
+/// the sink took the whole stream, and no report where a patch may be
+/// torn** (REVIEW-8, 66; REVIEW-9, 69 and 70): the review's stream whose
+/// last pages lie late ([`late_tracks`]), its FLAC track owing a patch,
+/// over a sink that seeks and keeps what it takes
+/// ([`support::sink::Faulty`]):
 ///
 /// - of a sink that fails the patch's first byte, [`WriteError::Io`],
 ///   every page in it as written — the FLAC track's first page stating no
-///   total and no MD5;
-/// - of a sink that fails the flush, `Io`, every page and the patch in it:
-///   the bytes of a good end;
-/// - of a sink that writes at its end wherever it is sent and fails the
+///   total and no MD5 — and the report;
+/// - of one that fails the patch's other 78 bytes before it takes one,
+///   `Io`, the page as written at open, and the report — of one that
+///   takes none of them and says so (`Ok(0)`), an `Io` of
+///   [`std::io::ErrorKind::WriteZero`], as `Write::write_all` answers;
+///   and of one that interrupts each write, a good end;
+/// - of one that takes a part of them and fails — 1, 22, 25, 40, 60 or 77
+///   bytes, the review's torn pages, a new checksum over the old body,
+///   among them — `Io`, the patch in it that far, and no report: the page
+///   may be torn, the stream cut short. So too through a buffered sink
+///   ([`std::io::BufWriter`]), which takes the 78 bytes whole and writes
+///   them out where the writer asks where it stands;
+/// - of one that fails the seek back to the stream's end after the patch,
+///   `Io`, the bytes of a good end, and the report;
+/// - of one that fails the flush, `Io`, the bytes of a good end, and the
+///   report;
+/// - of one that writes at its end wherever it is sent and fails the
 ///   flush, [`WriteError::Moved`], after the FLAC track's first byte and
-///   before the flush: the stream as written and that byte.
+///   before the flush: the stream as written and that byte, and the
+///   report.
 ///
-/// Each error's report is the report of the same stream at a good end,
-/// the entries learned at the finish among them.
+/// And two FLAC tracks, each owing a patch: of a sink that fails the
+/// second patch's first byte, or its other 78 bytes before it takes one,
+/// `Io`, the first patch in it and the second page as written at open,
+/// and the report; of one that takes 25 of those 78, `Io`, the second
+/// patch in it that far, and no report; of one that fails the seek back,
+/// the bytes of a good end and the report.
+///
+/// Each report handed back is the report of the same stream at a good
+/// end, the entries learned at the finish among them.
 ///
 /// Before this law a writer that handed back the report with `Moved`
-/// alone, or that let the flush's error stand over `Moved`, passed every
-/// law.
+/// alone, let the flush's error stand over `Moved`, handed it back of a
+/// patch the sink took a part of — of a torn page, which libavformat and
+/// opusfile refuse the file for — or of no second patch, or swallowed a
+/// failure at the patch's rest or at the seek back, passed every law.
 #[test]
 #[cfg(feature = "std")]
-fn a_finish_that_fails_after_its_last_page_hands_back_the_whole_report() {
+fn a_finish_that_fails_after_its_last_page_hands_back_the_report_where_the_stream_is_whole() {
+  use std::io::{BufWriter, Seek, Write};
+
+  use oggoat::{io::SinkError, mux::MuxReport};
   use support::sink::{Fault, Faulty};
-  let head = synth::opus_head(1, 312);
-  let tracks = late_tracks(&head);
-  let finished = |sink: Faulty| {
+
+  const ROOM: usize = 1 << 16;
+  /// The 79 bytes of a FLAC track's first page.
+  const PAGE: usize = 79;
+  /// Where the first page of the stream of `serial` begins.
+  fn first_page(bytes: &[u8], serial: u32) -> usize {
+    (0..bytes.len() - 27)
+      .find(|&at| {
+        bytes[at..at + 4] == *b"OggS"
+          && bytes[at + 5] & support::FIRST != 0
+          && bytes[at + 14..at + 18] == serial.to_le_bytes()
+      })
+      .expect("the first page")
+  }
+  fn late<W: Write + Seek>(sink: W) -> Result<(W, MuxReport), SinkError<W>> {
+    let head = synth::opus_head(1, 312);
+    let tracks = late_tracks(&head);
     let mut writer = Writer::open_seekable(sink, &tracks, late_options()).expect("a table");
     write_late(&mut writer);
     writer.finish_into_sink()
-  };
-  const ROOM: usize = 1 << 16;
-  let (good, report) = finished(Faulty::new(ROOM, Fault::Never)).expect("an end");
+  }
+  let finished = |fault| late(Faulty::new(ROOM, fault));
+  let inside = |write, takes| Fault::Inside { write, takes };
+
+  let (good, report) = finished(Fault::Never).expect("an end");
   assert_eq!(
     report.uncarried()[report.uncarried().len() - 2..],
     [
@@ -2124,7 +2167,7 @@ fn a_finish_that_fails_after_its_last_page_hands_back_the_whole_report() {
   let good = good.bytes();
 
   // The patch's first byte refused: every page as written.
-  let error = finished(Faulty::new(ROOM, Fault::Patch)).expect_err("a patch refused");
+  let error = finished(inside(0, 0)).expect_err("a patch refused");
   assert!(matches!(error.error(), WriteError::Io(_)), "{error}");
   assert_eq!(error.report(), Some(&report));
   let written = error.into_sink();
@@ -2139,17 +2182,74 @@ fn a_finish_that_fails_after_its_last_page_hands_back_the_whole_report() {
   let info = flac::StreamInfo::from_extradata(&Material::new().flac).expect("STREAMINFO");
   assert_eq!(first.body[17..], info.first_packet(1)[17..], "no total");
   assert_ne!(written, good);
+  let at = first_page(written, 102);
+  assert_eq!(written[..at], good[..at]);
+  assert_eq!(written[at + PAGE..], good[at + PAGE..]);
+
+  // The rest refused before a byte of it is taken: the page as written
+  // at open, and the stream whole.
+  let error = finished(inside(1, 0)).expect_err("a patch refused");
+  assert!(matches!(error.error(), WriteError::Io(_)), "{error}");
+  assert_eq!(error.report(), Some(&report));
+  assert_eq!(error.into_sink().bytes(), written);
+
+  // The rest taken as `Write::write_all` takes it: a write interrupted
+  // made again, and one that takes no byte an error.
+  let (interrupted, ended) = finished(Fault::Interrupts).expect("an end");
+  assert_eq!(
+    (interrupted.bytes(), ended),
+    (good, report.try_clone().expect("a copy"))
+  );
+  let error = finished(Fault::Stalls { write: 1 }).expect_err("a patch refused");
+  assert!(
+    matches!(error.error(), WriteError::Io(error) if error.kind() == std::io::ErrorKind::WriteZero),
+    "{error}"
+  );
+  assert_eq!(error.report(), Some(&report));
+  assert_eq!(error.into_sink().bytes(), written);
+
+  // A part of the rest taken: the patch that far, which may tear the
+  // page, and no report.
+  for takes in [1, 22, 25, 40, 60, 77] {
+    let error = finished(inside(1, takes)).expect_err("a patch torn");
+    assert!(
+      matches!(error.error(), WriteError::Io(_)),
+      "{takes}: {error}"
+    );
+    assert_eq!(error.report(), None, "{takes}");
+    let torn = error.into_sink();
+    let torn = torn.bytes();
+    let cut = at + 1 + usize::from(takes);
+    assert_eq!(torn[..cut], good[..cut], "{takes}");
+    assert_eq!(torn[cut..], written[cut..], "{takes}");
+  }
+  // Through a buffered sink: the rest taken whole, and written out in
+  // part where the writer asks where the sink stands.
+  let error = late(BufWriter::new(Faulty::new(ROOM, inside(1, 25)))).expect_err("a patch torn");
+  assert!(matches!(error.error(), WriteError::Io(_)), "{error}");
+  assert_eq!(error.report(), None);
+  let (torn, _) = error.into_sink().into_parts();
+  let torn = torn.bytes();
+  let cut = at + 1 + 25;
+  assert_eq!(torn[..cut], good[..cut]);
+  assert_eq!(torn[cut..], written[cut..]);
+
+  // The seek back to the end refused: every page whole, the patch in it.
+  let error = finished(Fault::SeekEnd).expect_err("a seek refused");
+  assert!(matches!(error.error(), WriteError::Io(_)), "{error}");
+  assert_eq!(error.report(), Some(&report));
+  assert_eq!(error.into_sink().bytes(), good);
 
   // The flush refused: every page and the patch.
-  let error = finished(Faulty::new(ROOM, Fault::Flush)).expect_err("a flush refused");
+  let error = finished(Fault::Flush).expect_err("a flush refused");
   assert!(matches!(error.error(), WriteError::Io(_)), "{error}");
   assert_eq!(error.report(), Some(&report));
   assert_eq!(error.into_sink().bytes(), good);
 
   // A sink that writes at its end, and whose flush fails: moved, the
   // flush never asked.
-  let error = finished(Faulty::appending(ROOM, Fault::Flush)).expect_err("a moved sink");
-  let at = match *error.error() {
+  let error = late(Faulty::appending(ROOM, Fault::Flush)).expect_err("a moved sink");
+  let moved = match *error.error() {
     WriteError::Moved { expected, found } if found == good.len() as u64 + 1 => expected - 1,
     ref other => panic!("{other}"),
   };
@@ -2159,9 +2259,76 @@ fn a_finish_that_fails_after_its_last_page_hands_back_the_whole_report() {
   assert_eq!(appended[..good.len()], *written);
   assert_eq!(appended[good.len()..], *b"O");
   // Where the patch was sent: the FLAC track's first page.
-  let at = usize::try_from(at).expect("a place");
-  assert_eq!(&written[at..at + 4], b"OggS");
-  assert_eq!(written[at + 14..at + 18], 102u32.to_le_bytes());
+  assert_eq!(moved, at as u64);
+
+  // Two FLAC tracks, each owing a patch: the second's faults.
+  let handed = info
+    .with_total_samples(3 * 4096, Some([0x51; 16]))
+    .expect("a total");
+  let flacs = [
+    Track::new(Serial::new(1), Codec::Flac(handed)),
+    Track::new(Serial::new(2), Codec::Flac(handed)),
+  ];
+  let two = |fault| {
+    let mut writer =
+      Writer::open_seekable(Faulty::new(ROOM, fault), &flacs, Options::default()).expect("a table");
+    for number in 0..2 {
+      for track in 0..2 {
+        let frame = synth::flac_frame(4096, number, 5, 40);
+        let pts = i64::from(number) * 4096;
+        writer
+          .write(track, Packet::new(&frame, pts, 4096))
+          .expect("a frame");
+      }
+    }
+    writer.finish_into_sink()
+  };
+  let (good, report) = two(Fault::Never).expect("an end");
+  assert_eq!(
+    report.uncarried(),
+    [
+      Uncarried::FlacMd5Dropped { track: 0 },
+      Uncarried::FlacMd5Dropped { track: 1 }
+    ]
+  );
+  let good = good.bytes();
+  let error = two(inside(0, 0)).expect_err("a patch refused");
+  assert_eq!(error.report(), Some(&report));
+  let written = error.into_sink();
+  let written = written.bytes();
+  let (first, second) = (first_page(written, 1), first_page(written, 2));
+  assert!(first + PAGE <= second, "{first} {second}");
+  assert_ne!(written[first..first + PAGE], good[first..first + PAGE]);
+  assert_ne!(written[second..second + PAGE], good[second..second + PAGE]);
+
+  // The second patch's first byte, or its rest before a byte of it,
+  // refused: the first patch in, the second page as written at open.
+  for write in [2, 3] {
+    let error = two(inside(write, 0)).expect_err("a patch refused");
+    assert!(
+      matches!(error.error(), WriteError::Io(_)),
+      "{write}: {error}"
+    );
+    assert_eq!(error.report(), Some(&report), "{write}");
+    let bytes = error.into_sink();
+    let bytes = bytes.bytes();
+    assert_eq!(bytes[..second], good[..second], "{write}");
+    assert_eq!(bytes[second..], written[second..], "{write}");
+  }
+  // A part of the second patch's rest taken: no report.
+  let error = two(inside(3, 25)).expect_err("a patch torn");
+  assert!(matches!(error.error(), WriteError::Io(_)), "{error}");
+  assert_eq!(error.report(), None);
+  let torn = error.into_sink();
+  let torn = torn.bytes();
+  let cut = second + 1 + 25;
+  assert_eq!(torn[..cut], good[..cut]);
+  assert_eq!(torn[cut..], written[cut..]);
+  // The seek back refused: both patches in, and the report.
+  let error = two(Fault::SeekEnd).expect_err("a seek refused");
+  assert!(matches!(error.error(), WriteError::Io(_)), "{error}");
+  assert_eq!(error.report(), Some(&report));
+  assert_eq!(error.into_sink().bytes(), good);
 }
 
 /// **A track a library reader never opens is reported, by the reader**:
