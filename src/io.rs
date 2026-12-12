@@ -57,7 +57,13 @@
 //! patches of a sink that seeks, or at the flush — has a whole stream
 //! behind it, and its report is whole too: the error carries it
 //! ([`SinkError::report`], [`SinkError::take_report`]), moved out of the
-//! writer as it is, with no memory asked for.
+//! writer as it is, with no memory asked for. A finish that fails before
+//! its last page — a track's end refused, or the sink failing as the last
+//! pages go in — leaves a stream cut short, which the caller discards as
+//! a whole, and its error carries no report: a report there always means
+//! the sink holds the whole stream. The entries known by then are not
+//! carried; a caller that wants them reads [`Writer::report`] before the
+//! finish.
 //!
 //! # The seek back
 //!
@@ -176,8 +182,15 @@ impl<W> SinkError<W> {
   /// sink — at a patch of a sink that seeks ([`WriteError::Moved`],
   /// [`WriteError::Io`]) or at the flush: whole, as
   /// [`Writer::finish_into_sink`] hands it back at a good end, since every
-  /// track has ended. `None` of every other failure, where the stream
-  /// stops short.
+  /// track has ended. `Some` means the sink holds the whole stream.
+  ///
+  /// `None` of every other failure. A finish that failed before its last
+  /// page — a track's end refused, or the sink failing as the last pages
+  /// went in — left a stream cut short, which the caller discards as a
+  /// whole. The entries the report held by then are not carried, so that
+  /// a report here says the stream is whole; a caller that wants them
+  /// reads [`Writer::report`] before the finish, and keeps a copy
+  /// ([`MuxReport::try_clone`]).
   pub const fn report(&self) -> Option<&MuxReport> {
     self.report.as_ref()
   }
@@ -379,13 +392,20 @@ impl<W: io::Write> Writer<W> {
   /// writer is gone: [`Self::end_track`] judges an end without giving it
   /// up. Where it fails after the last page — at a patch, or at the
   /// flush — the report comes back with them ([`SinkError::report`]).
+  /// Where it fails before the last page, the sink holds a stream cut
+  /// short, which the caller discards as a whole, and no report comes
+  /// back: the entries known by then are read before the finish, from
+  /// [`Self::report`].
   pub fn finish(self) -> Result<W, SinkError<W>> {
     self.finish_into_sink().map(|(sink, _)| sink)
   }
 
   /// [`Self::finish`], and the report with the sink: what the output
   /// does not hold of what the writer was handed, whole now that every
-  /// track has ended ([`MuxReport`]).
+  /// track has ended ([`MuxReport`]). An error after the last page carries
+  /// that report; one before it, a stream cut short to discard, carries
+  /// none — the entries known by then are read before, from
+  /// [`Self::report`].
   pub fn finish_into_sink(mut self) -> Result<(W, MuxReport), SinkError<W>> {
     if let Err(error) = self.drain(|muxer| muxer.finish()) {
       return Err(SinkError {
