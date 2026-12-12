@@ -1919,8 +1919,8 @@ fn a_writer_over_a_file_writes_the_patches_where_its_stream_began() {
   let end = unpatched.len() as u64;
 
   // A file a handle sharing its position wrote to since open — a byte
-  // where the pages then ended: no byte of a patch, the stream as written about it, and
-  // the report.
+  // where the pages then ended: no byte of a patch, the stream as written
+  // about it, and the report.
   let dir = tempfile::tempdir().expect("a directory");
   let path = dir.path().join("shared.ogg");
   let file = std::fs::File::create(&path).expect("a file");
