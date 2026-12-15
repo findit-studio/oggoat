@@ -190,7 +190,7 @@ pub struct TickRate {
 
 impl TickRate {
   /// `ticks` ticks every `seconds` seconds.
-  pub const fn new(ticks: u32, seconds: u32) -> Self {
+  pub(crate) const fn new(ticks: u32, seconds: u32) -> Self {
     Self { ticks, seconds }
   }
 
@@ -377,9 +377,16 @@ pub enum HeaderRefusal {
   /// read through to its modes as the specification lays a setup header
   /// out — its codebooks, floors, residues, mappings and modes, and the
   /// framing bit after them (4.2.4): this crate could not tell the block a
-  /// packet is of. One that does read through is held to no more: what its
-  /// parts state of each other is the decoder's to judge.
-  #[error("the Vorbis setup header does not read through to its modes")]
+  /// packet is of. Or FFmpeg's reader, which looks for the modes from the
+  /// header's end, finds others than it states: of sixty-four modes, with
+  /// a bit set behind the framing bit, or where the parts before the modes
+  /// pass for more of them (`parse_setup_header`,
+  /// `libavcodec/vorbis_parser.c` in FFmpeg 9.0.1). One that does read
+  /// through is held to no more: what its parts state of each other is the
+  /// decoder's to judge.
+  #[error(
+    "the Vorbis setup header does not read through to its modes, or not to the ones FFmpeg's reader finds"
+  )]
   VorbisSetup,
   /// FLAC: the extradata is not a STREAMINFO block of 34 bytes, bare or
   /// behind `fLaC` and its block header, or is one no stream has: of no

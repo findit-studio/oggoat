@@ -90,10 +90,6 @@ pub enum PictureRefusal {
   /// The description holds a NUL, where the readers end it.
   #[error("the description holds a NUL, where the readers end it")]
   Description,
-  /// The field, its name and its value, is longer than a comment's
-  /// lengths state in 32 bits.
-  #[error("the picture's field is longer than 32 bits state")]
-  TooLong,
 }
 
 /// A picture of a comment: an image, its type and its description, and
@@ -135,24 +131,13 @@ impl<'a> Picture<'a> {
     if kind == 1 && (mime != "image/png" || (size.width, size.height) != (32, 32)) {
       return Err(PictureRefusal::Icon);
     }
-    let picture = Self {
+    Ok(Self {
       kind,
       mime,
       description,
       size,
       data,
-    };
-    // The field's length is a comment's 32 bits, and the block's own
-    // lengths, each below it, are so too.
-    let field = (BLOCK_WORDS_BYTES + mime.len())
-      .checked_add(description.len())
-      .and_then(|bytes| bytes.checked_add(data.len()))
-      .and_then(|block| block.div_ceil(3).checked_mul(4))
-      .and_then(|value| value.checked_add(FIELD.len() + 1));
-    if field.is_none_or(|field| u32::try_from(field).is_err()) {
-      return Err(PictureRefusal::TooLong);
-    }
-    Ok(picture)
+    })
   }
 
   /// The MIME type: `image/jpeg`, `image/png`, `image/gif`, `image/bmp`,
@@ -171,11 +156,14 @@ impl<'a> Picture<'a> {
     self.size.height
   }
 
-  /// The bytes of the field's value: the block's, in base64 with padding.
+  /// The bytes of the field's value: the block's, in base64 with padding,
+  /// or the most a `usize` counts.
   pub(crate) const fn value_len(&self) -> usize {
-    // Held to 32 bits with its name at `from_image`.
-    let block = BLOCK_WORDS_BYTES + self.mime.len() + self.description.len() + self.data.len();
-    block.div_ceil(3) * 4
+    (BLOCK_WORDS_BYTES + self.mime.len())
+      .saturating_add(self.description.len())
+      .saturating_add(self.data.len())
+      .div_ceil(3)
+      .saturating_mul(4)
   }
 
   /// Writes the field's value into `out`, of [`Self::value_len`] bytes.

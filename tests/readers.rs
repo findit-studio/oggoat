@@ -7275,3 +7275,119 @@ fn whatever_a_comment_states_is_handed_back_refused_or_reported() {
     "{files} files, {told} reported"
   );
 }
+
+/// **A Vorbis stream of any modes and any blocks is read as offered, or
+/// its setup header is refused by name**: of one mode to sixty-three, of
+/// either block or both, the first of the long one or of the short, the
+/// blocks of one size, of the least and the most, forty packets of each
+/// are handed back at their times.
+///
+/// A setup header FFmpeg's reader finds other modes in than it states is
+/// refused ([`HeaderRefusal::VorbisSetup`]): of sixty-four; with a bit set
+/// behind the framing bit; and one whose parts before its modes, read
+/// from the end, pass for more of them. The files two such would make are
+/// made here, of a header as long that is taken: libavformat opens none of
+/// the first, and reads every packet of the second for no time at all.
+///
+/// Before this law each was written with nothing said.
+#[test]
+#[cfg_attr(miri, ignore = "runs the reader programs")]
+fn a_vorbis_stream_of_any_modes_is_read_as_offered_or_refused() {
+  let law = "a_vorbis_stream_of_any_modes_is_read_as_offered_or_refused";
+  let Some(tools) = tools(law) else { return };
+  let dir = tempfile::tempdir().expect("a directory");
+  let path = dir.path().join("modes.ogg");
+  let many = |count| -> Vec<bool> { (0..count).map(|mode| mode % 3 == 1).collect() };
+  // Forty packets of the modes in turn, each long block's window naming
+  // the one before it; the first ends where the stream begins.
+  let packets = |sizes: u8, modes: &[bool]| -> Vec<EncodedPacket> {
+    let quarter = |long: bool| 1u64 << (if long { sizes >> 4 } else { sizes & 15 }) >> 2;
+    let bits = usize::BITS - (modes.len() - 1).leading_zeros();
+    let (mut before, mut end) = (None, 0);
+    (0..40)
+      .map(|nth| {
+        let mode = nth * 7 % modes.len();
+        let long = modes[mode];
+        let previous: bool = before.unwrap_or(long);
+        let mut data = support::noise(30, nth as u64);
+        data[0] = (mode as u8) << 1;
+        if previous && long {
+          // The bit after the mode, and FFmpeg's of one mode.
+          data[0] |= 1 << (bits + 1) | if bits == 0 { 4 } else { 0 };
+        }
+        let duration = quarter(previous) + quarter(long);
+        let pts = if before.is_none() {
+          -(duration as i64)
+        } else {
+          end
+        };
+        (before, end) = (Some(long), pts + duration as i64);
+        offered(data, pts, duration, true)
+      })
+      .collect()
+  };
+  for sizes in [0xB8, 0x66, 0xD6, 0xDD] {
+    let mut identification = synth::vorbis_identification(2, 44_100);
+    identification[28] = sizes;
+    for modes in [
+      vec![false],
+      vec![true],
+      vec![false, true],
+      vec![true, true],
+      many(5),
+      many(33),
+      many(63),
+    ] {
+      let setup = synth::vorbis_setup_of(0, 16, &modes);
+      let headers = vorbis::Headers::new(&identification, &setup).expect("headers");
+      let packets = packets(sizes, &modes);
+      let (bytes, report) = written(Codec::Vorbis(headers), 1, &packets);
+      let context = format!("{} modes, blocks {sizes:X}", modes.len());
+      assert_eq!(report.uncarried(), [], "{context}");
+      if let Some(read) = times_read(&tools, &path, &bytes) {
+        assert_eq!(read, times_offered(&packets), "{context}");
+      }
+    }
+  }
+
+  let identification = synth::vorbis_identification(2, 44_100);
+  let refused = |setup: &[u8]| {
+    assert_eq!(
+      vorbis::Headers::new(&identification, setup),
+      Err(HeaderRefusal::VorbisSetup)
+    );
+  };
+  refused(&synth::vorbis_setup_of(0, 16, &many(64)));
+  // Of one mode, three read from the end: the partitions' size holds the
+  // count, and zeros lie between.
+  let good = synth::vorbis_setup_of(0, 16, &[true]);
+  let longer = [&good[..], &[0; 3]].concat();
+  let behind = [&good[..], &[0, 0x10, 1]].concat();
+  let passing = synth::vorbis_setup_of(0, 2049, &[true]);
+  refused(&behind);
+  refused(&passing);
+  let packets = packets(0xB8, &[true]);
+  for (taken, other) in [(&longer, &behind), (&good, &passing)] {
+    let headers = vorbis::Headers::new(&identification, taken).expect("headers");
+    let (bytes, _) = written(Codec::Vorbis(headers), 1, &packets);
+    for (bytes, same) in [
+      (bytes.clone(), true),
+      (rewritten(&bytes, taken, other), false),
+    ] {
+      std::fs::write(&path, bytes).expect("the file");
+      if let Some(read) = tools.avformat_packets(&path) {
+        let durations: Vec<i64> = read
+          .streams
+          .iter()
+          .flat_map(|stream| stream.packets.iter().map(|packet| packet.duration))
+          .collect();
+        let expected = match same {
+          true => vec![1024; 40],
+          false if taken.len() == good.len() => vec![0; 40],
+          false => Vec::new(),
+        };
+        assert_eq!(durations, expected, "{:?}", read.refused);
+      }
+    }
+  }
+}

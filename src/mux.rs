@@ -2225,7 +2225,7 @@ impl Out<'_> {
     // Judged at open, before the buffer was sized.
     let (prefix, suffix) = codec
       .comment_frame(len)
-      .map_err(|_| CommentRefusal::TooLong)?;
+      .map_err(|_| CommentRefusal::TooLong { bytes: len })?;
     self.put(prefix.bytes());
     let written = comment.encode_into(&mut self.bytes[self.at..self.at + len])?;
     self.at += written;

@@ -88,7 +88,10 @@
 //! bytes; [`Comment::encode_into`] writes exactly those bytes into the
 //! caller's buffer. Neither allocates.
 
-use crate::picture::{self, Picture};
+use crate::{
+  page::PACKET_BYTES_MAX,
+  picture::{self, Picture},
+};
 
 /// The vendor string this crate states where the caller states none.
 pub const VENDOR: &str = concat!("oggoat ", env!("CARGO_PKG_VERSION"));
@@ -180,10 +183,14 @@ pub enum CommentRefusal {
     /// The field's place in the list.
     index: usize,
   },
-  /// A length 32 bits cannot state: the vendor string's, a field's, or
-  /// the count of the fields.
-  #[error("the comment holds a length 32 bits cannot state")]
-  TooLong,
+  /// The comment is past the most bytes a packet has,
+  /// [`PACKET_BYTES_MAX`]: each of its lengths is within the 32 bits it is
+  /// stated in.
+  #[error("a comment of {bytes} bytes is past {PACKET_BYTES_MAX}")]
+  TooLong {
+    /// The bytes it takes, or the most a `usize` counts.
+    bytes: usize,
+  },
   /// A chapter's number is past 999.
   #[error("chapter number {number} is past 999")]
   ChapterNumber {
@@ -348,9 +355,10 @@ impl<'a> Comment<'a> {
     if self.vendor.contains('\0') {
       return Err(CommentRefusal::VendorNul);
     }
-    let mut len = Sum(8);
-    len.add(length(self.vendor.len())?);
-    let mut count = Sum(0);
+    // The vendor string's length, and the count of the fields.
+    let mut len = 8usize;
+    let mut add = |bytes: usize| len = len.saturating_add(bytes);
+    add(self.vendor.len());
     for (index, (name, value)) in self.fields.iter().enumerate() {
       if name.is_empty()
         || !name
@@ -365,18 +373,12 @@ impl<'a> Comment<'a> {
       if matches!(chapter_field(name), Some((_, Part::Start))) && starts_a_chapter(as_read(value)) {
         return Err(CommentRefusal::ChapterField { index });
       }
-      let mut field = Sum(name.len());
-      field.add(1);
-      field.add(value.len());
-      len.add(4);
-      len.add(length(field.get()?)?);
-      count.add(1);
+      add(4 + name.len() + 1);
+      add(value.len());
     }
     for picture in self.pictures {
-      // Held to 32 bits where it was made.
-      len.add(4 + picture::FIELD.len() + 1);
-      len.add(picture.value_len());
-      count.add(1);
+      add(4 + picture::FIELD.len() + 1);
+      add(picture.value_len());
     }
     let mut above = None;
     for (index, chapter) in self.chapters.iter().enumerate() {
@@ -394,18 +396,16 @@ impl<'a> Comment<'a> {
           start_ms: chapter.start_ms,
         });
       }
-      len.add(4 + CHAPTER_START_BYTES);
-      count.add(1);
+      add(4 + CHAPTER_START_BYTES);
       if let Some(title) = chapter.title {
-        let mut field = Sum(10 + 4 + 1);
-        field.add(title.len());
-        len.add(4);
-        len.add(length(field.get()?)?);
-        count.add(1);
+        add(4 + 10 + 4 + 1);
+        add(title.len());
       }
     }
-    length(count.get()?)?;
-    len.get()
+    if len > PACKET_BYTES_MAX {
+      return Err(CommentRefusal::TooLong { bytes: len });
+    }
+    Ok(len)
   }
 
   /// The first field that titles a chapter `defined` says a comment read
@@ -518,34 +518,6 @@ impl<'a> Comment<'a> {
   }
 }
 
-/// A sum of lengths that names its overflow.
-struct Sum(usize);
-
-impl Sum {
-  fn add(&mut self, bytes: usize) {
-    self.0 = self.0.saturating_add(bytes);
-  }
-
-  /// The sum, or the refusal of one `usize` could not hold: a saturated
-  /// sum is past every length a buffer has.
-  fn get(&self) -> Result<usize, CommentRefusal> {
-    if self.0 == usize::MAX {
-      Err(CommentRefusal::TooLong)
-    } else {
-      Ok(self.0)
-    }
-  }
-}
-
-/// `len`, where 32 bits state it.
-fn length(len: usize) -> Result<usize, CommentRefusal> {
-  if u32::try_from(len).is_ok() {
-    Ok(len)
-  } else {
-    Err(CommentRefusal::TooLong)
-  }
-}
-
 /// A buffer of exactly the comment's bytes, filled from the front.
 struct Out<'a> {
   bytes: &'a mut [u8],
@@ -558,7 +530,7 @@ impl Out<'_> {
     self.at += bytes.len();
   }
 
-  /// A length [`Comment::encoded_len`] held to 32 bits.
+  /// A length, within the bytes [`Comment::encoded_len`] held.
   fn length(&mut self, len: usize) {
     self.put(&(len as u32).to_le_bytes());
   }

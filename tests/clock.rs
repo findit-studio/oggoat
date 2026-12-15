@@ -25,6 +25,11 @@ use oggoat::{
 };
 use support::synth;
 
+/// A clock of `ticks` ticks every `seconds` seconds.
+fn clock(ticks: u32, seconds: u32) -> TickRate {
+  TickRate { ticks, seconds }
+}
+
 /// What the bridge cannot count in the mapping's clock, by name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Unbridged {
@@ -217,15 +222,7 @@ fn a_time_the_clock_cannot_count_is_named() {
   );
   let half = Timebase::new(1, NonZeroI32::new(2000).expect("ticks"));
   assert_eq!(
-    bridged(
-      &data,
-      -13,
-      Some(40),
-      half,
-      TickRate::new(1000, 1),
-      Rounding::Exact
-    )
-    .map(|_| ()),
+    bridged(&data, -13, Some(40), half, clock(1000, 1), Rounding::Exact).map(|_| ()),
     Err(Unbridged::Between { pts: -13 })
   );
   let packet = bridged(&data, early, Some(20), millis, rate, Rounding::Nearest).expect("a packet");
@@ -257,7 +254,7 @@ fn a_time_the_clock_cannot_count_is_named() {
       i64::MAX - 5,
       Some(20),
       millis,
-      TickRate::new(1000, 1),
+      clock(1000, 1),
       Rounding::Nearest
     )
     .map(|_| ()),
@@ -269,7 +266,7 @@ fn a_time_the_clock_cannot_count_is_named() {
       0,
       None,
       millis,
-      TickRate::new(u32::MAX, 1),
+      clock(u32::MAX, 1),
       Rounding::Nearest
     )
     .map(|_| ()),
@@ -282,7 +279,7 @@ fn a_time_the_clock_cannot_count_is_named() {
       1000,
       Some(1000),
       millis,
-      TickRate::new(3_000_000_000, 100_000_000),
+      clock(3_000_000_000, 100_000_000),
       Rounding::Nearest
     )
     .map(|packet| (packet.pts(), packet.duration())),
@@ -363,7 +360,7 @@ proptest::proptest! {
     rounding in proptest::sample::select(vec![Rounding::Nearest, Rounding::Floor, Rounding::Ceil]),
   ) {
     let from = Timebase::new(seconds, NonZeroI32::new(ticks).expect("ticks"));
-    let to = TickRate::new(to_ticks, to_seconds);
+    let to = clock(to_ticks, to_seconds);
     let mut at = start;
     let mut next = None;
     for duration in durations {

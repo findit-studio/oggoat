@@ -2552,6 +2552,35 @@ fn chapters_are_judged_across_the_table_and_what_a_field_loses_is_reported() {
   assert_eq!(muxer.report().uncarried(), told);
 }
 
+/// **A packet past 2³⁰ bytes is refused by its track's framing**, the
+/// track named, before a page of it leaves, and the track takes another in
+/// its place ([`oggoat::page::PageRefusal::PacketTooLong`]).
+#[test]
+#[cfg(target_pointer_width = "64")]
+#[cfg_attr(miri, ignore = "asks for a gibibyte")]
+fn a_packet_past_the_most_bytes_is_refused_by_its_track() {
+  let material = Material::new();
+  let mut out = Vec::new();
+  let mut muxer = opened(&material, &[Kind::Opus], Options::default(), &mut out);
+  // Zeros the system has not laid yet, behind a packet's first byte.
+  let mut long = vec![0u8; (1 << 30) + 1];
+  let packet = synth::opus_packet(3, 40);
+  long[0] = packet[0];
+  let pts = -i64::from(PRE_SKIP);
+  assert_eq!(
+    muxer.write(0, Packet::new(&long, pts, 960)).map(|_| ()),
+    Err(MuxRefusal::Page {
+      track: 0,
+      refusal: oggoat::page::PageRefusal::PacketTooLong {
+        bytes: (1 << 30) + 1
+      }
+    })
+  );
+  write(&mut muxer, 0, &packet, pts, 960, &mut out);
+  drain(muxer.finish().expect("an end"), &mut out);
+  assert_eq!(read_back(&out)[0].packets.len(), 3);
+}
+
 /// **A table of more streams than FFmpeg's reader makes of a file is
 /// refused by name**: a thousand tracks and pictures together open — of
 /// 998 tracks and two pictures on one of them, and on two of them, and of
@@ -2637,24 +2666,34 @@ fn a_table_a_muxer_cannot_open_is_refused_by_name() {
       "{refused:?}"
     );
     // The same comment is one Opus's header states. Sixty-four of the
-    // field are past the 2³⁰ bytes a packet has.
+    // field are past the 2³⁰ bytes a packet has, and so are a comment as
+    // long as one and the other headers.
     assert_eq!(open(&[opus.with_comment(comment)]), Ok(()));
-    let fields = [fields[0]; 64];
-    let refused = open(&[
-      vorbis,
-      opus.with_comment(Comment::new().with_fields(&fields)),
-    ]);
-    assert!(
-      matches!(
-        refused,
-        Err(MuxOpenError::Header {
-          track: 1,
-          refusal: HeaderRefusal::TooLong {
-            bytes: 1_073_741_824..
-          }
-        })
-      ),
-      "{refused:?}"
+    let most = 1 << 30;
+    let mut fields = vec![fields[0]; 64];
+    let of = |fields: &[(&str, &str)]| {
+      let comment = Comment::new().with_fields(fields);
+      (
+        comment.encoded_len(),
+        open(&[vorbis, opus.with_comment(comment)]),
+      )
+    };
+    let (refused, table) = of(&fields);
+    let Err(refusal @ CommentRefusal::TooLong { bytes }) = refused else {
+      panic!("{refused:?}");
+    };
+    assert!(bytes > most, "{bytes}");
+    assert_eq!(table, Err(MuxOpenError::Comment { track: 1, refusal }));
+    fields[63].1 = &long[..long.len() - (bytes - most)];
+    let (len, table) = of(&fields);
+    assert_eq!(len, Ok(most));
+    let headers = most + oggoat::mapping::opus::TAGS_PREFIX.len() + 19;
+    assert_eq!(
+      table,
+      Err(MuxOpenError::Header {
+        track: 1,
+        refusal: HeaderRefusal::TooLong { bytes: headers }
+      })
     );
   }
   // FFmpeg's reader keeps a Theora header's length in 16 bits: a comment

@@ -76,6 +76,12 @@ pub const VORBIS_BLOCKS: [u64; 2] = [256, 2048];
 /// one floor, of type 1 and no partition; one residue; one mapping; and
 /// two modes, the first of the short block and the second of the long.
 pub fn vorbis_setup(len: usize) -> Vec<u8> {
+  vorbis_setup_of(len, 16, &[false, true])
+}
+
+/// The same of a residue in partitions of `partition` values, and of a mode
+/// for each of `modes`, of the long block or the short.
+pub fn vorbis_setup_of(len: usize, partition: u64, modes: &[bool]) -> Vec<u8> {
   let mut out = Bits {
     bytes: b"\x05vorbis".to_vec(),
     bits: 7 * 8,
@@ -104,17 +110,19 @@ pub fn vorbis_setup(len: usize) -> Vec<u8> {
   // One residue of type 0: its begin, end and partition size, one
   // classification, a class book, a cascade of no pass.
   out.put(0, 6).put(0, 16);
-  out.put(0, 24).put(32, 24).put(15, 24).put(0, 6).put(0, 8);
+  out.put(0, 24).put(32, 24).put(partition - 1, 24);
+  out.put(0, 6).put(0, 8);
   out.put(0, 3).put(0, 1);
   // One mapping of type 0: one submap, no coupling, its reserved bits,
   // a time placeholder, the floor and the residue.
   out.put(0, 6).put(0, 16).put(0, 1).put(0, 1).put(0, 2);
   out.put(0, 8).put(0, 8).put(0, 8);
-  // Two modes: the block flag, the window and the transform, each zero,
+  // The modes: the block flag, the window and the transform, each zero,
   // and the mapping. Then the framing bit.
-  out.put(1, 6);
-  out.put(0, 1).put(0, 16).put(0, 16).put(0, 8);
-  out.put(1, 1).put(0, 16).put(0, 16).put(0, 8);
+  out.put(modes.len() as u64 - 1, 6);
+  for &long in modes {
+    out.put(u64::from(long), 1).put(0, 16).put(0, 16).put(0, 8);
+  }
   out.put(1, 1);
   out.bytes
 }

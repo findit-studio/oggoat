@@ -77,9 +77,9 @@ pub const COMMENT_PREFIX: &[u8; 7] = b"\x03vorbis";
 /// The bytes of an identification header.
 const IDENTIFICATION_BYTES: usize = 30;
 
-/// The most modes a setup header states: their count is six bits, less
-/// one.
-const MODES_MAX: u32 = 64;
+/// The most modes FFmpeg's reader takes, so that the bit after a mode is in
+/// a packet's first byte: their count, six bits, states one more.
+const MODES_MAX: u32 = 63;
 
 /// A stream's identification and setup headers, judged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -287,7 +287,8 @@ impl Modes {
   /// codebook pattern, a lookup, floor, residue or mapping type it does
   /// not know, a field kept at zero that is not, no framing bit — or a
   /// lookup table whose length the specification leaves undefined, of
-  /// type 1 in no dimension.
+  /// type 1 in no dimension; and where FFmpeg's reader finds other modes
+  /// in it ([`Self::found`]).
   ///
   /// Only how far each part reaches is read: the numbers the parts state
   /// of each other are the decoder's to hold. Nothing is allocated — what
@@ -451,11 +452,47 @@ impl Modes {
     if bits.read(1)? != 1 {
       return None;
     }
-    debug_assert!(count <= MODES_MAX);
-    Some(Self {
+    let end = setup.len() as u64 * 8 - (bits.bytes.len() as u64 * 8 - bits.at);
+    (Self::found(setup, end) == Some(count) && count <= MODES_MAX).then_some(Self {
       count: count as u8,
       long,
     })
+  }
+
+  /// The modes FFmpeg's reader finds in `setup`, whose framing bit ends
+  /// `end` bits into it. It does not read the header through: it goes back
+  /// from the last bit set, which it takes for the framing bit, over all
+  /// that reads as a mode, and takes the farthest count that is of the
+  /// modes behind it (`parse_setup_header`, `libavcodec/vorbis_parser.c`
+  /// 79–172 in FFmpeg 9.0.1). `None` where another bit is the last set.
+  fn found(setup: &[u8], mut end: u64) -> Option<u32> {
+    let mut last = Bits {
+      bytes: setup,
+      at: end,
+    };
+    while last.at < setup.len() as u64 * 8 {
+      if last.read(1)? == 1 {
+        return None;
+      }
+    }
+    // The bits from `from`, `count` of them.
+    let at = |from: u64, count| {
+      Bits {
+        bytes: setup,
+        at: from,
+      }
+      .read(count)
+    };
+    end -= 1;
+    let (mut modes, mut found) = (0, None);
+    while end >= 97 && at(end - 8, 8)? <= 63 && at(end - 40, 32)? == 0 {
+      end -= 41;
+      modes += 1;
+      if at(end - 6, 6)? + 1 == modes {
+        found = Some(modes);
+      }
+    }
+    found
   }
 }
 
@@ -970,11 +1007,12 @@ pub(crate) mod tests {
         assert_eq!(read.long >> mode & 1 == 1, long, "mode {mode}");
       }
     }
-    // Sixty-four modes, the most the count states: every third long.
+    // Sixty-three modes, the most FFmpeg's reader takes: every third long.
     let many: Vec<bool> = (0..64).map(|mode| mode % 3 == 0).collect();
-    let read = Modes::read(&setup(&many), 1).expect("sixty-four modes");
-    assert_eq!(read.count, 64);
-    assert_eq!(read.long, 0x9249_2492_4924_9249);
+    let read = Modes::read(&setup(&many[..63]), 1).expect("sixty-three modes");
+    assert_eq!(read.count, 63);
+    assert_eq!(read.long, 0x1249_2492_4924_9249);
+    assert_eq!(Modes::read(&setup(&many), 1), None);
 
     let winding = winding();
     assert_eq!(
@@ -1023,6 +1061,12 @@ pub(crate) mod tests {
       let last = unframed.last_mut().expect("a byte");
       *last &= !(1 << (7 - last.leading_zeros()));
       assert_eq!(Modes::read(&unframed, channels), None);
+      // Zeros may lie behind the framing bit, and no bit that is set.
+      let mut longer = good.clone();
+      longer.extend([0, 0]);
+      assert_eq!(Modes::read(&longer, channels), Modes::read(&good, channels));
+      longer.push(0x80);
+      assert_eq!(Modes::read(&longer, channels), None);
     }
     // Each spoils one field of the small header: its bit, from the end
     // of the prefix, and the bits it is.
