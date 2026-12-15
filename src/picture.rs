@@ -1120,7 +1120,7 @@ mod tests {
       }
     }
     assert!(Picture::from_image(1, "", &png((32, 32), 6, 8, None, false)).is_ok());
-    let jpeg = jpeg(0xC0, (16, 8), &jpeg_tables());
+    let jpeg = jpeg(0xC0, (32, 32), &jpeg_tables());
     assert!(Picture::from_image(20, "", &jpeg).is_ok());
     for (case, refused, refusal) in [
       (
@@ -1139,7 +1139,7 @@ mod tests {
         PictureRefusal::Icon,
       ),
       (
-        "an icon of a JPEG",
+        "an icon of a JPEG, of an icon's size",
         Picture::from_image(1, "", &jpeg),
         PictureRefusal::Icon,
       ),
