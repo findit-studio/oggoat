@@ -3694,6 +3694,8 @@ fn the_chapters_of_every_track_read_back_as_one_table_or_are_refused() {
 
 /// An image, and what its header states of it.
 struct ImageFile {
+  /// What made it, of which pixels.
+  name: String,
   data: Vec<u8>,
   mime: &'static str,
   /// FFmpeg's name of its codec.
@@ -3702,63 +3704,256 @@ struct ImageFile {
   size: [u32; 4],
 }
 
-/// An image of each kind this crate reads the size of: FFmpeg's JPEG,
-/// GIF, BMP and TIFF; two PNGs of [`png`]; and a WebP plain and extended
-/// ([`webps`]). Beside them images of 48 bits a pixel — FFmpeg's TIFF, and
-/// `tests/media/rgb48.png`, of the PNG encoder of an FFmpeg 9.0.2 that has
-/// zlib — and images of a palette, of each format that has one: FFmpeg's
-/// GIF, BMP and TIFF, and `tests/media/palette.png`, of the same PNG
-/// encoder, of 256 colours each; and `tests/media/palette.gif`, of macOS's
-/// `sips`, of eight. The size, the depth and the colours of each are stated
-/// here, and not read of the bytes.
+/// One of FFmpeg's encoders of still images, and every format of pixels it
+/// takes.
+struct Cover {
+  encoder: &'static str,
+  mime: &'static str,
+  /// FFmpeg's name of its images' codec, as it reads a picture's.
+  codec: &'static str,
+  /// Each format of pixels, the depth an image of it has, and the colours
+  /// of its palette.
+  pixels: &'static [(&'static str, u32, u32)],
+}
+
+/// FFmpeg's encoders of the images this crate reads the size of, but for
+/// WebP, whose encoder is a library's ([`images`]): each with every format
+/// of pixels it offers, which [`images`] holds to the encoder's own list.
+///
+/// The depths and the colours are stated here of the format of the pixels
+/// and the specification of the image, and not read of the bytes or of this
+/// crate:
+///
+/// - a JPEG's depth is its precision times its components (ITU-T T.81,
+///   B.2.2; JPEG-LS, T.87, has the same frame header), however few samples
+///   its colour planes keep. That is eight bits each, sixteen of grey of
+///   sixteen, and nine of a lossless image of red, green and blue, whose
+///   differences take one more. It has no palette;
+/// - a GIF's colours are three numbers of eight bits out of a palette
+///   (GIF89a, sections 18 and 19), of 256 of them by this encoder;
+/// - a BMP's is its `biBitCount`: 16 of the formats of 15, 12 and 16 bits.
+///   One of eight bits or fewer is of a palette, of all the colours that
+///   many bits number where the header counts none (`biClrUsed`);
+/// - a TIFF's is the sum of its `BitsPerSample`, one for each component of
+///   a pixel (TIFF 6.0, sections 4 to 6, 18 and 21), of 16 bits each where
+///   the components have them, and one bit of a bilevel image. Of a palette
+///   it is the eight bits that number one of its 256 colours (section 5);
+/// - a PNG's is its bit depth times the samples of its colour type (PNG,
+///   section 11.2.2): grey, grey and alpha, three colours, and those and
+///   alpha. Of a palette the colours are three numbers of eight bits
+///   (section 11.2.3), of 256 of them by this encoder.
+const COVERS: [Cover; 7] = [
+  Cover {
+    encoder: "mjpeg",
+    mime: "image/jpeg",
+    codec: "mjpeg",
+    pixels: &[
+      ("yuvj420p", 24, 0),
+      ("yuvj422p", 24, 0),
+      ("yuvj444p", 24, 0),
+      ("yuv420p", 24, 0),
+      ("yuv422p", 24, 0),
+      ("yuv444p", 24, 0),
+    ],
+  },
+  Cover {
+    encoder: "ljpeg",
+    mime: "image/jpeg",
+    codec: "mjpeg",
+    pixels: &[
+      ("bgr24", 27, 0),
+      ("bgra", 36, 0),
+      ("bgr0", 27, 0),
+      ("yuvj420p", 24, 0),
+      ("yuvj444p", 24, 0),
+      ("yuvj422p", 24, 0),
+      ("yuv420p", 24, 0),
+      ("yuv444p", 24, 0),
+      ("yuv422p", 24, 0),
+    ],
+  },
+  Cover {
+    encoder: "jpegls",
+    mime: "image/jpeg",
+    codec: "mjpeg",
+    pixels: &[
+      ("bgr24", 24, 0),
+      ("rgb24", 24, 0),
+      ("gray", 8, 0),
+      ("gray16le", 16, 0),
+    ],
+  },
+  Cover {
+    encoder: "gif",
+    mime: "image/gif",
+    codec: "gif",
+    pixels: &[
+      ("rgb8", 24, 256),
+      ("bgr8", 24, 256),
+      ("rgb4_byte", 24, 256),
+      ("bgr4_byte", 24, 256),
+      ("gray", 24, 256),
+      ("pal8", 24, 256),
+    ],
+  },
+  Cover {
+    encoder: "bmp",
+    mime: "image/bmp",
+    codec: "bmp",
+    pixels: &[
+      ("bgra", 32, 0),
+      ("bgr24", 24, 0),
+      ("rgb565le", 16, 0),
+      ("rgb555le", 16, 0),
+      ("rgb444le", 16, 0),
+      ("rgb8", 8, 256),
+      ("bgr8", 8, 256),
+      ("rgb4_byte", 8, 256),
+      ("bgr4_byte", 8, 256),
+      ("gray", 8, 256),
+      ("pal8", 8, 256),
+      ("monob", 1, 2),
+    ],
+  },
+  Cover {
+    encoder: "tiff",
+    mime: "image/tiff",
+    codec: "tiff",
+    pixels: &[
+      ("rgb24", 24, 0),
+      ("rgb48le", 48, 0),
+      ("pal8", 8, 256),
+      ("rgba", 32, 0),
+      ("rgba64le", 64, 0),
+      ("gray", 8, 0),
+      ("ya8", 16, 0),
+      ("gray16le", 16, 0),
+      ("ya16le", 32, 0),
+      ("monob", 1, 0),
+      ("monow", 1, 0),
+      ("yuv420p", 24, 0),
+      ("yuv422p", 24, 0),
+      ("yuv440p", 24, 0),
+      ("yuv444p", 24, 0),
+      ("yuv410p", 24, 0),
+      ("yuv411p", 24, 0),
+    ],
+  },
+  Cover {
+    encoder: "png",
+    mime: "image/png",
+    codec: "png",
+    pixels: &[
+      ("rgb24", 24, 0),
+      ("rgba", 32, 0),
+      ("rgb48be", 48, 0),
+      ("rgba64be", 64, 0),
+      ("pal8", 24, 256),
+      ("gray", 8, 0),
+      ("ya8", 16, 0),
+      ("gray16be", 16, 0),
+      ("ya16be", 32, 0),
+      ("monob", 1, 0),
+    ],
+  },
+];
+
+/// The image of `tests/media/` that FFmpeg's PNG encoder made of `pixels`,
+/// 16 by 8 of them: that encoder needs zlib, which the pinned build has none
+/// of. They are of an FFmpeg 9.0.2 that has it.
+fn png_of(pixels: &str) -> &'static [u8] {
+  match pixels {
+    "rgb24" => include_bytes!("media/rgb24.png"),
+    "rgba" => include_bytes!("media/rgba.png"),
+    "rgb48be" => include_bytes!("media/rgb48.png"),
+    "rgba64be" => include_bytes!("media/rgba64.png"),
+    "pal8" => include_bytes!("media/palette.png"),
+    "gray" => include_bytes!("media/gray.png"),
+    "ya8" => include_bytes!("media/graya.png"),
+    "gray16be" => include_bytes!("media/gray16.png"),
+    "ya16be" => include_bytes!("media/graya16.png"),
+    "monob" => include_bytes!("media/mono.png"),
+    _ => panic!("no PNG of {pixels}"),
+  }
+}
+
+/// Whether FFmpeg makes the images [`images`] has it make, the law `law`
+/// skipped where it does not.
+fn encodes_covers(tools: &Tools, law: &str) -> bool {
+  let encoders: Vec<&str> = COVERS.iter().map(|cover| cover.encoder).collect();
+  tools.encodes(law, &encoders[..6])
+}
+
+/// An image of every format of pixels that FFmpeg's encoders of still
+/// images take ([`COVERS`]), and beside them: two PNGs of [`png`], the
+/// first an icon's size; a GIF of eight colours, `tests/media/palette.gif`,
+/// of macOS's `sips`; and the five kinds of still WebP of `cwebp` 1.6,
+/// libwebp's program — coded without loss and with, each with alpha and
+/// without, and one extended ([`webps`]) —, whose pixels are three colours
+/// of eight bits, and as many of alpha where it has any (RFC 9649, sections
+/// 2.7 and 3). The size, the depth and the colours of each are stated here,
+/// and not read of the bytes.
+///
+/// An encoder that takes a format of pixels not stated here, or no longer
+/// takes one that is, fails the law that asks: none is left out unseen.
 fn images(tools: &Tools) -> Vec<ImageFile> {
+  let mut images = Vec::new();
+  for cover in &COVERS {
+    let mut stated: Vec<&str> = cover.pixels.iter().map(|&(pixels, ..)| pixels).collect();
+    let mut offered = tools.pixel_formats(cover.encoder);
+    stated.sort_unstable();
+    offered.sort_unstable();
+    assert!(
+      offered == stated || cover.encoder == "png" && offered.is_empty(),
+      "{}: {offered:?} offered, {stated:?} stated",
+      cover.encoder
+    );
+    for &(pixels, depth, colours) in cover.pixels {
+      images.push(ImageFile {
+        name: format!("{} {pixels}", cover.encoder),
+        data: match cover.encoder {
+          "png" => png_of(pixels).to_vec(),
+          encoder => image(tools, encoder, pixels),
+        },
+        mime: cover.mime,
+        codec: cover.codec,
+        size: [16, 8, depth, colours],
+      });
+    }
+  }
   let [webp, extended] = webps();
-  let made = |encoder, pixels| image(tools, encoder, pixels);
-  [
-    (made("mjpeg", "yuvj420p"), "jpeg", "mjpeg", [16, 8, 24, 0]),
-    (made("gif", "pal8"), "gif", "gif", [16, 8, 24, 256]),
-    (made("bmp", "bgr24"), "bmp", "bmp", [16, 8, 24, 0]),
-    (made("tiff", "rgb24"), "tiff", "tiff", [16, 8, 24, 0]),
-    (png(32, 32), "png", "png", [32, 32, 32, 0]),
-    (png(300, 200), "png", "png", [300, 200, 32, 0]),
-    (webp, "webp", "webp", [16, 8, 24, 0]),
-    (extended, "webp", "webp", [16, 8, 24, 0]),
-    (made("tiff", "rgb48le"), "tiff", "tiff", [16, 8, 48, 0]),
+  let lossy = include_bytes!("media/lossy.webp").to_vec();
+  let lossy_alpha = include_bytes!("media/lossy-alpha.webp").to_vec();
+  let lossless_alpha = include_bytes!("media/lossless-alpha.webp").to_vec();
+  let eight_colours = include_bytes!("media/palette.gif").to_vec();
+  for (name, data, kind, size) in [
+    ("an icon", png(32, 32), "png", [32, 32, 32, 0]),
+    ("a large PNG", png(300, 200), "png", [300, 200, 32, 0]),
+    ("eight colours", eight_colours, "gif", [16, 8, 24, 8]),
+    ("lossless WebP", webp, "webp", [16, 8, 24, 0]),
+    ("extended WebP", extended, "webp", [16, 8, 24, 0]),
+    ("lossy WebP", lossy, "webp", [16, 8, 24, 0]),
+    ("lossy WebP, alpha", lossy_alpha, "webp", [16, 8, 32, 0]),
     (
-      include_bytes!("media/rgb48.png").to_vec(),
-      "png",
-      "png",
-      [16, 8, 48, 0],
+      "lossless WebP, alpha",
+      lossless_alpha,
+      "webp",
+      [16, 8, 32, 0],
     ),
-    (made("bmp", "pal8"), "bmp", "bmp", [16, 8, 8, 256]),
-    (made("tiff", "pal8"), "tiff", "tiff", [16, 8, 8, 256]),
-    (
-      include_bytes!("media/palette.png").to_vec(),
-      "png",
-      "png",
-      [16, 8, 24, 256],
-    ),
-    (
-      include_bytes!("media/palette.gif").to_vec(),
-      "gif",
-      "gif",
-      [16, 8, 24, 8],
-    ),
-  ]
-  .map(|(data, kind, codec, size)| ImageFile {
-    data,
-    mime: match kind {
-      "jpeg" => "image/jpeg",
-      "gif" => "image/gif",
-      "bmp" => "image/bmp",
-      "tiff" => "image/tiff",
-      "png" => "image/png",
-      _ => "image/webp",
-    },
-    codec,
-    size,
-  })
-  .into()
+  ] {
+    images.push(ImageFile {
+      name: name.to_owned(),
+      data,
+      mime: match kind {
+        "png" => "image/png",
+        "gif" => "image/gif",
+        _ => "image/webp",
+      },
+      codec: kind,
+      size,
+    });
+  }
+  images
 }
 
 /// Holds what opusfile hands an application of a picture to every field
@@ -3797,10 +3992,10 @@ fn opusfile_hands_out(
       format_of
     ),
     "{context}: {}",
-    image.mime
+    image.name
   );
   assert_eq!(read_description, description.as_bytes(), "{context}");
-  assert!(*data == image.data, "{context}: {}", image.mime);
+  assert!(*data == image.data, "{context}: {}", image.name);
 }
 
 /// An image of 16 by 8 pixels of FFmpeg's encoder `encoder`, its pixels of
@@ -3809,12 +4004,13 @@ fn image(tools: &Tools, encoder: &str, pixels: &str) -> Vec<u8> {
   let output = std::process::Command::new(&tools.ffmpeg)
     .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=16x8"])
     .args(["-frames:v", "1", "-pix_fmt", pixels, "-c:v", encoder])
-    .args(["-f", "image2pipe", "-"])
+    // A JPEG of other than full-range samples is asked for so.
+    .args(["-strict", "unofficial", "-f", "image2pipe", "-"])
     .output()
     .expect("ffmpeg runs");
   assert!(
     output.status.success() && !output.stdout.is_empty(),
-    "{encoder}: {}",
+    "{encoder} {pixels}: {}",
     String::from_utf8_lossy(&output.stderr)
   );
   output.stdout
@@ -3890,12 +4086,40 @@ fn webps() -> [Vec<u8>; 2] {
   [riff(&[&IMAGE]), riff(&[canvas, &IMAGE, metadata])]
 }
 
-/// **A picture is handed back as its image states**: an image of each
-/// format this crate reads, and of 48 bits a pixel and of a palette where
-/// the format has them ([`images`]), each made a picture of its bytes
-/// ([`Picture::from_image`]), of a type and a description, on libopus's
-/// stream, libvorbis's and the FLAC encoder's. Nothing of it is reported,
-/// and:
+/// The names FFmpeg's reader gives the picture types (`ff_id3v2_picture_types`),
+/// in the order of their numbers.
+const PICTURE_TYPES: [&str; 21] = [
+  "Other",
+  "32x32 pixels 'file icon'",
+  "Other file icon",
+  "Cover (front)",
+  "Cover (back)",
+  "Leaflet page",
+  "Media (e.g. label side of CD)",
+  "Lead artist/lead performer/soloist",
+  "Artist/performer",
+  "Conductor",
+  "Band/Orchestra",
+  "Composer",
+  "Lyricist/text writer",
+  "Recording Location",
+  "During recording",
+  "During performance",
+  "Movie/video screen capture",
+  "A bright coloured fish",
+  "Illustration",
+  "Band/artist logotype",
+  "Publisher/Studio logotype",
+];
+
+/// **A picture is handed back as its image states**: an image of every
+/// format of pixels that FFmpeg's encoders of JPEG, GIF, BMP, TIFF and PNG
+/// take, one component to four of them, of one bit to sixteen, and a
+/// palette where the format has one; and still WebPs of every kind
+/// ([`images`]). Each is made a picture of its bytes
+/// ([`Picture::from_image`]), of every type and of a description, on
+/// libopus's stream, libvorbis's and the FLAC encoder's. None of them is
+/// refused, nothing of it is reported, and:
 ///
 /// - libavformat, after `avformat_find_stream_info`, hands out each as an
 ///   attached picture: the codec of its image, its bytes, its type by
@@ -3911,56 +4135,55 @@ fn webps() -> [Vec<u8>; 2] {
 /// image than its bytes, was written with nothing said (110), which no
 /// caller can state now. A TIFF of a palette was written as one of no
 /// colours, with nothing said, and a depth past 32 bits was held by no
-/// reader (REVIEW-FINAL-4, 201 and 204).
+/// reader (REVIEW-FINAL-4, 201 and 204); nor was one of four components or
+/// of two, of which a crate that counted three at most passed every law
+/// (REVIEW-FINAL-5, 302).
 #[test]
 #[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
 fn a_picture_is_handed_back_as_its_image_states() {
   let law = "a_picture_is_handed_back_as_its_image_states";
   let Some(tools) = tools(law) else { return };
-  let encoders = [
-    "libopus",
-    "libvorbis",
-    "flac",
-    "mjpeg",
-    "gif",
-    "bmp",
-    "tiff",
-  ];
-  if !tools.encodes(law, &encoders) {
+  if !tools.encodes(law, &["libopus", "libvorbis", "flac"]) || !encodes_covers(&tools, law) {
     return;
   }
-  // The picture type and the name FFmpeg's reader gives it
-  // (`ff_id3v2_picture_types`), and the description, for each image.
+  // The picture type and the name FFmpeg's reader gives it, and the
+  // description, for each image. An icon's type is a PNG's of its size.
   let images = images(&tools);
-  let pictures: [(u32, &str, &str); 14] = [
-    (3, "Cover (front)", "the cover — 鳥"),
-    (4, "Cover (back)", ""),
-    (0, "Other", "a bitmap"),
-    (18, "Illustration", "a drawing"),
-    (1, "32x32 pixels 'file icon'", "an icon"),
-    (3, "Cover (front)", ""),
-    (20, "Publisher/Studio logotype", "a logo"),
-    (3, "Cover (front)", "with metadata"),
-    (5, "Leaflet page", "48 bits a pixel"),
-    (6, "Media (e.g. label side of CD)", "48 bits a pixel"),
-    (7, "Lead artist/lead performer/soloist", "a palette"),
-    (8, "Artist/performer", "a palette"),
-    (9, "Conductor", "a palette"),
-    (10, "Band/Orchestra", "a palette of eight colours"),
-  ];
-  let pictures: Vec<_> = pictures.into_iter().zip(&images).collect();
-  assert_eq!(pictures.len(), images.len());
+  let pictures: Vec<((usize, &str, &str), &ImageFile)> = images
+    .iter()
+    .enumerate()
+    .map(|(nth, image)| {
+      let kind = match nth % PICTURE_TYPES.len() {
+        _ if image.name == "an icon" => 1,
+        1 => 3,
+        kind => kind,
+      };
+      let description = match nth {
+        0 => "the cover — 鳥",
+        1 => "",
+        _ => image.name.as_str(),
+      };
+      ((kind, PICTURE_TYPES[kind], description), image)
+    })
+    .collect();
   let made: Vec<Picture<'_>> = pictures
     .iter()
     .map(|((kind, _, description), image)| {
-      Picture::from_image(*kind, description, &image.data).expect("a picture")
+      Picture::from_image(*kind as u32, description, &image.data)
+        .unwrap_or_else(|refusal| panic!("{}: {refusal}", image.name))
     })
     .collect();
   let blocks: Vec<Vec<u8>> = pictures
     .iter()
     .map(|((kind, _, description), image)| {
       let mime = image.mime.as_bytes();
-      let block = sized_block(*kind, mime, description.as_bytes(), image.size, &image.data);
+      let block = sized_block(
+        *kind as u32,
+        mime,
+        description.as_bytes(),
+        image.size,
+        &image.data,
+      );
       format!("METADATA_BLOCK_PICTURE={}", base64(&block)).into_bytes()
     })
     .collect();
@@ -3981,16 +4204,16 @@ fn a_picture_is_handed_back_as_its_image_states() {
       assert_eq!(read.refused, None, "{encoder}");
       assert_eq!(read.streams.len(), 1 + pictures.len(), "{encoder}");
       for (((_, kind, description), image), stream) in pictures.iter().zip(&read.streams[1..]) {
-        let mime = image.mime;
-        assert_eq!(stream.codec, image.codec);
-        assert!(stream.picture.as_ref() == Some(&image.data), "{mime}");
-        assert_eq!(stream.tag("comment"), Some(*kind), "{mime}");
+        let name = &image.name;
+        assert_eq!(stream.codec, image.codec, "{name}");
+        assert!(stream.picture.as_ref() == Some(&image.data), "{name}");
+        assert_eq!(stream.tag("comment"), Some(*kind), "{name}");
         assert_eq!(
           stream.tag("title"),
           (!description.is_empty()).then_some(*description)
         );
         let [width, height, ..] = image.size.map(i64::from);
-        assert_eq!((stream.width, stream.height), (width, height), "{mime}");
+        assert_eq!((stream.width, stream.height), (width, height), "{name}");
       }
     }
     let title = b"TITLE=t".to_vec();
@@ -4001,7 +4224,7 @@ fn a_picture_is_handed_back_as_its_image_states() {
           assert_eq!(read.fields, [title]);
           assert_eq!(read.pictures.len(), pictures.len());
           for (((kind, _, description), image), picture) in pictures.iter().zip(&read.pictures) {
-            opusfile_hands_out(picture, (*kind, description), image, encoder);
+            opusfile_hands_out(picture, (*kind as u32, description), image, encoder);
           }
         }
         continue;
@@ -7448,20 +7671,13 @@ fn tags_told(
 fn whatever_a_comment_states_is_handed_back_refused_or_reported() {
   let law = "whatever_a_comment_states_is_handed_back_refused_or_reported";
   let Some(tools) = tools(law) else { return };
-  let encoders = [
-    "libopus",
-    "libvorbis",
-    "flac",
-    "libtheora",
-    "libvpx",
-    "mjpeg",
-  ];
-  if !tools.encodes(law, &encoders) {
+  let encoders = ["libopus", "libvorbis", "flac", "libtheora", "libvpx"];
+  if !tools.encodes(law, &encoders) || !encodes_covers(&tools, law) {
     return;
   }
   let dir = tempfile::tempdir().expect("a directory");
   let path = dir.path().join("comment.ogg");
-  let encoded = encoders[..5].iter().map(|encoder| {
+  let encoded = encoders.iter().map(|encoder| {
     if encoder.starts_with("lib") && encoder.ends_with(['a', 'x']) {
       tools.encode(
         &["testsrc2=size=160x120:rate=25:duration=0.2"],

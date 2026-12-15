@@ -327,6 +327,21 @@ impl Tools {
     true
   }
 
+  /// The formats of pixels this `ffmpeg`'s encoder `encoder` takes, as its
+  /// help lists them; none where it has no such encoder.
+  pub fn pixel_formats(&self, encoder: &str) -> Vec<String> {
+    let output = Command::new(&self.ffmpeg)
+      .args(["-hide_banner", "-h", &format!("encoder={encoder}")])
+      .output()
+      .expect("ffmpeg runs");
+    String::from_utf8_lossy(&output.stdout)
+      .lines()
+      .filter_map(|line| line.trim().strip_prefix("Supported pixel formats:"))
+      .flat_map(str::split_whitespace)
+      .map(str::to_owned)
+      .collect()
+  }
+
   /// Encodes `inputs`, each a `lavfi` source, with `arguments`, once, and
   /// answers the encoder's own packets three ways from that one run: their
   /// bytes and extradata (kept by NUT), their times as the encoder stated
