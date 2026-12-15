@@ -67,7 +67,7 @@
 //! Theora's, is not written, as FFmpeg's writer does not write it
 //! (`ogg_init`, `oggenc.c` 582–604).
 
-use crate::page::{GranulePosition, Placement, SEGMENT_BYTES, SEGMENTS_MAX};
+use crate::page::{GranulePosition, PACKET_BYTES_MAX, Placement, SEGMENT_BYTES, SEGMENTS_MAX};
 
 pub mod flac;
 pub mod opus;
@@ -386,6 +386,15 @@ pub enum HeaderRefusal {
   /// 8.2).
   #[error("the FLAC extradata is not a STREAMINFO block")]
   FlacStreamInfo,
+  /// A track's header packets, its comment among them, are together past
+  /// the most bytes a packet has ([`PageRefusal::PacketTooLong`]).
+  ///
+  /// [`PageRefusal::PacketTooLong`]: crate::page::PageRefusal::PacketTooLong
+  #[error("header packets of {bytes} bytes are past {PACKET_BYTES_MAX}")]
+  TooLong {
+    /// Their bytes.
+    bytes: usize,
+  },
   /// FLAC: the comment is past the 24 bits a metadata block's length has.
   #[error("a FLAC comment block of {bytes} bytes is past its 24-bit length")]
   FlacCommentTooLong {
@@ -417,11 +426,15 @@ pub enum HeaderRefusal {
     denominator: u32,
   },
   /// Theora: the first packet is not an identification header — 42 bytes
-  /// opening `\x80theora`, version 3.2, a frame of 16 pixels each way at
-  /// least and of a size FFmpeg takes, a picture within it, a frame rate,
-  /// no reserved pixel format, and its reserved bits zero (the Theora
-  /// specification, 6.2). FFmpeg's reader takes a picture that is not
-  /// within its frame for the frame.
+  /// opening `\x80theora`, version 3.2, a picture within its frame, a
+  /// frame rate, no reserved pixel format, and its reserved bits zero (the
+  /// Theora specification, 6.2) — or states a picture FFmpeg reads as of
+  /// another size: one 16 pixels or more short of its frame either way,
+  /// which its demuxer takes for the frame (`theora_header`,
+  /// `oggparsetheora.c` 83–91 in FFmpeg 9.0.1), one of fewer than 18
+  /// pixels across, which its decoder does not open
+  /// (`theora_decode_header`, `vp3.c` 2873–2885), or a frame past the size
+  /// it takes.
   #[error("the Theora identification header is not one a reader opens")]
   TheoraIdentification,
   /// Theora: a header packet — the setup header, or the comment header

@@ -210,8 +210,8 @@ use crate::{
     theora, vorbis, vp8,
   },
   page::{
-    BODY_BYTES_MAX, Counts, GranulePosition, HEADER_BYTES, Handed, Laying, LogicalStream, Page,
-    PageRefusal, Placement, Serial,
+    BODY_BYTES_MAX, Counts, GranulePosition, HEADER_BYTES, Handed, Laying, LogicalStream,
+    PACKET_BYTES_MAX, Page, PageRefusal, Placement, Serial,
   },
 };
 
@@ -280,8 +280,8 @@ impl Codec<'_> {
   }
 
   /// The bytes of the track's header packets together, its comment of
-  /// `comment` bytes, or `None` past what a `usize` counts.
-  fn header_bytes(&self, comment: usize) -> Result<Option<usize>, HeaderRefusal> {
+  /// `comment` bytes.
+  fn header_bytes(&self, comment: usize) -> Result<usize, HeaderRefusal> {
     let (prefix, suffix) = self.comment_frame(comment)?;
     if let Self::Theora(_) = self {
       let bytes = comment.saturating_add(prefix.bytes().len() + suffix);
@@ -296,11 +296,13 @@ impl Codec<'_> {
       Self::Theora(headers) => headers.identification().len() + headers.setup().len(),
       Self::Vp8(_) => vp8::FIRST_PACKET_BYTES,
     };
-    Ok(
-      comment
-        .checked_add(prefix.bytes().len() + suffix)
-        .and_then(|bytes| bytes.checked_add(others)),
-    )
+    let bytes = comment
+      .saturating_add(prefix.bytes().len() + suffix)
+      .saturating_add(others);
+    if bytes > PACKET_BYTES_MAX {
+      return Err(HeaderRefusal::TooLong { bytes });
+    }
+    Ok(bytes)
   }
 
   /// How many entries of the report the track's packets and its end may
@@ -1384,11 +1386,12 @@ impl Muxer {
         .comment
         .encoded_len()
         .map_err(|refusal| MuxOpenError::Comment { track, refusal })?;
-      header_bytes = entry
+      let bytes = entry
         .codec
         .header_bytes(comment)
-        .map_err(|refusal| MuxOpenError::Header { track, refusal })?
-        .and_then(|bytes| header_bytes.checked_add(bytes))
+        .map_err(|refusal| MuxOpenError::Header { track, refusal })?;
+      header_bytes = header_bytes
+        .checked_add(bytes)
         .ok_or(MuxOpenError::OutOfMemory { bytes: usize::MAX })?;
     }
     judge_chapters(tracks)?;

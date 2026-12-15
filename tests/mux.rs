@@ -2637,8 +2637,26 @@ fn a_table_a_muxer_cannot_open_is_refused_by_name() {
       ),
       "{refused:?}"
     );
-    // The same comment is one Opus's header states.
+    // The same comment is one Opus's header states. Sixty-four of the
+    // field are past the 2³⁰ bytes a packet has.
     assert_eq!(open(&[opus.with_comment(comment)]), Ok(()));
+    let fields = [fields[0]; 64];
+    let refused = open(&[
+      vorbis,
+      opus.with_comment(Comment::new().with_fields(&fields)),
+    ]);
+    assert!(
+      matches!(
+        refused,
+        Err(MuxOpenError::Header {
+          track: 1,
+          refusal: HeaderRefusal::TooLong {
+            bytes: 1_073_741_824..
+          }
+        })
+      ),
+      "{refused:?}"
+    );
   }
   // FFmpeg's reader keeps a Theora header's length in 16 bits: a comment
   // header of 65 535 bytes opens, and one more is refused by name.

@@ -187,7 +187,17 @@ pub fn flac_block(samples: u32, first: u64, seed: u64, len: usize) -> Vec<u8> {
 /// one constant subframe each, and the frame's checksum (RFC 9639,
 /// sections 9.2 and 9.3).
 pub fn flac_silence(samples: u32, number: u64, channels: u8, bits: u8) -> Vec<u8> {
-  let mut frame = flac_coded(0xF8, samples, number, 0, 0);
+  flac_silent(0xF8, samples, number, channels, bits)
+}
+
+/// The same of a stream whose blocks vary in size, which codes the number
+/// of its first sample, `first`.
+pub fn flac_silent_block(samples: u32, first: u64, channels: u8, bits: u8) -> Vec<u8> {
+  flac_silent(0xF9, samples, first, channels, bits)
+}
+
+fn flac_silent(blocking: u8, samples: u32, number: u64, channels: u8, bits: u8) -> Vec<u8> {
+  let mut frame = flac_coded(blocking, samples, number, 0, 0);
   frame.truncate(frame.len() - 1);
   frame[3] = (channels - 1) << 4;
   frame.push(flac_crc8(&frame));

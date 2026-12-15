@@ -102,6 +102,9 @@ pub const HEADER_PACKET_BYTES_MAX: usize = 65_535;
 /// The bytes of an identification header.
 pub const IDENTIFICATION_BYTES: usize = 42;
 
+/// The least width of a picture: FFmpeg's decoder opens no narrower one.
+const PICTURE_WIDTH_MIN: u32 = 18;
+
 /// A stream's identification and setup headers, judged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Headers<'a> {
@@ -145,7 +148,11 @@ impl<'a> Headers<'a> {
     let (frames, seconds) = (field(22..26), field(26..30));
     let last = identification[IDENTIFICATION_BYTES - 1];
     let read = takes_size(frame[0], frame[1])
-      && (0..2).all(|side| picture[side] != 0 && offset[side] + picture[side] <= frame[side])
+      // A picture within its frame, in its last block each way.
+      && (0..2).all(|side| {
+        offset[side] + picture[side] <= frame[side] && picture[side] + 16 > frame[side]
+      })
+      && picture[0] >= PICTURE_WIDTH_MIN
       && frames != 0
       && seconds != 0
       // Two bits of the pixel format, of which 1 is reserved, and three
@@ -451,26 +458,37 @@ pub(crate) mod tests {
       header[at] = byte;
       Headers::new(&header, setup).map(|_| ())
     };
-    // A picture of 144 by 104 at 8 pixels from each side of its frame of
-    // 160 by 128, and a pixel more each way.
+    // A picture in its frame of 160 by 128, at an offset: the least and
+    // the most there is room for, and a pixel less and more each way.
     let within = |width: u8, height: u8| {
       let mut header = good.clone();
       (header[16], header[19]) = (width, height);
-      (header[20], header[21]) = (16, 24);
+      (header[20], header[21]) = (3, 5);
       Headers::new(&header, setup).map(|_| ())
     };
-    assert_eq!(within(144, 104), Ok(()));
-    for (width, height) in [(145, 104), (144, 105), (0, 104), (144, 0)] {
+    for (width, height) in [(145, 113), (157, 123)] {
+      assert_eq!(within(width, height), Ok(()));
+    }
+    for (width, height) in [(144, 113), (145, 112), (158, 123), (157, 124)] {
       assert_eq!(
         within(width, height),
         Err(HeaderRefusal::TheoraIdentification)
       );
     }
+    // Pictures of 18 pixels across, and of 17.
+    for (width, taken) in [(18, true), (17, false)] {
+      let mut header = good.clone();
+      (header[11], header[16]) = (2, width);
+      assert_eq!(Headers::new(&header, setup).is_ok(), taken);
+    }
     // A frame of 65 408 pixels by 3 952, and by 16 more: 2³¹ bytes as
     // FFmpeg counts them.
-    for (blocks, taken) in [([0x0F, 0xF8, 0, 247], true), ([0x0F, 0xF8, 0, 248], false)] {
+    for (blocks, taken) in [(247u16, true), (248, false)] {
       let mut header = good.clone();
-      header[10..14].copy_from_slice(&blocks);
+      header[10..12].copy_from_slice(&4088u16.to_be_bytes());
+      header[12..14].copy_from_slice(&blocks.to_be_bytes());
+      header[14..17].copy_from_slice(&65_408u32.to_be_bytes()[1..]);
+      header[17..20].copy_from_slice(&(u32::from(blocks) * 16).to_be_bytes()[1..]);
       assert_eq!(Headers::new(&header, setup).is_ok(), taken);
     }
     // The pixel formats, and a reserved bit.

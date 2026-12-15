@@ -92,6 +92,8 @@ pub const PAGE_BYTES_MAX: usize = HEADER_BYTES_MAX + BODY_BYTES_MAX;
 pub const SINGLE_PAGE_PACKET_BYTES_MAX: usize = BODY_BYTES_MAX - 1;
 /// The smallest buffer a [`LogicalStream`] takes: one full segment.
 pub const BUFFER_BYTES_MIN: usize = SEGMENT_BYTES;
+/// The most bytes a packet has ([`PageRefusal::PacketTooLong`]).
+pub const PACKET_BYTES_MAX: usize = 1 << 30;
 
 /// The header flag of a page that begins inside a packet.
 const CONTINUED: u8 = 0x01;
@@ -210,6 +212,15 @@ pub enum PageRefusal {
     /// The most the first page holds: [`SINGLE_PAGE_PACKET_BYTES_MAX`],
     /// or the buffer's bytes where they are fewer.
     most: usize,
+  },
+  /// The packet is past [`PACKET_BYTES_MAX`]. The format holds a longer
+  /// one; FFmpeg's reader gathers a packet in a buffer it doubles and
+  /// cannot double past 2³¹ bytes (`ogg_new_buf`, `ogg_read_page`,
+  /// `oggdec.c` in FFmpeg 9.0.1), and hands back one of 2³⁰ whole.
+  #[error("a packet of {bytes} bytes is past {PACKET_BYTES_MAX}")]
+  PacketTooLong {
+    /// The packet's bytes.
+    bytes: usize,
   },
   /// The packet ends before the one before it: positions in a stream do
   /// not go back.
@@ -664,6 +675,9 @@ impl<B: PageBuffer> LogicalStream<B> {
     placement: Placement,
   ) -> Result<Laying, PageRefusal> {
     self.live()?;
+    if len > PACKET_BYTES_MAX {
+      return Err(PageRefusal::PacketTooLong { bytes: len });
+    }
     if position < self.last {
       return Err(PageRefusal::PositionWentBack {
         last: self.last,
@@ -1250,6 +1264,25 @@ mod tests {
       Some(0)
     );
     stream
+  }
+
+  /// **A packet past 2³⁰ bytes is refused by name**, and one of them is
+  /// taken.
+  #[test]
+  fn a_packet_past_the_most_bytes_is_refused() {
+    let stream = opened();
+    let begin = |len| {
+      stream
+        .begin(len, position(1), Placement::Shared)
+        .map(|_| ())
+    };
+    assert_eq!(begin(PACKET_BYTES_MAX), Ok(()));
+    assert_eq!(
+      begin(PACKET_BYTES_MAX + 1),
+      Err(PageRefusal::PacketTooLong {
+        bytes: PACKET_BYTES_MAX + 1
+      })
+    );
   }
 
   /// **A page's number does not wrap**: a stream that could not number a

@@ -15,78 +15,25 @@
 //!
 //! # Which reader holds what
 //!
-//! A law named for "every reader" holds each codec to the readers that
-//! read it, and no other; this is what each checks, of the files a law
-//! over an encoder's packets writes (`hold`):
+//! | reader | what it is asked |
+//! |---|---|
+//! | RFC 3533, from the bytes (`support::pages`), and the `ogg` crate | every packet, every position, the headers carried |
+//! | FFmpeg's demuxer and decoders (`ffprobe`, `framecrc`) | packets, times, durations and key frames; every frame decoded, beside FFmpeg's own file |
+//! | libavformat's API after `avformat_find_stream_info` (`ci/readers/avformat.c`) | byte for byte what an application is handed: the extradata, the size, the shape, the rate, the channels, the pre-skip, the clock, every packet's times and bytes, the tags, the pictures and the chapters |
+//! | opusfile and libvorbisfile | the file's first stream of their codec: its header, the samples it plays and decodes; its vendor string, its fields and, of opusfile, its pictures |
+//! | libFLAC 1.5.0 | every FLAC stream, by its serial number: its STREAMINFO, every sample decoded, the MD5 the block states checked; its vendor string and fields |
+//! | symphonia | packets of Opus, Vorbis and FLAC, the samples spanned, and the last two decoded |
 //!
-//! | reader | Opus | Vorbis | FLAC | Theora | VP8 |
-//! |---|---|---|---|---|---|
-//! | RFC 3533, from the bytes (`support::pages`) | packets, positions, headers carried | same | same | same | same |
-//! | the `ogg` crate | packets, positions | same | same | same | same |
-//! | FFmpeg's demuxer (`ffprobe`) | packets, times, durations | same | same | same, key frames | same, key frames |
-//! | FFmpeg's decoders (`framecrc`) | every frame, beside its own file | same | same | same | same |
-//! | symphonia's demuxer | packets, the pre-skip, the samples spanned | packets, the samples spanned | same as Vorbis | — | — |
-//! | symphonia's decoders | — | every packet, the samples | same as Vorbis | — | — |
-//! | opusfile (`op_open_file`, `op_read_float`) | the stream opened, its header, the samples it plays and decodes — those offered, and those of FFmpeg's own file | — | — | — | — |
-//! | libvorbisfile (`ov_fopen`, `ov_read_float`) | — | the same | — | — | — |
-//! | libFLAC 1.5.0 (`FLAC__stream_decoder_init_ogg_file`, the MD5 check on) | — | — | every FLAC stream, by its serial number: what its STREAMINFO states, every sample decoded — those offered, and those of FFmpeg's own file — and the MD5 the block states checked | — | — |
+//! `hold` holds an encoder's packets to all of them, and
+//! `libraries_play` the codecs' own libraries to every file a law writes
+//! of sound; `is_handed_back` holds what a header states and what a
+//! packet is offered with to libavformat's API. A law named for "every
+//! reader" holds each codec to the readers that read it, and no other:
+//! symphonia has no Opus decoder and no video mapping, and the `ogg`
+//! crate decodes nothing.
 //!
-//! opusfile and libvorbisfile read more than `hold`'s files: every file a
-//! law writes with an Opus or a Vorbis track, held to what was offered
-//! (`libraries_play`) — twenty-six laws. Each library opens a file's
-//! first stream of its codec, and no other, and offers no way to open
-//! another: of a file of two Opus tracks
-//! (`an_empty_opus_track_beside_another_is_reported_or_refused`), the
-//! second is read by FFmpeg alone, and reported so
-//! (`Uncarried::NotFirstOfCodec`). libFLAC opens a FLAC stream by its
-//! serial number, and reads every FLAC track a law writes and plays
-//! (`libraries_play`), each sample offered decoded and the MD5 its
-//! STREAMINFO states checked — seven laws: `flac_reads_back_by_every_reader`,
-//! `a_flac_stream_is_held_to_the_samples_its_streaminfo_states`,
-//! `over_a_file_a_flac_tracks_streaminfo_is_restated_of_the_samples_written`,
-//! `sound_that_states_no_duration_is_written_as_its_samples`,
-//! `a_comment_past_a_page_decodes_as_a_short_one_does`,
-//! `metadata_and_chapters_read_back` and
-//! `video_and_sound_read_back_by_every_reader`. The other fourteen laws
-//! write no stream opusfile or libvorbisfile opens, three of them read by
-//! libFLAC — FLAC (`flac_reads_back_by_every_reader`,
-//! `a_flac_stream_that_begins_late_is_refused`,
-//! `a_flac_stream_is_held_to_the_samples_its_streaminfo_states`,
-//! `over_a_file_a_flac_tracks_streaminfo_is_restated_of_the_samples_written`), Theora
-//! (`theora_reads_back_by_every_reader`,
-//! `a_theora_header_is_as_long_as_ffmpegs_reader_keeps`,
-//! `a_frame_too_long_after_a_gap_is_taken_after_a_frame_at_the_tick_named`), VP8
-//! (`vp8_reads_back_by_every_reader`,
-//! `a_vp8_aspect_ratio_is_read_as_stated_or_refused`,
-//! `vp8_runs_are_counted_as_ffmpegs_writer_counts_them`,
-//! `vp8_with_invisible_frames_reads_back_by_every_reader`), and both
-//! (`video_is_read_at_the_times_offered`,
-//! `a_video_clock_is_read_as_stated_or_refused`,
-//! `a_frame_refused_after_a_gap_is_taken_after_a_frame_at_the_tick_named`).
-//!
-//! libavformat's API — what an application of FFmpeg's library is handed,
-//! byte for byte, where `ffprobe` prints it as text, after
-//! `avformat_find_stream_info` — reads the tags, the attached pictures,
-//! their sizes and the chapters of six laws on comments:
-//! `the_chapters_of_every_track_read_back_as_one_table_or_are_refused`,
-//! `a_picture_ffmpeg_reads_as_its_block_states_is_not_reported`,
-//! `what_opusfile_hands_out_of_a_picture_is_reported_by_name`,
-//! `the_size_a_reader_hands_out_of_a_picture_is_reported_where_it_is_not_the_blocks`,
-//! `a_picture_made_of_an_images_bytes_reads_as_its_block_states` and
-//! `a_name_ffmpeg_renames_is_reported_where_it_meets_another`; and of a
-//! FLAC stream its extradata — the STREAMINFO block, total and MD5 — and
-//! its duration, of
-//! `over_a_file_a_flac_tracks_streaminfo_is_restated_of_the_samples_written`.
-//! opusfile's `op_tags` and `opus_picture_tag_parse` — what it hands an
-//! application of a picture — read the pictures of the four laws on
-//! pictures among them.
-//!
-//! symphonia has no Opus decoder and no video mapping, and opens no file
-//! without a mapping of its own. The `ogg` crate reads Ogg's framing, and
-//! decodes nothing. opusfile, libvorbisfile, libFLAC and libavformat's API
-//! are read through the programs of `ci/readers/` (`support::cli`).
 //! `OGGOAT_READERS=required` makes an absent FFmpeg, or an absent library
-//! reader, a failure rather than a skip; it does not widen the table.
+//! reader, a failure rather than a skip.
 
 mod support;
 
@@ -103,8 +50,8 @@ use oggoat::{
 use support::{
   RawStream,
   cli::{
-    AvRead, Encoded, EncodedPacket, EncodedStream, LibraryComment, LibraryRead, OpusPicture,
-    ProbedPacket, Tools, number, tools,
+    AvPacket, AvRead, AvStream, Encoded, EncodedPacket, EncodedStream, LibraryComment, LibraryRead,
+    OpusPicture, ProbedPacket, Tools, tools,
   },
   read_with_ogg_crate,
   synth::{self, base64, sized_block},
@@ -261,6 +208,25 @@ fn mux_commented(
   Ok((bytes, report))
 }
 
+/// `out`, the pages of a file, every page's checksum made again.
+fn resealed(mut out: Vec<u8>) -> Vec<u8> {
+  let mut at = 0;
+  while at < out.len() {
+    assert_eq!(&out[at..at + 4], b"OggS");
+    let segments = usize::from(out[at + 26]);
+    let body: usize = out[at + 27..at + 27 + segments]
+      .iter()
+      .map(|&lacing| usize::from(lacing))
+      .sum();
+    let end = at + 27 + segments + body;
+    out[at + 22..at + 26].fill(0);
+    let sum = support::checksum(&out[at..end]);
+    out[at + 22..at + 26].copy_from_slice(&sum.to_le_bytes());
+    at = end;
+  }
+  out
+}
+
 /// `bytes`, each run of `from` in it made `to`, of the same length, and
 /// every page's checksum made again: a file this crate would not write,
 /// which the readers read as a file.
@@ -279,38 +245,7 @@ fn rewritten(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
     "{} is not in the file",
     String::from_utf8_lossy(from)
   );
-  let mut at = 0;
-  while at < out.len() {
-    assert_eq!(&out[at..at + 4], b"OggS");
-    let segments = usize::from(out[at + 26]);
-    let body: usize = out[at + 27..at + 27 + segments]
-      .iter()
-      .map(|&lacing| usize::from(lacing))
-      .sum();
-    let end = at + 27 + segments + body;
-    out[at + 22..at + 26].fill(0);
-    let sum = support::checksum(&out[at..end]);
-    out[at + 22..at + 26].copy_from_slice(&sum.to_le_bytes());
-    at = end;
-  }
-  out
-}
-
-/// The chapters FFprobe reads of `probed`: each one's number, start in
-/// milliseconds and title, in FFmpeg's order.
-fn chapters_read(probed: &support::cli::Probed) -> Vec<(i64, i64, Option<String>)> {
-  probed
-    .chapters()
-    .iter()
-    .map(|chapter| {
-      assert_eq!(chapter["time_base"], "1/1000");
-      (
-        number(chapter.get("id")).expect("an id"),
-        number(chapter.get("start")).expect("a start"),
-        chapter["tags"]["title"].as_str().map(str::to_owned),
-      )
-    })
-    .collect()
+  resealed(out)
 }
 
 /// The streams of `bytes` by the reader of RFC 3533, in the order of the
@@ -3331,7 +3266,13 @@ fn a_comment_is_handed_back_as_written_or_reported() {
   let (semicolon, nul, empty) = (CommentLoss::Semicolon, CommentLoss::Nul, CommentLoss::Empty);
   // Each field, what is reported of it, and the tag libavformat hands out
   // for it — of two it joins, under the last one's name.
-  let told: [(&str, &str, &[CommentLoss], Option<(&str, &str)>); 19] = [
+  type Told<'a> = (
+    &'a str,
+    &'a str,
+    &'a [CommentLoss],
+    Option<(&'a str, &'a str)>,
+  );
+  let told: [Told<'_>; 19] = [
     (
       "TITLE",
       "Les oiseaux — 鳥",
@@ -5436,6 +5377,900 @@ fn video_with_sound_in_time_order_is_read_at_the_times_offered() {
           }
         }
       }
+    }
+  }
+}
+
+/// A packet offered at `pts` for `duration` ticks, a key frame or not.
+fn offered(data: Vec<u8>, pts: i64, duration: u64, key: bool) -> EncodedPacket {
+  EncodedPacket {
+    stream: 0,
+    pts,
+    duration,
+    key,
+    data,
+  }
+}
+
+/// `packets` written as a track of `codec` and of the serial number
+/// `serial`.
+fn written(codec: Codec<'_>, serial: u32, packets: &[EncodedPacket]) -> (Vec<u8>, MuxReport) {
+  let tracks = [Track::new(Serial::new(serial), codec)];
+  let mut writer = Writer::open(Vec::new(), &tracks, Options::default()).expect("a table");
+  for packet in packets {
+    writer
+      .write(0, Packet::new(&packet.data, packet.pts, packet.duration))
+      .expect("a packet");
+  }
+  writer.finish().expect("an end")
+}
+
+/// What libavformat hands over of a track of `codec` and `packets` where
+/// it hands over what was offered: the header's fields, the clock in its
+/// lowest terms, and every packet's times, flag and bytes. The extradata
+/// is taken out and answered apart, where the codec has any: Vorbis's and
+/// Theora's are laced with the comment header.
+fn hands_over(codec: &Codec<'_>, packets: &[EncodedPacket]) -> AvStream {
+  let word = |bytes: &[u8]| {
+    bytes
+      .iter()
+      .fold(0, |word, &byte| word << 8 | i64::from(byte))
+  };
+  let rate = codec.tick_rate();
+  let (ticks, seconds) = (i64::from(rate.ticks), i64::from(rate.seconds));
+  let (mut a, mut b) = (ticks, seconds);
+  while b != 0 {
+    (a, b) = (b, a % b);
+  }
+  let stream = AvStream {
+    aspect: (0, 1),
+    time_base: (seconds / a, ticks / a),
+    packets: packets
+      .iter()
+      .map(|packet| AvPacket {
+        pts: packet.pts,
+        duration: packet.duration as i64,
+        key: packet.key,
+        size: packet.data.len(),
+        checksum: support::checksum(&packet.data),
+      })
+      .collect(),
+    ..AvStream::default()
+  };
+  match codec {
+    Codec::Opus(head) => AvStream {
+      codec: "opus".to_owned(),
+      sample_rate: 48_000,
+      channels: i64::from(head.channels()),
+      padding: i64::from(head.pre_skip()),
+      extradata: head.packet().to_vec(),
+      ..stream
+    },
+    Codec::Vorbis(headers) => AvStream {
+      codec: "vorbis".to_owned(),
+      sample_rate: i64::from(headers.sample_rate()),
+      channels: i64::from(headers.channels()),
+      ..stream
+    },
+    Codec::Flac(info) => AvStream {
+      codec: "flac".to_owned(),
+      sample_rate: i64::from(info.sample_rate()),
+      channels: i64::from(info.channels()),
+      extradata: info.first_packet(1)[17..].to_vec(),
+      ..stream
+    },
+    Codec::Theora(headers) => {
+      // The Theora specification, 6.2: the picture's width and height,
+      // and the shape of its pixels.
+      let id = headers.identification();
+      AvStream {
+        codec: "theora".to_owned(),
+        width: word(&id[14..17]),
+        height: word(&id[17..20]),
+        aspect: (word(&id[30..33]), word(&id[33..36])),
+        ..stream
+      }
+    }
+    Codec::Vp8(header) => {
+      let id = header.first_packet();
+      AvStream {
+        codec: "vp8".to_owned(),
+        width: word(&id[8..10]),
+        height: word(&id[10..12]),
+        aspect: (word(&id[12..15]), word(&id[15..18])),
+        ..stream
+      }
+    }
+    _ => unreachable!("a codec this crate writes"),
+  }
+}
+
+/// **What was offered is handed back**: `packets`, written as a track of
+/// `codec` and of the serial number `serial`, are what libavformat hands
+/// over ([`hands_over`]), the headers byte for byte, and what the codec's
+/// own library plays ([`libraries_play`]); the file's pages state the
+/// serial number. Answers the report.
+fn is_handed_back(
+  tools: &Tools,
+  path: &Path,
+  context: &str,
+  (codec, serial): (Codec<'_>, u32),
+  packets: &[EncodedPacket],
+) -> MuxReport {
+  let (bytes, report) = written(codec, serial, packets);
+  assert!(
+    support::pages(&bytes)
+      .iter()
+      .all(|page| page.serial == serial),
+    "{context}"
+  );
+  std::fs::write(path, bytes).expect("the file");
+  if let Some(mut read) = tools.avformat_packets(path) {
+    assert_eq!((read.refused, read.streams.len()), (None, 1), "{context}");
+    let mut stream = read.streams.remove(0);
+    let expected = hands_over(&codec, packets);
+    let laced = match &codec {
+      Codec::Vorbis(headers) => Some([headers.identification(), headers.setup()]),
+      Codec::Theora(headers) => Some([headers.identification(), headers.setup()]),
+      _ => None,
+    };
+    if let Some(headers) = laced {
+      let extradata = std::mem::take(&mut stream.extradata);
+      for header in headers {
+        assert!(
+          extradata.windows(header.len()).any(|run| run == header),
+          "{context}"
+        );
+      }
+    }
+    // The stream's own start and duration are FFmpeg's, summed of the
+    // packets'.
+    (stream.start, stream.duration) = (0, 0);
+    stream.tags.clear();
+    assert_eq!(stream, expected, "{context}");
+  }
+  let times = packets.iter().map(|packet| (packet.pts, packet.duration));
+  libraries_play(tools, path, &[(codec, span(times))], context);
+  report
+}
+
+/// The serial numbers the laws on values give their tracks in turn: both
+/// ends of 32 bits, and of 31.
+const SERIALS: [u32; 5] = [0, 1, i32::MAX as u32, 1 << 31, u32::MAX];
+
+/// Bytes to write over a header, each run at its place.
+type Edits<'a> = &'a [(usize, &'a [u8])];
+
+/// `bytes`, `edits` written over them.
+fn edited(bytes: &[u8], edits: Edits<'_>) -> Vec<u8> {
+  let mut bytes = bytes.to_vec();
+  for (at, edit) in edits {
+    bytes[*at..*at + edit.len()].copy_from_slice(edit);
+  }
+  bytes
+}
+
+/// **What a sound track's header states is handed back**: of OpusHeads of
+/// both versions, of every mapping family written, of one to 255
+/// channels, of the least and the most pre-skip, input rate and gain; of
+/// STREAMINFO blocks of the least and the most rate, channels, bits and
+/// block, of frame sizes no frame has, and of an MD5; and of Vorbis
+/// identification headers of the least and the most sample rate, of every
+/// bitrate and of other channel counts — each under another of the serial
+/// numbers at the ends of their 32 bits. libavformat hands the headers
+/// over byte for byte, the rate, the channels, the pre-skip and every
+/// packet's times, and opusfile, libvorbisfile and libFLAC what each
+/// reads of a header ([`is_handed_back`]). What a library reader does not
+/// open, and an MD5 nothing checks, are reported.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn what_a_sound_tracks_header_states_is_handed_back() {
+  let law = "what_a_sound_tracks_header_states_is_handed_back";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["libvorbis"]) {
+    return;
+  }
+  let vorbis = tools.encode(
+    &["sine=duration=0.3:sample_rate=44100"],
+    &["-c:a", "libvorbis"],
+  );
+  let path = vorbis.dir.path().join("header.ogg");
+  let mut serials = SERIALS.into_iter().cycle();
+  let mut next = || serials.next().expect("a cycle");
+
+  // RFC 7845, section 5.1: the version, the channels, the pre-skip, the
+  // input rate, the gain, the family and its table.
+  type Opus<'a> = (u8, u8, u16, u32, i16, u8, &'a [u8]);
+  let every: Vec<u8> = [255, 0].into_iter().chain(0..255).collect();
+  let heads: [Opus<'_>; 11] = [
+    (1, 1, 312, 48_000, 0, 0, &[]),
+    (0, 1, 312, 48_000, 0, 0, &[]),
+    (1, 2, 0, 0, i16::MIN, 0, &[]),
+    (1, 2, u16::MAX, u32::MAX, i16::MAX, 0, &[]),
+    (1, 1, 312, 48_000, 0, 1, &[1, 0, 0]),
+    (1, 1, 312, 48_000, 0, 1, &[1, 0, 255]),
+    (1, 8, 312, 48_000, 0, 1, &[8, 0, 7, 6, 5, 4, 3, 2, 1, 0]),
+    (1, 2, 312, 48_000, 0, 1, &[3, 2, 0, 0]),
+    (1, 4, 312, 48_000, 0, 2, &[4, 0, 0, 1, 2, 3]),
+    (1, 2, 312, 48_000, 0, 255, &[1, 1, 1, 0]),
+    (1, 255, 312, 48_000, 0, 255, &every),
+  ];
+  for (version, channels, pre_skip, rate, gain, family, table) in heads {
+    let mut head = b"OpusHead".to_vec();
+    head.extend([version, channels]);
+    head.extend(pre_skip.to_le_bytes());
+    head.extend(rate.to_le_bytes());
+    head.extend(gain.to_le_bytes());
+    head.push(family);
+    head.extend(table);
+    // A frame of 20 ms a stream, each but the last behind its length.
+    let streams = table.first().copied().unwrap_or(1);
+    let mut data = [0xF8, 2, 0xFF, 0xFE].repeat(usize::from(streams) - 1);
+    data.extend([0xF8, 0xFF, 0xFE]);
+    let frames: Vec<EncodedPacket> = (0..80)
+      .map(|nth| offered(data.clone(), nth * 960 - i64::from(pre_skip), 960, true))
+      .collect();
+    let parsed = opus::Head::parse(&head).expect("a head");
+    let context = format!("{head:?}");
+    let track = (Codec::Opus(parsed), next());
+    let report = is_handed_back(&tools, &path, &context, track, &frames);
+    let reported = [Uncarried::OpusFamily { track: 0, family }];
+    assert_eq!(
+      report.uncarried(),
+      if family < 2 { &[][..] } else { &reported },
+      "{context}"
+    );
+  }
+
+  // RFC 9639, section 8.2: the least and the most samples of a block and
+  // bytes of a frame, the rate, the channels, the bits, the total and the
+  // MD5; and the samples of the frames written of it.
+  type Flac = ([u16; 2], [u32; 2], u32, u8, u8, u64, u8, u32);
+  let blocks: [Flac; 8] = [
+    ([4096, 4096], [0, 0], 44_100, 2, 16, 0, 0, 4096),
+    (
+      [4096, 4096],
+      [0xFF_FFFF, 1],
+      (1 << 20) - 1,
+      1,
+      4,
+      0,
+      0,
+      4096,
+    ),
+    ([16, 65_535], [5, 9], 1, 8, 32, 4 * 4096, 0, 4096),
+    ([65_535, 65_535], [0, 0], 655_350, 8, 24, 0, 0, 65_535),
+    ([16, 16], [1, 1], 96_000, 2, 8, 4 * 16, 0, 16),
+    ([4608, 4608], [0, 0], 8_000, 3, 12, 0, 0, 4608),
+    ([4608, 4608], [0, 0], 8_000, 5, 20, 0, 0, 4608),
+    ([4608, 4608], [0, 0], 8_000, 7, 17, 0, 0, 4608),
+  ];
+  for ([least, most], bytes, rate, channels, bits, total, md5, samples) in blocks {
+    let packed =
+      u64::from(rate) << 44 | u64::from(channels - 1) << 41 | u64::from(bits - 1) << 36 | total;
+    let mut block = [least.to_be_bytes(), most.to_be_bytes()].concat();
+    block.extend(
+      bytes
+        .iter()
+        .flat_map(|bytes| bytes.to_be_bytes()[1..].to_vec()),
+    );
+    block.extend(packed.to_be_bytes());
+    block.extend([md5; 16]);
+    let info = flac::StreamInfo::from_extradata(&block).expect("a block");
+    let frames: Vec<EncodedPacket> = (0..4u64)
+      .map(|nth| {
+        // Of blocks of other sizes a frame codes its first sample.
+        let first = nth * u64::from(samples);
+        let data = if least == most {
+          synth::flac_silence(samples, nth, channels, bits)
+        } else {
+          synth::flac_silent_block(samples, first, channels, bits)
+        };
+        offered(data, first as i64, u64::from(samples), true)
+      })
+      .collect();
+    let context = format!("{block:?}");
+    let report = is_handed_back(
+      &tools,
+      &path,
+      &context,
+      (Codec::Flac(info), next()),
+      &frames,
+    );
+    assert_eq!(report.uncarried(), [], "{context}");
+  }
+
+  // The Vorbis I specification, 4.2.2: the channels, the rate and the
+  // most, the nominal and the least bitrate.
+  let Codec::Vorbis(encoder) = codec(&vorbis.streams[0]) else {
+    panic!("a Vorbis stream")
+  };
+  let most = (i32::MAX as u32).to_le_bytes();
+  let edits: [Edits<'_>; 6] = [
+    &[],
+    &[(12, &[1, 0, 0, 0])],
+    &[(12, &most)],
+    &[(12, &[0x01, 0xB8, 0x0B, 0x00])],
+    &[(16, &[1, 0, 0, 128, 255, 255, 255, 127, 255, 255, 255, 255])],
+    &[(16, &[255; 12])],
+  ];
+  for edits in edits {
+    let identification = edited(encoder.identification(), edits);
+    let headers = vorbis::Headers::new(&identification, encoder.setup()).expect("headers");
+    let context = format!("{identification:?}");
+    let report = is_handed_back(
+      &tools,
+      &path,
+      &context,
+      (Codec::Vorbis(headers), next()),
+      &vorbis.packets,
+    );
+    assert_eq!(report.uncarried(), [], "{context}");
+  }
+}
+
+/// **What a video track's header states is handed back, or refused by
+/// name**: of libtheora's identification header, with pictures of other
+/// sizes and at other places in its frame, pixels of any shape, other rates, colour
+/// spaces, bitrates, revisions, pixel formats and key frame shifts, and
+/// of VP8 headers of other sizes and shapes, libavformat hands over the
+/// picture's size, the shape as its two terms, the clock and every
+/// frame's times ([`is_handed_back`]).
+///
+/// A header whose format does not allow it, or whose size FFmpeg does not
+/// take, is refused: a Theora picture that does not end in its frame's
+/// last block each way, the reserved pixel format, a reserved bit
+/// ([`HeaderRefusal::TheoraIdentification`]), and a VP8 picture of 65 535
+/// pixels each way ([`HeaderRefusal::Vp8Dimensions`]). The file either
+/// would make is written here, of a header of the same length put in
+/// place of one taken: libavformat hands over another size than it
+/// states.
+///
+/// Before this law both were written with nothing said.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn what_a_video_tracks_header_states_is_handed_back_or_refused() {
+  let law = "what_a_video_tracks_header_states_is_handed_back_or_refused";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["libtheora", "libvpx"]) {
+    return;
+  }
+  let pictures = "testsrc2=size=160x120:rate=25:duration=0.4";
+  let theora = tools.encode(&[pictures], &["-c:v", "libtheora"]);
+  let vp8 = tools.encode(&[pictures], &["-c:v", "libvpx", "-b:v", "300k"]);
+  let path = theora.dir.path().join("header.ogg");
+  let mut serials = SERIALS.into_iter().cycle();
+  let mut next = || serials.next().expect("a cycle");
+  let size = |path: &Path| {
+    let read = tools.avformat(path)?;
+    Some((read.streams[0].width, read.streams[0].height))
+  };
+
+  let Codec::Theora(encoder) = codec(&theora.streams[0]) else {
+    panic!("a Theora stream")
+  };
+  // The Theora specification, 6.2: the picture's width and height at byte
+  // 14, 24 bits each, and its offsets; the aspect ratio at 30; the colour
+  // space at 36 and the bitrate after it; then six bits of quality, five
+  // of the shift, two of the pixel format and three reserved.
+  let base = encoder.identification();
+  let last = base[41];
+  let edits: [Edits<'_>; 16] = [
+    &[],
+    &[(14, &[0, 0, 150, 0, 0, 113, 0, 0])],
+    &[(14, &[0, 0, 150, 0, 0, 113, 5, 3])],
+    &[(14, &[0, 0, 145, 0, 0, 113, 15, 15])],
+    &[(14, &[0, 0, 160, 0, 0, 128, 0, 0])],
+    &[(30, &[0, 0, 4, 0, 0, 3])],
+    &[(30, &[0, 0, 8, 0, 0, 6])],
+    &[(30, &[0; 6])],
+    &[(30, &[0, 0, 2, 0, 0, 0])],
+    &[(30, &[255, 255, 255, 255, 255, 254])],
+    &[(22, &[0, 0, 0, 50, 0, 0, 0, 2])],
+    &[(36, &[2, 255, 255, 255])],
+    &[(9, &[0])],
+    &[(9, &[255])],
+    &[(41, &[last & 0xE0 | 2 << 3])],
+    &[(41, &[last & 0xE0 | 3 << 3])],
+  ];
+  for edits in edits {
+    let identification = edited(base, edits);
+    let headers = theora::Headers::new(&identification, encoder.setup()).expect("headers");
+    let context = format!("{identification:?}");
+    let track = (Codec::Theora(headers), next());
+    let report = is_handed_back(&tools, &path, &context, track, &theora.packets);
+    assert_eq!(report.uncarried(), [], "{context}");
+  }
+  let (plain, _) = written(Codec::Theora(encoder), 7, &theora.packets);
+  // A picture wider than its frame, taller, of 16 pixels across and of
+  // none; and a frame of none.
+  let misread: [(Edits<'_>, (i64, i64)); 5] = [
+    (&[(14, &[0, 0, 161, 0, 0, 120])], (161, 120)),
+    (&[(14, &[0, 0, 160, 0, 0, 129])], (160, 129)),
+    (&[(14, &[0, 0, 16, 0, 0, 16])], (16, 16)),
+    (&[(14, &[0; 6])], (0, 0)),
+    (&[(10, &[0; 4])], (160, 120)),
+  ];
+  for (edits, stated) in misread {
+    let identification = edited(base, edits);
+    assert_eq!(
+      theora::Headers::new(&identification, encoder.setup()),
+      Err(HeaderRefusal::TheoraIdentification)
+    );
+    std::fs::write(&path, rewritten(&plain, base, &identification)).expect("the file");
+    if let Some(read) = size(&path) {
+      assert_ne!(read, stated, "{identification:?}");
+    }
+  }
+  // A picture 16 pixels short of its frame, which libavformat reads right
+  // where FFmpeg's decoder is there to tell it; one past the frame's
+  // edge, to the right and up; the reserved
+  // pixel format, and a reserved bit; and a frame past FFmpeg's size.
+  let refused: [Edits<'_>; 6] = [
+    &[(14, &[0, 0, 144, 0, 0, 120])],
+    &[(20, &[1, 0])],
+    &[(20, &[0, 9])],
+    &[(41, &[last & 0xE0 | 1 << 3])],
+    &[(41, &[last | 1])],
+    &[(10, &[255; 4])],
+  ];
+  for edits in refused {
+    let identification = edited(base, edits);
+    assert_eq!(
+      theora::Headers::new(&identification, encoder.setup()),
+      Err(HeaderRefusal::TheoraIdentification)
+    );
+  }
+
+  for (width, height, aspect) in [
+    (160, 120, (0, 1)),
+    (320, 240, (0, 1)),
+    (1, 1, (1, 1)),
+    (16_383, 15_872, (0, 1)),
+    (65_535, 1, (0, 1)),
+    (160, 120, (8, 6)),
+    (160, 120, (0xFF_FFFF, 0xFF_FFFE)),
+    (160, 120, (0, 0)),
+    (160, 120, (0, 5)),
+  ] {
+    let header = vp8::Header::new(width, height, (25, 1))
+      .and_then(|header| header.with_aspect_ratio(aspect.0, aspect.1))
+      .expect("a header");
+    let context = format!("{width}x{height} at {aspect:?}");
+    let track = (Codec::Vp8(header), next());
+    let report = is_handed_back(&tools, &path, &context, track, &vp8.packets);
+    assert_eq!(report.uncarried(), [], "{context}");
+  }
+  let header = vp8::Header::new(160, 120, (25, 1)).expect("a header");
+  let (plain, _) = written(Codec::Vp8(header), 7, &vp8.packets);
+  let most = u16::MAX;
+  assert_eq!(
+    vp8::Header::new(most, most, (25, 1)),
+    Err(HeaderRefusal::Vp8Dimensions {
+      width: most,
+      height: most
+    })
+  );
+  let first = header.first_packet();
+  let refused = edited(&first, &[(8, &[255; 4])]);
+  std::fs::write(&path, rewritten(&plain, &first, &refused)).expect("the file");
+  if let Some(read) = size(&path) {
+    assert_ne!(read, (i64::from(most), i64::from(most)));
+  }
+}
+
+/// `bytes`, every position past zero its pages state moved `ticks` later.
+fn moved_later(bytes: &[u8], ticks: u64) -> Vec<u8> {
+  let mut out = bytes.to_vec();
+  for page in support::pages(bytes) {
+    if page.granule == 0 || page.granule == u64::MAX {
+      continue;
+    }
+    out[page.at + 6..page.at + 14].copy_from_slice(&(page.granule + ticks).to_le_bytes());
+  }
+  resealed(out)
+}
+
+/// **A start is read as offered, or refused**: packets of libopus,
+/// libvorbis, libtheora and libvpx, written from the encoder's times moved
+/// by one tick to 2⁵⁶ ticks, are handed back at the times offered, every
+/// one, and opusfile and libvorbisfile play as many samples as from zero.
+///
+/// The latest start each has is handed back too, and a tick later a packet
+/// is refused ([`PacketRefusal::Unrepresentable`],
+/// [`PacketRefusal::Vp8FrameCount`]): sound may end at a
+/// position of 2⁶² ticks, and video where its positions count no further.
+/// The file Opus past its last position would be is made here, of the one
+/// taken: libavformat does not hand over all of its packets.
+///
+/// Before this law such sound was written up to the last position 63 bits
+/// state, with nothing said.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn a_start_is_read_as_offered_or_refused() {
+  let law = "a_start_is_read_as_offered_or_refused";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["libopus", "libvorbis", "libtheora", "libvpx"]) {
+    return;
+  }
+  let pictures = "testsrc2=size=160x120:rate=25:duration=0.4";
+  for (input, arguments) in [
+    (
+      "sine=duration=0.3:sample_rate=48000",
+      &["-c:a", "libopus"][..],
+    ),
+    (
+      "sine=duration=0.3:sample_rate=44100",
+      &["-c:a", "libvorbis"],
+    ),
+    (pictures, &["-c:v", "libtheora"]),
+    (pictures, &["-c:v", "libvpx", "-b:v", "300k"]),
+  ] {
+    let encoded = tools.encode(&[input], arguments);
+    let codec = codec(&encoded.streams[0]);
+    let path = encoded.dir.path().join("start.ogg");
+    let end = encoded.packets.last().expect("a packet");
+    let end = end.pts + end.duration as i64;
+    // The latest start: of sound, where the last position is 2⁶² — of
+    // Opus past the pre-skip; of Theora, where the first frame, the one
+    // key frame, is the last its shift of six bits leaves room to count;
+    // of VP8, where the last frame is the last 31 bits count.
+    let latest = match codec {
+      Codec::Opus(head) => (1 << 62) - end - i64::from(head.pre_skip()),
+      Codec::Vorbis(_) => (1 << 62) - end,
+      Codec::Theora(_) => (1 << 57) - 2,
+      _ => (1 << 31) - 1 - end,
+    };
+    let from = |start: i64| -> Vec<EncodedPacket> {
+      let moved = encoded.packets.iter().cloned();
+      moved
+        .map(|packet| EncodedPacket {
+          pts: packet.pts + start,
+          ..packet
+        })
+        .collect()
+    };
+    let mut starts = vec![
+      1,
+      2,
+      100,
+      48_000,
+      1 << 30,
+      1 << 32,
+      1 << 48,
+      (1 << 53) + 1,
+      1 << 56,
+    ];
+    starts.retain(|&start| start < latest);
+    starts.push(latest);
+    for start in starts {
+      let context = format!("{} from {start}", encoded.streams[0].codec);
+      is_handed_back(&tools, &path, &context, (codec, 1), &from(start));
+    }
+    let (tracks, late) = ([Track::new(Serial::new(1), codec)], from(latest + 1));
+    let mut writer = Writer::open(Vec::new(), &tracks, Options::default()).expect("a table");
+    let refused = late.iter().find_map(|packet| {
+      let offered = Packet::new(&packet.data, packet.pts, packet.duration);
+      writer.write(0, offered).err()
+    });
+    assert!(
+      matches!(
+        refused,
+        Some(WriteError::Refused(MuxRefusal::Packet {
+          track: 0,
+          refusal: PacketRefusal::Unrepresentable { .. } | PacketRefusal::Vp8FrameCount { .. }
+        }))
+      ),
+      "{}: {refused:?}",
+      encoded.streams[0].codec
+    );
+    if encoded.streams[0].codec == "opus" {
+      let (bytes, _) = written(codec, 1, &from(latest));
+      std::fs::write(&path, moved_later(&bytes, 1)).expect("the file");
+      if let Some(read) = tools.avformat_packets(&path) {
+        let read: usize = read.streams.iter().map(|stream| stream.packets.len()).sum();
+        assert!(read < encoded.packets.len(), "{read} packets");
+      }
+    }
+  }
+}
+
+/// **A FLAC frame's number is what the reader places it by, and one that
+/// does not follow is refused by name** (REVIEW-FINAL-3, 101): frames
+/// numbered from zero and from three, one after the other, are read as the
+/// samples they hold, by libavformat and by libFLAC, of blocks of one size
+/// and of several. A frame numbered past the one before it, the same, or
+/// before it, is refused ([`PacketRefusal::FlacNumber`]), and the frame
+/// that follows is taken after it.
+///
+/// The file the first of these would be is made here, its frames' numbers
+/// 0, 2 and 3 in place of 0, 1 and 2: of its 3072 samples libFLAC decodes
+/// 4096, a block of silence where the number jumps, at the times
+/// libavformat hands over for 3072.
+///
+/// Before this law the jump was written with nothing said.
+#[test]
+#[cfg_attr(miri, ignore = "runs the reader programs")]
+fn a_flac_frames_number_follows_the_one_before_or_is_refused() {
+  let law = "a_flac_frames_number_follows_the_one_before_or_is_refused";
+  let Some(tools) = tools(law) else { return };
+  let dir = tempfile::tempdir().expect("a directory");
+  let path = dir.path().join("numbers.ogg");
+  let mut block = synth::flac_streaminfo(2, 44_100, 16);
+  block[..4].copy_from_slice(&[4, 0, 4, 0]);
+  let fixed = flac::StreamInfo::from_extradata(&block).expect("a block");
+  block[..4].copy_from_slice(&[2, 0, 4, 0]);
+  let varied = flac::StreamInfo::from_extradata(&block).expect("a block");
+  let frame = |nth: i64, data| offered(data, nth * 1024, 1024, true);
+  let numbered = |nth: i64, number| frame(nth, synth::flac_silence(1024, number, 2, 16));
+  let counted = |nth: i64, first| frame(nth, synth::flac_silent_block(1024, first, 2, 16));
+  for first in [0, 3, 1 << 20] {
+    let frames: Vec<EncodedPacket> = (0..3)
+      .map(|nth| numbered(nth, first + nth as u64))
+      .collect();
+    let context = format!("from frame {first}");
+    is_handed_back(&tools, &path, &context, (Codec::Flac(fixed), 1), &frames);
+    let frames: Vec<EncodedPacket> = (0..3)
+      .map(|nth| counted(nth, first * 1024 + nth as u64 * 1024))
+      .collect();
+    let context = format!("from sample {}", first * 1024);
+    is_handed_back(&tools, &path, &context, (Codec::Flac(varied), 1), &frames);
+  }
+  for (info, unit, make) in [
+    (fixed, 1, &numbered as &dyn Fn(i64, u64) -> EncodedPacket),
+    (varied, 1024, &counted),
+  ] {
+    let tracks = [Track::new(Serial::new(1), Codec::Flac(info))];
+    let mut muxer = Muxer::open(&tracks, Options::default()).expect("a table");
+    let mut pages = muxer.headers().expect("the header pages");
+    while pages.next().is_some() {}
+    drop(pages);
+    let mut offer = |packet: &EncodedPacket| {
+      let packet = Packet::new(&packet.data, packet.pts, packet.duration);
+      muxer
+        .write(0, packet)
+        .map(|mut pages| while pages.next().is_some() {})
+    };
+    for nth in 0..2 {
+      assert_eq!(offer(&make(nth as i64, (nth + 3) * unit)), Ok(()));
+    }
+    for number in [6, 4, 3, 0] {
+      assert_eq!(
+        offer(&make(2, number * unit)),
+        Err(MuxRefusal::Packet {
+          track: 0,
+          refusal: PacketRefusal::FlacNumber {
+            expected: 5 * 1024,
+            coded: number * 1024
+          }
+        })
+      );
+    }
+    assert_eq!(offer(&make(2, 5 * unit)), Ok(()));
+  }
+  let frames: Vec<EncodedPacket> = (0..4).map(|nth| numbered(nth, nth as u64)).collect();
+  let (bytes, _) = written(Codec::Flac(fixed), 1, &frames[..3]);
+  let jumped = rewritten(&bytes, &frames[2].data, &frames[3].data);
+  let jumped = rewritten(&jumped, &frames[1].data, &frames[2].data);
+  std::fs::write(&path, jumped).expect("the file");
+  if let Some(read) = tools.flac(&path, 1) {
+    assert_eq!(read["decoded"], 4096);
+  }
+  if let Some(read) = tools.avformat_packets(&path) {
+    let times: Vec<i64> = read.streams[0]
+      .packets
+      .iter()
+      .map(|read| read.pts)
+      .collect();
+    assert_eq!(times, [0, 1024, 2048]);
+  }
+}
+
+/// **A file of a thousand streams is handed back whole, and one of more is
+/// refused** (REVIEW-FINAL-3, 105): an Opus track with 999 covers is one
+/// stream and 999 pictures to libavformat, each picture's bytes the
+/// image's; a thousand tracks are a thousand streams. One more of either
+/// is refused by name ([`MuxOpenError::TooManyStreams`]).
+///
+/// The files either would be are made here: of a thousand covers
+/// libavformat drops the last, and it does not open a thousand and one
+/// tracks.
+///
+/// Before this law both were written with nothing said.
+#[test]
+#[cfg_attr(miri, ignore = "runs the reader programs")]
+fn a_file_of_a_thousand_streams_is_handed_back_and_one_more_is_refused() {
+  let law = "a_file_of_a_thousand_streams_is_handed_back_and_one_more_is_refused";
+  let Some(tools) = tools(law) else { return };
+  let dir = tempfile::tempdir().expect("a directory");
+  let path = dir.path().join("streams.ogg");
+  let head = synth::opus_head(1, 312);
+  let codec = Codec::Opus(opus::Head::parse(&head).expect("a head"));
+  let data = [0xF8, 0xFF, 0xFE];
+  let refused = |streams| {
+    Err(MuxOpenError::TooManyStreams {
+      streams,
+      most: 1000,
+    })
+  };
+  let image = png(2, 2);
+  let cover = Picture::from_image(3, "", &image).expect("a picture");
+  let covers = vec![cover; 1000];
+  let play = |tracks: &[Track<'_>]| {
+    let mut writer = Writer::open(Vec::new(), tracks, Options::default()).expect("a table");
+    for track in 0..tracks.len() {
+      let packet = Packet::new(&data, -312, 960);
+      writer.write(track, packet).expect("a packet");
+    }
+    let (bytes, report) = writer.finish().expect("an end");
+    (bytes, report.uncarried().len())
+  };
+
+  let track = |covers| {
+    let comment = Comment::new().with_pictures(covers);
+    Track::new(Serial::new(1), codec).with_comment(comment)
+  };
+  assert_eq!(
+    Muxer::open(&[track(&covers)], Options::default()).map(|_| ()),
+    refused(1001)
+  );
+  let (bytes, reported) = play(&[track(&covers[..999])]);
+  assert_eq!(reported, 0);
+  std::fs::write(&path, &bytes).expect("the file");
+  let pictures = |path: &Path| {
+    tools.avformat(path).map(|read| {
+      assert_eq!(read.refused, None);
+      let pictures = read.streams.into_iter().filter_map(|stream| stream.picture);
+      pictures.map(|picture| assert_eq!(picture, image)).count()
+    })
+  };
+  if let Some(read) = pictures(&path) {
+    assert_eq!(read, 999);
+  }
+  // The thousandth, stated under another name and renamed.
+  let block = sized_block(3, b"image/png", b"", [2, 2, 24, 0], &image);
+  let value = base64(&block);
+  let field = [("METADATA_BLOCK_PICTURX", value.as_str())];
+  let comment = Comment::new()
+    .with_pictures(&covers[..999])
+    .with_fields(&field);
+  let (bytes, _) = play(&[Track::new(Serial::new(1), codec).with_comment(comment)]);
+  let thousand = rewritten(&bytes, b"BLOCK_PICTURX", b"BLOCK_PICTURE");
+  std::fs::write(&path, thousand).expect("the file");
+  if let Some(read) = pictures(&path) {
+    assert_eq!(read, 999, "of a thousand covers");
+  }
+
+  let tracks: Vec<Track<'_>> = (0..1001)
+    .map(|serial| Track::new(Serial::new(serial), codec))
+    .collect();
+  assert_eq!(
+    Muxer::open(&tracks, Options::default()).map(|_| ()),
+    refused(1001)
+  );
+  let (bytes, reported) = play(&tracks[..1000]);
+  // opusfile opens the first of them and no other, and the report says so.
+  assert_eq!(reported, 999);
+  std::fs::write(&path, &bytes).expect("the file");
+  let streams = |path: &Path| {
+    tools
+      .avformat(path)
+      .map(|read| (read.refused, read.streams.len()))
+  };
+  if let Some(read) = streams(&path) {
+    assert_eq!(read, (None, 1000));
+  }
+  // One more, its first page before the others' and the rest behind them.
+  let (last, _) = play(&tracks[1000..]);
+  let first = support::pages(&last)[0].len();
+  let chained = [&last[..first], &bytes, &last[first..]].concat();
+  std::fs::write(&path, chained).expect("the file");
+  if let Some((refused, _)) = streams(&path) {
+    assert!(refused.is_some(), "a thousand and one tracks");
+  }
+}
+
+/// **A picture of a track opusfile does not open is not judged by it**
+/// (REVIEW-FINAL-3, 112): an Opus track of mapping family 2, which
+/// opusfile refuses, with a cover. The report names the family and
+/// nothing of the cover, which libavformat hands over as the image's
+/// bytes. Of family 0 nothing is reported, and both readers hand it over.
+///
+/// Before this law the cover was reported as one opusfile does not hand
+/// out, of a track opusfile does not open.
+#[test]
+#[cfg_attr(miri, ignore = "runs the reader programs")]
+fn a_picture_of_a_track_opusfile_does_not_open_is_not_judged_by_it() {
+  let law = "a_picture_of_a_track_opusfile_does_not_open_is_not_judged_by_it";
+  let Some(tools) = tools(law) else { return };
+  let dir = tempfile::tempdir().expect("a directory");
+  let path = dir.path().join("family.opus");
+  let image = png(2, 2);
+  let cover = [Picture::from_image(3, "", &image).expect("a picture")];
+  for family in [0, 2] {
+    let mut head = synth::opus_head(1, 312);
+    if family == 2 {
+      *head.last_mut().expect("a family") = 2;
+      head.extend([1, 0, 0]);
+    }
+    let codec = Codec::Opus(opus::Head::parse(&head).expect("a head"));
+    let comment = Comment::new().with_pictures(&cover);
+    let tracks = [Track::new(Serial::new(1), codec).with_comment(comment)];
+    let mut writer = Writer::open(Vec::new(), &tracks, Options::default()).expect("a table");
+    let packet = Packet::new(&[0xF8, 0xFF, 0xFE], -312, 960);
+    writer.write(0, packet).expect("a packet");
+    let (bytes, report) = writer.finish().expect("an end");
+    let reported = [Uncarried::OpusFamily { track: 0, family }];
+    assert_eq!(
+      report.uncarried(),
+      if family == 0 { &[][..] } else { &reported }
+    );
+    std::fs::write(&path, bytes).expect("the file");
+    if let Some(read) = tools.avformat(&path) {
+      assert_eq!(read.streams[1].picture.as_ref(), Some(&image));
+    }
+    if let Some(read) = tools.opusfile_comment(&path) {
+      let pictures = read.map(|comment| comment.pictures.len());
+      assert_eq!(pictures, if family == 0 { Ok(1) } else { Err(-133) });
+    }
+  }
+}
+
+/// **A recording of more samples than a STREAMINFO counts is written to
+/// its end, and the count is reported** (REVIEW-FINAL-3, 115): of 48 kHz
+/// and of no total stated, 1 048 593 frames of 65 535 samples of silence,
+/// over a sink that seeks, are 68 719 542 255 samples, 65 519 past the 36
+/// bits the block counts them in. Every frame is taken, the total is
+/// written as not known, and the count is reported
+/// ([`Uncarried::FlacTotalUnstated`]); libavformat hands over every packet
+/// and the duration, counted from the pages. Of one frame fewer the block
+/// states the total, 2³⁶ − 16, and nothing is reported.
+///
+/// Before this law the last frame was refused, and the recording ended
+/// with it.
+#[test]
+#[cfg_attr(miri, ignore = "runs the reader programs")]
+fn a_recording_of_more_samples_than_a_streaminfo_counts_is_reported() {
+  const FRAMES: u64 = (1 << 20) + 17;
+  const SAMPLES: u64 = 65_535;
+  let law = "a_recording_of_more_samples_than_a_streaminfo_counts_is_reported";
+  let Some(tools) = tools(law) else { return };
+  let dir = tempfile::tempdir().expect("a directory");
+  let path = dir.path().join("long.ogg");
+  let mut block = synth::flac_streaminfo(1, 48_000, 16);
+  block[..4].fill(0xFF);
+  let info = flac::StreamInfo::from_extradata(&block).expect("a block");
+  let tracks = [Track::new(Serial::new(1), Codec::Flac(info))];
+  for frames in [FRAMES - 1, FRAMES] {
+    let sink = Cursor::new(Vec::new());
+    let mut writer = Writer::open_seekable(sink, &tracks, Options::default()).expect("a table");
+    for nth in 0..frames {
+      let data = synth::flac_silence(SAMPLES as u32, nth, 1, 16);
+      let packet = Packet::new(&data, (nth * SAMPLES) as i64, SAMPLES);
+      writer.write(0, packet).expect("a frame");
+    }
+    let (sink, report) = writer.finish().expect("an end");
+    std::fs::write(&path, sink.into_inner()).expect("the file");
+    let samples = frames * SAMPLES;
+    let stated = samples < 1 << 36;
+    let reported = [Uncarried::FlacTotalUnstated { track: 0, samples }];
+    assert_eq!(
+      report.uncarried(),
+      if stated { &[][..] } else { &reported },
+      "{frames}"
+    );
+    let total = if stated { samples as i64 } else { 0 };
+    if let Some(read) = tools.avformat_packets(&path) {
+      let stream = &read.streams[0];
+      assert_eq!(stream.packets.len() as u64, frames);
+      assert_eq!(stream.duration, samples as i64);
+      let last = stream.packets.last().expect("a packet");
+      assert_eq!(last.pts + last.duration, samples as i64);
+      let read = flac::StreamInfo::from_extradata(&stream.extradata).expect("a block");
+      assert_eq!(read.total_samples() as i64, total);
+    }
+    if let Some(read) = tools.flac_comment(&path, 1) {
+      assert_eq!(read.map(|read| read.total), Ok(total));
     }
   }
 }
