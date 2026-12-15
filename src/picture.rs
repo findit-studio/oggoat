@@ -47,6 +47,8 @@
 //! [`Comment::with_pictures`]: crate::comment::Comment::with_pictures
 //! [`CommentRefusal::PictureField`]: crate::comment::CommentRefusal::PictureField
 
+use crate::mapping::takes_size;
+
 /// The name of the field a picture is in, which the readers match in any
 /// case.
 pub(crate) const FIELD: &str = "METADATA_BLOCK_PICTURE";
@@ -301,22 +303,11 @@ impl Size {
     }
   }
 
-  /// Whether every reader takes the size: FFmpeg, where
-  /// `av_image_check_size2` does (`imgutils.c` 289–311, of no pixel
-  /// format) — neither side 0, each within 31 bits, and the picture's
-  /// bytes, at 8 a pixel and 128 pixels more each way, within them; it
-  /// makes one it refuses 0 by 0 — and opusfile, of a depth other than 0.
-  fn is_taken(&self) -> bool {
-    let limit = i32::MAX as u64;
-    let (width, height) = (u64::from(self.width), u64::from(self.height));
-    let stride = 8 * width + 8 * 128;
-    width != 0
-      && height != 0
-      && width <= limit
-      && height <= limit
-      && stride < limit
-      && stride * (height + 128) < limit
-      && self.depth != 0
+  /// Whether every reader takes the size: FFmpeg, which makes one it
+  /// refuses 0 by 0 ([`takes_size`]), and opusfile, of a depth other than
+  /// 0.
+  const fn is_taken(&self) -> bool {
+    takes_size(self.width, self.height) && self.depth != 0
   }
 }
 

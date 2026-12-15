@@ -48,6 +48,9 @@ int main(int argc, char **argv) {
   vorbis_info *info = ov_info(&file, -1);
   printf("channels %d\n", info->channels);
   printf("rate %ld\n", info->rate);
+  printf("bitrate_upper %ld\n", info->bitrate_upper);
+  printf("bitrate_nominal %ld\n", info->bitrate_nominal);
+  printf("bitrate_lower %ld\n", info->bitrate_lower);
   printf("pcm_total %lld\n", (long long)ov_pcm_total(&file, -1));
   long long decoded = 0;
   int holes = 0;

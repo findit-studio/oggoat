@@ -1,12 +1,12 @@
 /* Reads an Ogg file as an application of FFmpeg's libavformat does:
- * opens it (`avformat_open_input`), finds what its streams hold
- * (`avformat_find_stream_info`), and reads its packets to the end
- * (`av_read_frame`). Prints one line for each thing libavformat hands
- * the application of it — each string as the hex of its bytes, `-` of
- * none:
+ * opens it (`avformat_open_input`) and finds what its streams hold
+ * (`avformat_find_stream_info`) — and, with `packets` after the file,
+ * reads its packets to the end (`av_read_frame`). Prints one line for
+ * each thing libavformat hands the application of it — each string as
+ * the hex of its bytes, `-` of none:
  *
  *   stream <index> <codec> <attached picture: 0 or 1> <width> <height>
- *   sound <stream> <sample rate> <channels>
+ *   sound <stream> <sample rate> <channels> <samples of padding before>
  *   aspect <stream> <pixel aspect ratio numerator> <denominator>
  *   timing <stream> <start time> <duration> <time base numerator> <denominator>
  *   extradata <stream> <the codec's extradata>
@@ -55,8 +55,8 @@ static void tags(const char *kind, unsigned index, const AVDictionary *dictionar
 }
 
 int main(int argc, char **argv) {
-  if (argc != 2) {
-    fprintf(stderr, "usage: %s <file>\n", argv[0]);
+  if (argc != 2 && !(argc == 3 && strcmp(argv[2], "packets") == 0)) {
+    fprintf(stderr, "usage: %s <file> [packets]\n", argv[0]);
     return 2;
   }
   av_log_set_level(AV_LOG_QUIET);
@@ -78,7 +78,8 @@ int main(int argc, char **argv) {
     int attached = (stream->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0;
     printf("stream %u %s %d %d %d\n", index, avcodec_get_name(parameters->codec_id), attached,
            parameters->width, parameters->height);
-    printf("sound %u %d %d\n", index, parameters->sample_rate, parameters->ch_layout.nb_channels);
+    printf("sound %u %d %d %d\n", index, parameters->sample_rate,
+           parameters->ch_layout.nb_channels, parameters->initial_padding);
     printf("aspect %u %d %d\n", index, stream->sample_aspect_ratio.num,
            stream->sample_aspect_ratio.den);
     printf("timing %u %lld %lld %d %d\n", index, (long long)stream->start_time,
@@ -99,6 +100,10 @@ int main(int argc, char **argv) {
     printf("chapter %u %lld %lld %d %d\n", index, (long long)chapter->id,
            (long long)chapter->start, chapter->time_base.num, chapter->time_base.den);
     tags("chapter_tag", index, chapter->metadata);
+  }
+  if (argc == 2) {
+    avformat_close_input(&format);
+    return 0;
   }
   AVPacket *packet = av_packet_alloc();
   if (packet == NULL) {

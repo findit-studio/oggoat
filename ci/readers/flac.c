@@ -11,10 +11,11 @@
  * stated (`FLAC__stream_decoder_finish`), as it is where the block states
  * none; or, where it refuses the file, the status it refused it with.
  *
- * With `comment` after the serial number, prints instead the stream's
- * MD5 and its comment, a line each, the strings in hexadecimal, `-` of
- * none:
+ * With `comment` after the serial number, reads the stream's blocks
+ * alone, and prints instead the samples and the MD5 its STREAMINFO states
+ * and its comment, a line each, the strings in hexadecimal, `-` of none:
  *
+ *   total <samples>
  *   md5 <bytes>
  *   vendor <string>
  *   field <string>
@@ -68,6 +69,7 @@ static void metadata(const FLAC__StreamDecoder *decoder, const FLAC__StreamMetad
   }
   const FLAC__StreamMetadata_StreamInfo *info = &block->data.stream_info;
   if (comment) {
+    printf("total %llu\n", (unsigned long long)info->total_samples);
     line("md5", info->md5sum, 16);
     return;
   }

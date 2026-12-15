@@ -182,6 +182,27 @@ pub fn flac_block(samples: u32, first: u64, seed: u64, len: usize) -> Vec<u8> {
   flac_coded(0xF9, samples, first, seed, len)
 }
 
+/// A FLAC frame a decoder takes whole: `samples` samples of silence of a
+/// stream of blocks of one size, of `channels` channels of `bits` bits, in
+/// one constant subframe each, and the frame's checksum (RFC 9639,
+/// sections 9.2 and 9.3).
+pub fn flac_silence(samples: u32, number: u64, channels: u8, bits: u8) -> Vec<u8> {
+  let mut frame = flac_coded(0xF8, samples, number, 0, 0);
+  frame.truncate(frame.len() - 1);
+  frame[3] = (channels - 1) << 4;
+  frame.push(flac_crc8(&frame));
+  // A constant subframe: a byte of zero, and one sample.
+  let subframes = usize::from(channels) * (8 + usize::from(bits));
+  frame.resize(frame.len() + subframes.div_ceil(8), 0);
+  let sum = frame.iter().fold(0u16, |sum, &byte| {
+    (0..8).fold(sum ^ u16::from(byte) << 8, |sum, _| {
+      sum << 1 ^ if sum & 0x8000 != 0 { 0x8005 } else { 0 }
+    })
+  });
+  frame.extend(sum.to_be_bytes());
+  frame
+}
+
 /// A number as a FLAC frame's header codes it: as UTF-8 coded a character
 /// when its sequences ran to seven bytes, for up to 36 bits (RFC 9639,
 /// section 9.1.5).

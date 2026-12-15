@@ -380,10 +380,10 @@ pub enum HeaderRefusal {
   #[error("the Vorbis setup header does not read through to its modes")]
   VorbisSetup,
   /// FLAC: the extradata is not a STREAMINFO block of 34 bytes, bare or
-  /// behind `fLaC` and its block header, or states no sample rate, blocks
-  /// of fewer than 16 samples at most, or samples of fewer than 4 bits:
-  /// FFmpeg's reader opens no stream of one
-  /// (`ff_flac_parse_streaminfo`, `libavcodec/flac.c` in FFmpeg 9.0.1).
+  /// behind `fLaC` and its block header, or is one no stream has: of no
+  /// sample rate, of samples of fewer than 4 bits, or of blocks of fewer
+  /// than 16 samples or of more at least than at most (RFC 9639, section
+  /// 8.2).
   #[error("the FLAC extradata is not a STREAMINFO block")]
   FlacStreamInfo,
   /// FLAC: the comment is past the 24 bits a metadata block's length has.
@@ -417,7 +417,11 @@ pub enum HeaderRefusal {
     denominator: u32,
   },
   /// Theora: the first packet is not an identification header — 42 bytes
-  /// opening `\x80theora`, version 3.2, a frame rate.
+  /// opening `\x80theora`, version 3.2, a frame of 16 pixels each way at
+  /// least and of a size FFmpeg takes, a picture within it, a frame rate,
+  /// no reserved pixel format, and its reserved bits zero (the Theora
+  /// specification, 6.2). FFmpeg's reader takes a picture that is not
+  /// within its frame for the frame.
   #[error("the Theora identification header is not one a reader opens")]
   TheoraIdentification,
   /// Theora: a header packet — the setup header, or the comment header
@@ -437,8 +441,11 @@ pub enum HeaderRefusal {
   /// Theora: the third packet does not open `\x82theora`.
   #[error("the Theora setup header does not open `\\x82theora`")]
   TheoraSetup,
-  /// VP8: a width or a height of zero.
-  #[error("a VP8 stream of {width}x{height} has no picture")]
+  /// VP8: a width or a height of zero, or a picture past the size FFmpeg
+  /// takes, 2³¹ bytes at 8 a pixel and 128 pixels more each way
+  /// (`av_image_check_size2`): its reader hands back the size the frames
+  /// state in its place.
+  #[error("a VP8 stream of {width}x{height} is of no size FFmpeg's reader takes")]
   Vp8Dimensions {
     /// The width.
     width: u16,
@@ -481,7 +488,11 @@ pub enum HeaderRefusal {
 pub enum PacketRefusal {
   /// The packet's times are not a position: its presentation time and
   /// duration pass 64 bits, or lie before the stream's zero, or past the
-  /// greatest position the field states.
+  /// greatest position a page is given: 2⁶² ticks, past which FFmpeg's
+  /// reader hands back no packet of an Opus stream
+  /// (`oggparseopus.c` 143–146 in FFmpeg 9.0.1), and past 2⁶³ − 2⁴⁹ the
+  /// packets of a Vorbis stream at other times (`RELATIVE_TS_BASE`,
+  /// `avformat_internal.h` 105).
   #[error("a packet at {pts} for {duration} ticks lies at no granule position")]
   Unrepresentable {
     /// The presentation time.
@@ -1039,11 +1050,33 @@ pub(crate) const fn follows(expected: i64, pts: i64) -> Result<(), PacketRefusal
 
 /// The position `ticks` ticks from the stream's zero state, where the
 /// field counts from `offset` ticks before it: `None` before the field's
-/// zero, and past the greatest position it states.
+/// zero, and past [`POSITION_MAX`].
 pub(crate) fn position_of(ticks: i64, offset: u64) -> Option<GranulePosition> {
   u64::try_from(i128::from(ticks) + i128::from(offset))
     .ok()
+    .filter(|&position| position <= POSITION_MAX)
     .and_then(GranulePosition::new)
+}
+
+/// The greatest position an audio page is given
+/// ([`PacketRefusal::Unrepresentable`]).
+const POSITION_MAX: u64 = 1 << 62;
+
+/// Whether FFmpeg takes a picture of `width` by `height` pixels, where
+/// `av_image_check_size2` does (`imgutils.c` 289–311, of no pixel format):
+/// neither side 0, each within 31 bits, and the picture's bytes, at 8 a
+/// pixel and 128 pixels more each way, within them. One it refuses it
+/// reads as of no size, or of the size its frames state.
+pub(crate) const fn takes_size(width: u32, height: u32) -> bool {
+  const LIMIT: u64 = i32::MAX as u64;
+  let (width, height) = (width as u64, height as u64);
+  let stride = 8 * width + 8 * 128;
+  width != 0
+    && height != 0
+    && width <= LIMIT
+    && height <= LIMIT
+    && stride < LIMIT
+    && stride * (height + 128) < LIMIT
 }
 
 /// The three packets Xiph's lacing holds in one buffer, as FFmpeg's
@@ -1234,8 +1267,12 @@ mod tests {
     assert_eq!(Packet::new(&[], 5, 0).duration(), Some(0));
     assert_eq!(position_of(-6, 5), None);
     assert_eq!(position_of(-6, 6), Some(GranulePosition::ZERO));
-    assert_eq!(position_of(i64::MAX, 0), Some(GranulePosition::MAX));
-    assert_eq!(position_of(i64::MAX, 1), None);
+    let most = 1i64 << 62;
+    assert_eq!(position_of(most, 0), GranulePosition::new(1 << 62));
+    assert_eq!(position_of(most - 5, 5), GranulePosition::new(1 << 62));
+    assert_eq!(position_of(most + 1, 0), None);
+    assert_eq!(position_of(most, 1), None);
+    assert_eq!(position_of(i64::MAX, u64::MAX), None);
   }
 
   /// **A packet follows where the last one ended**, and a time on either

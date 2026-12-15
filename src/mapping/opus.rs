@@ -99,7 +99,7 @@
 use super::{
   EndRefusal, HeaderRefusal, Packet, PacketRefusal, Placed, TickRate, end_of, follows, position_of,
 };
-use crate::page::{GranulePosition, Placement};
+use crate::page::Placement;
 
 /// The comment header's prefix.
 pub const TAGS_PREFIX: &[u8; 8] = b"OpusTags";
@@ -326,9 +326,9 @@ impl Timeline {
         start
       }
     };
-    // A position is within 63 bits, and a packet's samples within 13.
-    let end = begin.get() + duration;
-    let position = GranulePosition::new(end).ok_or(unrepresentable)?;
+    let stop = end_of(packet.pts(), duration).ok_or(unrepresentable)?;
+    let position = position_of(stop, pre_skip).ok_or(unrepresentable)?;
+    let end = position.get();
     if cut && end - start < pre_skip {
       return Err(PacketRefusal::OpusBelowPreSkip {
         samples: end - start,
@@ -351,7 +351,7 @@ impl Timeline {
           Placement::Shared
         },
         start: packet.pts(),
-        end: end_of(packet.pts(), duration).ok_or(unrepresentable)?,
+        end: stop,
         ends: cut,
       },
     ))
@@ -844,13 +844,13 @@ mod tests {
         duration: 960
       })
     );
-    // The last position the field states, and one sample past it.
-    let last = i64::MAX - 312 - 960;
+    // The last position FFmpeg's reader takes, and one sample past it.
+    let last = (1 << 62) - 312 - 960;
     assert_eq!(
       timeline
         .place(&Packet::new(FRAME_20, last, 960))
         .map(|(_, placed)| placed.position.get()),
-      Ok(i64::MAX as u64)
+      Ok(1 << 62)
     );
     assert_eq!(
       timeline.place(&Packet::new(FRAME_20, last + 1, 960)),

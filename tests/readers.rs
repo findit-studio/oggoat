@@ -1069,14 +1069,25 @@ fn plays(codec: &Codec<'_>, [start, first_end, end]: Span) -> Option<(&'static s
         ),
       ]),
     ),
-    Codec::Vorbis(headers) => (
-      "vorbis",
-      LibraryRead::from([
-        ("channels".to_owned(), i64::from(headers.channels())),
-        ("rate".to_owned(), i64::from(headers.sample_rate())),
-        ("pcm_total".to_owned(), end - first_end),
-      ]),
-    ),
+    Codec::Vorbis(headers) => {
+      let bitrate = |at: usize| {
+        let bytes = &headers.identification()[at..at + 4];
+        i64::from(i32::from_le_bytes(bytes.try_into().expect("a rate")))
+      };
+      (
+        "vorbis",
+        LibraryRead::from([
+          ("channels".to_owned(), i64::from(headers.channels())),
+          ("rate".to_owned(), i64::from(headers.sample_rate())),
+          // The Vorbis I specification, 4.2.2: the most, the nominal and the
+          // least bits a second, each with a sign.
+          ("bitrate_upper".to_owned(), bitrate(16)),
+          ("bitrate_nominal".to_owned(), bitrate(20)),
+          ("bitrate_lower".to_owned(), bitrate(24)),
+          ("pcm_total".to_owned(), end - first_end),
+        ]),
+      )
+    }
     _ => return None,
   };
   let samples = read["pcm_total"];
@@ -2751,7 +2762,7 @@ fn an_invisible_frames_times_are_reported_where_they_are_read_otherwise() {
           }
           let (bytes, report) = writer.finish().expect("an end");
           std::fs::write(&path, bytes).expect("the file");
-          let Some(read) = tools.avformat(&path) else {
+          let Some(read) = tools.avformat_packets(&path) else {
             return;
           };
           let packets = &read.streams[0].packets;

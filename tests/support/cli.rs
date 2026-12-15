@@ -72,6 +72,8 @@ pub struct AvStream {
   pub aspect: (i64, i64),
   pub sample_rate: i64,
   pub channels: i64,
+  /// The samples at its start a player drops.
+  pub padding: i64,
   /// Its start time and its duration, in its time base, as
   /// `avformat_find_stream_info` leaves them (`AV_NOPTS_VALUE` of none).
   pub start: i64,
@@ -81,8 +83,8 @@ pub struct AvStream {
   pub extradata: Vec<u8>,
   /// Its tags, in the dictionary's order.
   pub tags: Vec<(String, String)>,
-  /// Its packets, as `av_read_frame` hands them over: none of an attached
-  /// picture.
+  /// Its packets, as `av_read_frame` hands them over, where they were
+  /// asked for ([`Tools::avformat_packets`]): none of an attached picture.
   pub packets: Vec<AvPacket>,
 }
 
@@ -108,7 +110,8 @@ pub struct LibraryComment {
   pub fields: Vec<Vec<u8>>,
   /// Of opusfile, its pictures.
   pub pictures: Vec<OpusPicture>,
-  /// Of libFLAC, the MD5 the stream's block states.
+  /// Of libFLAC, the samples and the MD5 the stream's block states.
+  pub total: i64,
   pub md5: Vec<u8>,
 }
 
@@ -122,6 +125,7 @@ impl LibraryComment {
       let number = |nth: usize| -> i64 { words[nth].parse().expect("a number") };
       match words[0] {
         "refused" => return Err(number(1)),
+        "total" => read.total = number(1),
         "md5" => read.md5 = unhex(words[1]),
         "vendor" => read.vendor = unhex(words[1]),
         "field" => read.fields.push(unhex(words[1])),
@@ -685,7 +689,16 @@ impl Tools {
   /// What libavformat hands an application of `path`, or `None`, the
   /// reading skipped, where `OGGOAT_AVFORMAT` names no reader.
   pub fn avformat(&self, path: &Path) -> Option<AvRead> {
-    let output = self.run(self.avformat.as_deref(), "OGGOAT_AVFORMAT", path, &[])?;
+    self.avformat_with(path, &[])
+  }
+
+  /// [`Self::avformat`], and the packets of each stream.
+  pub fn avformat_packets(&self, path: &Path) -> Option<AvRead> {
+    self.avformat_with(path, &["packets"])
+  }
+
+  fn avformat_with(&self, path: &Path, arguments: &[&str]) -> Option<AvRead> {
+    let output = self.run(self.avformat.as_deref(), "OGGOAT_AVFORMAT", path, arguments)?;
     let mut read = AvRead::default();
     for line in output.lines() {
       let words: Vec<&str> = line.split(' ').collect();
@@ -712,6 +725,7 @@ impl Tools {
         "sound" => {
           let stream = &mut read.streams[at(1)];
           (stream.sample_rate, stream.channels) = (number(2), number(3));
+          stream.padding = number(4);
         }
         "aspect" => read.streams[at(1)].aspect = (number(2), number(3)),
         "packet" => read.streams[at(1)].packets.push(AvPacket {

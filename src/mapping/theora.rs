@@ -88,7 +88,7 @@
 
 use super::{
   Before, HeaderRefusal, Packet, PacketRefusal, Placed, TickRate, end_of, frame_placement,
-  frame_rate, split_xiph,
+  frame_rate, split_xiph, takes_size,
 };
 use crate::page::GranulePosition;
 
@@ -127,24 +127,35 @@ impl<'a> Headers<'a> {
 
   /// The identification header and the setup header, each a packet.
   pub fn new(identification: &'a [u8], setup: &'a [u8]) -> Result<Self, HeaderRefusal> {
-    let opens = identification.len() == IDENTIFICATION_BYTES
-      && &identification[..7] == b"\x80theora"
-      // Version 3.2, and a frame rate of two terms.
-      && identification[7..9] == [3, 2]
-      && identification[22..26] != [0; 4]
-      && identification[26..30] != [0; 4];
-    if !opens {
+    if identification.len() != IDENTIFICATION_BYTES
+      || &identification[..7] != b"\x80theora"
+      || identification[7..9] != [3, 2]
+    {
       return Err(HeaderRefusal::TheoraIdentification);
     }
-    let rate = |at: usize| {
-      u32::from_be_bytes([
-        identification[at],
-        identification[at + 1],
-        identification[at + 2],
-        identification[at + 3],
-      ])
+    // A field's bytes, most significant first.
+    let field = |at: core::ops::Range<usize>| {
+      identification[at]
+        .iter()
+        .fold(0, |value, &byte| value << 8 | u32::from(byte))
     };
-    frame_rate(rate(22), rate(26))?;
+    let frame = [16 * field(10..12), 16 * field(12..14)];
+    let picture = [field(14..17), field(17..20)];
+    let offset = [field(20..21), field(21..22)];
+    let (frames, seconds) = (field(22..26), field(26..30));
+    let last = identification[IDENTIFICATION_BYTES - 1];
+    let read = takes_size(frame[0], frame[1])
+      && (0..2).all(|side| picture[side] != 0 && offset[side] + picture[side] <= frame[side])
+      && frames != 0
+      && seconds != 0
+      // Two bits of the pixel format, of which 1 is reserved, and three
+      // reserved bits.
+      && last >> 3 & 3 != 1
+      && last & 7 == 0;
+    if !read {
+      return Err(HeaderRefusal::TheoraIdentification);
+    }
+    frame_rate(frames, seconds)?;
     if !setup.starts_with(b"\x82theora") {
       return Err(HeaderRefusal::TheoraSetup);
     }
@@ -340,6 +351,9 @@ pub(crate) mod tests {
     let mut header = vec![0; IDENTIFICATION_BYTES];
     header[..7].copy_from_slice(b"\x80theora");
     header[7..10].copy_from_slice(&[3, 2, revision]);
+    // A frame of 10 by 8 blocks of 16 pixels, and a picture of all of it.
+    (header[11], header[13]) = (10, 8);
+    (header[16], header[19]) = (160, 128);
     header[22..26].copy_from_slice(&rate.0.to_be_bytes());
     header[26..30].copy_from_slice(&rate.1.to_be_bytes());
     header[40] = shift >> 3;
@@ -423,8 +437,10 @@ pub(crate) mod tests {
   }
 
   /// **Headers a reader would not open are refused by name**: an
-  /// identification header of another length, another signature or version, a frame rate of
-  /// a zero term, and a setup header of another type.
+  /// identification header of another length, signature or version, a
+  /// frame rate of a zero term, a frame of no size or of one FFmpeg does
+  /// not take, a picture of no size or past its frame, the reserved pixel
+  /// format or a reserved bit, and a setup header of another type.
   #[test]
   fn headers_a_reader_would_not_open_are_refused() {
     let good = identification(1, (25, 1), 6);
@@ -435,7 +451,52 @@ pub(crate) mod tests {
       header[at] = byte;
       Headers::new(&header, setup).map(|_| ())
     };
-    for (at, byte) in [(0, 0x81), (3, b'x'), (7, 4), (8, 1), (25, 0), (29, 0)] {
+    // A picture of 144 by 104 at 8 pixels from each side of its frame of
+    // 160 by 128, and a pixel more each way.
+    let within = |width: u8, height: u8| {
+      let mut header = good.clone();
+      (header[16], header[19]) = (width, height);
+      (header[20], header[21]) = (16, 24);
+      Headers::new(&header, setup).map(|_| ())
+    };
+    assert_eq!(within(144, 104), Ok(()));
+    for (width, height) in [(145, 104), (144, 105), (0, 104), (144, 0)] {
+      assert_eq!(
+        within(width, height),
+        Err(HeaderRefusal::TheoraIdentification)
+      );
+    }
+    // A frame of 65 408 pixels by 3 952, and by 16 more: 2³¹ bytes as
+    // FFmpeg counts them.
+    for (blocks, taken) in [([0x0F, 0xF8, 0, 247], true), ([0x0F, 0xF8, 0, 248], false)] {
+      let mut header = good.clone();
+      header[10..14].copy_from_slice(&blocks);
+      assert_eq!(Headers::new(&header, setup).is_ok(), taken);
+    }
+    // The pixel formats, and a reserved bit.
+    let last = good[IDENTIFICATION_BYTES - 1];
+    for (bits, taken) in [
+      (0, true),
+      (1 << 3, false),
+      (2 << 3, true),
+      (3 << 3, true),
+      (1, false),
+    ] {
+      assert_eq!(
+        spoil(IDENTIFICATION_BYTES - 1, last & 0xE0 | bits).is_ok(),
+        taken
+      );
+    }
+    // The last three: a rate of a zero term, and a frame of no height.
+    for (at, byte) in [
+      (0, 0x81),
+      (3, b'x'),
+      (7, 4),
+      (8, 1),
+      (25, 0),
+      (29, 0),
+      (13, 0),
+    ] {
       assert_eq!(
         spoil(at, byte),
         Err(HeaderRefusal::TheoraIdentification),

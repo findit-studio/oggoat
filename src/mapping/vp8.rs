@@ -147,7 +147,7 @@
 
 use super::{
   Before, HeaderRefusal, Packet, PacketRefusal, Placed, TickRate, end_of, frame_placement,
-  frame_rate,
+  frame_rate, takes_size,
 };
 use crate::page::GranulePosition;
 
@@ -177,10 +177,12 @@ impl Header {
   /// A stream of `width` by `height` pixels at `frame_rate` — frames
   /// every seconds — its pixel aspect ratio not stated: `0:1`, as FFmpeg
   /// writes one it does not know ([`Self::with_aspect_ratio`] states
-  /// one). A frame rate of a term past the signed 32 bits FFmpeg's reader
-  /// keeps is refused by name ([`HeaderRefusal::FrameRateTooLarge`]).
+  /// one). A size FFmpeg does not take is refused by name
+  /// ([`HeaderRefusal::Vp8Dimensions`]), and so is a frame rate of a term
+  /// past the signed 32 bits its reader keeps
+  /// ([`HeaderRefusal::FrameRateTooLarge`]).
   pub fn new(width: u16, height: u16, frame_rate: (u32, u32)) -> Result<Self, HeaderRefusal> {
-    if width == 0 || height == 0 {
+    if !takes_size(u32::from(width), u32::from(height)) {
       return Err(HeaderRefusal::Vp8Dimensions { width, height });
     }
     let (numerator, denominator) = frame_rate;
@@ -546,6 +548,21 @@ mod tests {
         height: 240
       })
     );
+    // 16 383 pixels each way, the most a VP8 frame states, are past what
+    // FFmpeg takes.
+    for (width, height, taken) in [
+      (16_383, 15_872, true),
+      (65_535, 1, true),
+      (1, 65_535, true),
+      (16_383, 16_383, false),
+      (65_535, 65_535, false),
+    ] {
+      let refused = HeaderRefusal::Vp8Dimensions { width, height };
+      assert_eq!(
+        Header::new(width, height, (30, 1)).err(),
+        (!taken).then_some(refused)
+      );
+    }
     assert_eq!(
       Header::new(320, 240, (30, 0)),
       Err(HeaderRefusal::Vp8FrameRate {

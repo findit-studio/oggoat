@@ -139,9 +139,8 @@ impl StreamInfo {
   /// The STREAMINFO block an encoder handed over: its 34 bytes bare, as
   /// FFmpeg's encoder hands them, or behind `fLaC` and the block's
   /// header, as Matroska stores them. Refused by name where it is
-  /// neither, or one no FLAC stream has and FFmpeg's reader opens none of:
-  /// of no sample rate, of blocks of fewer than 16 samples at most, or of
-  /// samples of fewer than 4 bits.
+  /// neither, or one no FLAC stream has
+  /// ([`HeaderRefusal::FlacStreamInfo`]).
   ///
   /// Matroska keeps the stream's other metadata blocks behind it — a seek
   /// table, a picture, an application's — and they are not written: the
@@ -159,7 +158,8 @@ impl StreamInfo {
       .and_then(|block| block.try_into().ok())
       .ok_or(HeaderRefusal::FlacStreamInfo)?;
     let info = Self { block, unwritten };
-    if info.sample_rate() == 0 || info.block_sizes().1 < 16 || info.bits() < 4 {
+    let (least, most) = info.block_sizes();
+    if info.sample_rate() == 0 || least < 16 || least > most || info.bits() < 4 {
       return Err(HeaderRefusal::FlacStreamInfo);
     }
     Ok(info)
@@ -639,8 +639,8 @@ pub(crate) mod tests {
 
   /// **Extradata that is no STREAMINFO block is refused by name**: of
   /// another length, bare; cut short behind its signature; or of no
-  /// sample rate, of blocks of 15 samples at most, or of samples of 3
-  /// bits, where 16 and 4 are taken.
+  /// sample rate, of blocks of fewer than 16 samples or of more at least
+  /// than at most, or of samples of 3 bits, where 4 are taken.
   #[test]
   fn extradata_that_is_no_streaminfo_block_is_refused() {
     let block = streaminfo(2, 44_100);
@@ -660,9 +660,15 @@ pub(crate) mod tests {
       StreamInfo::from_extradata(&streaminfo(2, 0)),
       Err(HeaderRefusal::FlacStreamInfo)
     );
-    for (most, bits, taken) in [(16, 4, true), (15, 4, false), (16, 3, false)] {
+    for (least, most, bits, taken) in [
+      (16, 16, 4, true),
+      (16, 17, 4, true),
+      (15, 16, 4, false),
+      (17, 16, 4, false),
+      (16, 16, 3, false),
+    ] {
       let mut block = streaminfo(2, 44_100);
-      block[..4].copy_from_slice(&[0, 0, 0, most]);
+      block[..4].copy_from_slice(&[0, least, 0, most]);
       block[12] &= 0xFE;
       block[13] = (bits - 1) << 4;
       assert_eq!(StreamInfo::from_extradata(&block).is_ok(), taken);
@@ -1162,26 +1168,24 @@ pub(crate) mod tests {
         Err(PacketRefusal::FlacStartsElsewhere { pts })
       );
     }
-    let far = Timeline {
-      last: Some((i64::MAX - 4607, 0)),
+    // The last position a page is given, and one sample past it.
+    let last = (1 << 62) - 4608;
+    let far = |last| Timeline {
+      last: Some((last, 0)),
       ..fresh
     };
     assert_eq!(
-      far.place(&Packet::without_duration(&frame, i64::MAX - 4607)),
+      far(last)
+        .place(&Packet::without_duration(&frame, last))
+        .map(|(_, placed)| placed.position.get()),
+      Ok(1 << 62)
+    );
+    assert_eq!(
+      far(last + 1).place(&Packet::without_duration(&frame, last + 1)),
       Err(PacketRefusal::Unrepresentable {
-        pts: i64::MAX - 4607,
+        pts: last + 1,
         duration: 4608
       })
-    );
-    let far = Timeline {
-      last: Some((i64::MAX - 4608, 0)),
-      ..fresh
-    };
-    assert_eq!(
-      far
-        .place(&Packet::without_duration(&frame, i64::MAX - 4608))
-        .map(|(_, placed)| placed.position.get()),
-      Ok(i64::MAX as u64)
     );
     let (timeline, _) = fresh
       .place(&Packet::new(&frame, 0, 4608))
