@@ -121,7 +121,8 @@
 //!   packet, corrected, is taken.
 //! - **Nothing left out in silence.** What is taken, and a reader hands
 //!   back otherwise, is in a muxer's report ([`mux::Muxer::report`],
-//!   [`mux::Uncarried`]).
+//!   [`mux::Uncarried`]), and how many entries one call adds at most is
+//!   known from the table ([`mux::Muxer::packet_entries_max`]).
 //! - **The sink is the caller's.** [`io::Writer`] hands its sink back
 //!   whatever happens ([`io::OpenError`], [`io::FinishError`]). An error
 //!   from [`io::Writer::finish`] means the stream is not delivered.

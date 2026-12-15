@@ -135,6 +135,11 @@
 //! not have read this to know what its output lacks. A refusal names
 //! what was not taken; the report names what was taken and not kept.
 //!
+//! One call may add several: a packet those of its own, and one for each
+//! other track whose pages it finds late. How many one adds at most is
+//! known once the table is ([`Muxer::packet_entries_max`],
+//! [`Muxer::end_entries_max`], [`Muxer::finish_entries_max`]).
+//!
 //! - **An encoder's own comment header** ([`Uncarried::EncoderComment`]).
 //!   Vorbis's and Theora's extradata hold one; the comment written is the
 //!   track's [`Comment`], behind the mapping's prefix, as in FFmpeg's
@@ -344,6 +349,40 @@ impl Codec<'_> {
       Self::Flac(_) => match sink {
         Sink::Unseekable => 2,
         Sink::Seekable => 4,
+      },
+    }
+  }
+
+  /// The most entries one packet of the track adds to the report, but for
+  /// the pages its call hands out late ([`Uncarried::PagesLate`]).
+  const fn at_packet(&self) -> usize {
+    match self {
+      // A last packet cut to no sample; a first frame's number; a frame's
+      // duration.
+      Self::Opus(_) | Self::Flac(_) | Self::Theora(_) => 1,
+      // A first packet FFmpeg's reader reads otherwise, and that the sound
+      // begins late after it. One after the first is cut to no sample, or
+      // states a later start than its own, and never both.
+      Self::Vorbis(_) => 2,
+      // An invisible frame's times, and its duration.
+      Self::Vp8(_) => 2,
+    }
+  }
+
+  /// The most entries the track's end adds to the report, over `sink`, but
+  /// for its pages handed out late ([`Uncarried::PagesLate`]). A track that
+  /// ends with no packet is reported so in place of that: it has no time to
+  /// be late by.
+  const fn at_end(&self, sink: Sink) -> usize {
+    match self {
+      Self::Opus(_) | Self::Theora(_) => 0,
+      // A track of one packet; and a run of invisible frames a reader
+      // times otherwise at the track's end.
+      Self::Vorbis(_) | Self::Vp8(_) => 1,
+      // Its block restated, and its samples past what that counts.
+      Self::Flac(_) => match sink {
+        Sink::Unseekable => 0,
+        Sink::Seekable => 2,
       },
     }
   }
@@ -954,7 +993,9 @@ pub enum Uncarried {
   /// [`Muxer::finish`] ends, after the other tracks have gone on, has
   /// them leave late. Every reader still reads every packet at its time;
   /// one that keeps the pages it has read until their times come keeps
-  /// that many more. Reported once a track, at the first such page.
+  /// that many more. Reported once a track, at the first such page — which
+  /// may leave in another track's call, and with it those of every track
+  /// that waits ([`Muxer::packet_entries_max`]).
   PagesLate {
     /// The track.
     track: usize,
@@ -1258,12 +1299,48 @@ enum Phase {
   Failed,
 }
 
+/// The most entries one call adds to the report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EntriesMax {
+  /// A packet's.
+  packet: usize,
+  /// A track's end.
+  end: usize,
+  /// The file's end.
+  finish: usize,
+}
+
+impl EntriesMax {
+  /// Those of a table of `tracks`, over `sink`: what is said of the packet
+  /// or of each track ended, and that the pages of every track but one lie
+  /// late ([`Uncarried::PagesLate`]), which is said once a track.
+  ///
+  /// One track is first to state the latest time there is once the call is
+  /// over. In a packet's call its pages are not late: another track hands
+  /// out one page there at most, and the packet's own hands out its pages
+  /// last. Nor are they at a track's end, but where it hands out a page of
+  /// an earlier time before that one. Only a VP8 track does, which ends on
+  /// a run of two invisible frames after a frame shown; and those two are
+  /// read at one time whatever follows, so its end has nothing else to say.
+  fn of(tracks: &[Track<'_>], sink: Sink) -> Self {
+    let others = tracks.len() - 1;
+    let packet = tracks.iter().map(|entry| entry.codec.at_packet());
+    let ends = tracks.iter().map(|entry| entry.codec.at_end(sink));
+    Self {
+      packet: others + packet.max().unwrap_or(0),
+      end: others.min(1) + ends.clone().max().unwrap_or(0),
+      finish: others + ends.sum::<usize>(),
+    }
+  }
+}
+
 /// An Ogg multiplexer (see [the module](self)).
 pub struct Muxer {
   streams: Vec<Stream>,
   /// Every track's header packets, until the header pages are read.
   header_bytes: Vec<u8>,
   report: MuxReport,
+  entries_max: EntriesMax,
   page_nanos: u128,
   /// How long a track's page held may go without a packet after it, by
   /// another track's packets, before it leaves: a page's span, or a
@@ -1471,6 +1548,7 @@ impl Muxer {
       known(tracks, track, options.sink, |_| entries += 1);
       entries += entry.codec.later(options.sink);
     }
+    let entries_max = EntriesMax::of(tracks, options.sink);
 
     let mut packets = zeroed(header_bytes)?;
     let mut streams = Vec::new();
@@ -1540,6 +1618,7 @@ impl Muxer {
       streams,
       header_bytes: packets,
       report: MuxReport { uncarried },
+      entries_max,
       page_nanos: options.page_duration.as_nanos(),
       hold_nanos: match options.page_duration.as_nanos() {
         0 => 1_000_000_000,
@@ -1558,6 +1637,34 @@ impl Muxer {
   /// the stream has ended.
   pub fn report(&self) -> &MuxReport {
     &self.report
+  }
+
+  /// The most entries one call of [`Self::write`] adds to the report,
+  /// whatever it is handed: those of the packet itself, two at most, and
+  /// one for each other track of the table, whose page held may leave
+  /// late before the packet's ([`Uncarried::PagesLate`]). It is a number
+  /// of the table's, and the same for the muxer's life.
+  ///
+  /// A caller that copies the entries as they come, into memory it asks
+  /// for before each call, asks for this many; of a track's end they are
+  /// [`Self::end_entries_max`], and of the file's
+  /// [`Self::finish_entries_max`]. No other call adds one, and neither
+  /// does a call refused.
+  pub const fn packet_entries_max(&self) -> usize {
+    self.entries_max.packet
+  }
+
+  /// The most entries one call of [`Self::end_track`] adds to the report,
+  /// whichever track it ends ([`Self::packet_entries_max`]): what the end
+  /// tells of the track, and that its last pages leave late.
+  pub const fn end_entries_max(&self) -> usize {
+    self.entries_max.end
+  }
+
+  /// The most entries [`Self::finish`] adds to the report
+  /// ([`Self::packet_entries_max`]): those of the end of every track.
+  pub const fn finish_entries_max(&self) -> usize {
+    self.entries_max.finish
   }
 
   /// The report, the muxer given up for it ([`Self::report`]).

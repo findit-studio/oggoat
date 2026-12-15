@@ -6557,6 +6557,8 @@ fn a_recording_of_more_samples_than_a_streaminfo_counts_is_reported() {
       let packet = Packet::new(&data, (nth * SAMPLES) as i64, SAMPLES);
       writer.write(0, packet).expect("a frame");
     }
+    // Both entries below, where both are said.
+    assert_eq!(writer.muxer().finish_entries_max(), 2);
     let (sink, report) = writer.finish().expect("an end");
     std::fs::write(&path, sink.into_inner()).expect("the file");
     let samples = frames * SAMPLES;
@@ -7052,7 +7054,8 @@ fn hides(packet: &[u8]) -> bool {
 /// time and its duration as offered, but for the ones an entry of the
 /// report names; and the report names a later start, a Vorbis stream that
 /// begins after zero and a number other than zero where there is one, and
-/// nowhere else.
+/// nowhere else. No call adds more entries to it than the muxer says one
+/// does.
 ///
 /// `OGGOAT_CASES` draws more of them than the four hundred here.
 ///
@@ -7110,6 +7113,19 @@ fn whatever_is_offered_is_read_as_offered_refused_or_reported() {
       Writer::open(sink, &tracks, options)
     }
     .expect("a table");
+    let most = writer.muxer();
+    let most = [
+      most.packet_entries_max(),
+      most.end_entries_max(),
+      most.finish_entries_max(),
+    ];
+    // Each call adds no more entries to the report than the muxer says.
+    let mut entries = writer.muxer().report().uncarried().len();
+    let mut holds = |report: &MuxReport, most: usize| {
+      let added = report.uncarried().len() - entries;
+      entries += added;
+      assert!(added <= most, "case {case}: {added} of {most}");
+    };
     for _ in 0..1 + draws.below(40) {
       let track = draws.below(drawn.len() as u64) as usize;
       let (packet, next, late) = drawn[track].draw(&mut draws);
@@ -7130,9 +7146,11 @@ fn whatever_is_offered_is_read_as_offered_refused_or_reported() {
         Err(WriteError::Refused(_)) => refused += 1,
         Err(error) => panic!("case {case}: {error}"),
       }
+      holds(writer.muxer().report(), most[0]);
       if draws.once_in(30) {
         // Refused where nothing of the file would be left, and the like.
         let _ = writer.end_track(track);
+        holds(writer.muxer().report(), most[1]);
       }
     }
     let streams: Vec<usize> = (0..drawn.len())
@@ -7142,6 +7160,7 @@ fn whatever_is_offered_is_read_as_offered_refused_or_reported() {
     let Ok((sink, report)) = writer.finish() else {
       continue;
     };
+    holds(&report, most[2]);
     std::fs::write(&path, sink.into_inner()).expect("the file");
     let Some(read) = tools.avformat_packets(&path) else {
       return;

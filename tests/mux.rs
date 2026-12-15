@@ -159,11 +159,17 @@ fn write(
   write_packet(muxer, track, Packet::new(data, pts, duration), out)
 }
 
+/// [`write`], of a packet as it is: it adds no more entries to the report
+/// than the muxer says one does.
 fn write_packet(muxer: &mut Muxer, track: usize, packet: Packet<'_>, out: &mut Vec<u8>) -> usize {
+  let before = muxer.report().uncarried().len();
   let pages = muxer
     .write(track, packet)
     .unwrap_or_else(|refusal| panic!("a packet the muxer takes: {refusal}"));
-  drain(pages, out)
+  let pages = drain(pages, out);
+  let added = &muxer.report().uncarried()[before..];
+  assert!(added.len() <= muxer.packet_entries_max(), "{added:?}");
+  pages
 }
 
 /// A muxer over one track of each of `kinds`, serial numbers from 100,
@@ -3363,7 +3369,8 @@ proptest! {
   /// completes — whether the packet stated its duration or stated none; a
   /// video track's key frames alone on their pages, VP8 frames that are
   /// not shown in runs among them; every track ended; the counts what was
-  /// written.
+  /// written; and no call with more entries for the report than the muxer
+  /// says one has.
   #[test]
   #[cfg_attr(miri, ignore = "the lengths this draws take Miri hours")]
   fn any_tracks_packets_in_any_order_read_back_as_written(
@@ -3416,7 +3423,10 @@ proptest! {
       let (data, pts, duration) = models[track].packet(40, false, false, 0);
       write(&mut muxer, track, &data, pts, duration, &mut out);
     }
+    let before = muxer.report().uncarried().len();
     drain(muxer.finish().expect("an end"), &mut out);
+    let added = &muxer.report().uncarried()[before..];
+    prop_assert!(added.len() <= muxer.finish_entries_max(), "{:?}", added);
 
     let streams = read_back(&out);
     prop_assert_eq!(streams.len(), kinds.len());
@@ -4349,4 +4359,285 @@ fn a_page_a_span_late_is_reported_and_one_a_tick_less_is_not() {
       if late { vec![100] } else { vec![] }
     );
   }
+}
+
+/// A muxer over a table of `codecs`, serial numbers from 100, over `sink`
+/// and of pages of `page`, its header pages written; and how many entries
+/// the table itself has in the report.
+fn counted_from(codecs: &[Codec<'_>], sink: Sink, page: Duration) -> (Muxer, usize) {
+  let tracks: Vec<Track<'_>> = codecs
+    .iter()
+    .enumerate()
+    .map(|(index, codec)| Track::new(Serial::new(100 + index as u32), *codec))
+    .collect();
+  let options = Options::new().with_sink(sink).with_page_duration(page);
+  let mut muxer = Muxer::open(&tracks, options).expect("a table");
+  drain(muxer.headers().expect("header pages"), &mut Vec::new());
+  let known = muxer.report().uncarried().len();
+  (muxer, known)
+}
+
+/// An Opus packet that opens with `code`: 0xE8 is of 5 ms, 0xF8 of 20 and
+/// 0x19 of 120 (RFC 6716, section 3.1).
+fn opus_of(code: u8) -> Vec<u8> {
+  let mut packet = synth::opus_packet(1, 41);
+  packet[0] = code;
+  packet
+}
+
+/// A packet as the laws of the entries a call adds hand it over: its bytes,
+/// its time and its duration.
+type Offer = (Vec<u8>, i64, u64);
+
+/// **A packet adds as many entries to the report as the muxer says one
+/// may, and no more** (REVIEW-FINAL-5, 304): in a table of one track, of
+/// two and of seven, one packet of each codec adds every entry a packet
+/// has of its own — an Opus packet cut to no sample; a Theora frame of two
+/// ticks; a VP8 frame of three, shown after a run whose third frame states
+/// the time it would have were no frame shown after it; a first Vorbis
+/// packet of another duration than it is read at, after which the sound
+/// begins late; a first FLAC frame numbered from 1000 — and with them that
+/// every other track is late: each holds a page of the first milliseconds,
+/// written after this one's pages of later times, and this call hands them
+/// out. Of seven tracks that is six entries and the packet's own two.
+///
+/// That is what [`Muxer::packet_entries_max`] says, before the packet and
+/// after it — and one more than a Vorbis or a FLAC track's first packet
+/// adds beside others: it is another track whose pages are ahead there,
+/// and those are not late.
+#[test]
+fn a_packet_adds_as_many_entries_as_the_muxer_says() {
+  let material = Material::new();
+  let early = synth::opus_head(2, 1200);
+  let opus = |head| Codec::Opus(opus::Head::parse(head).expect("an OpusHead"));
+  let vp8 = |key, shown, pts, duration| (synth::vp8_frame(key, shown, 1, 60), pts, duration);
+  let theora = |key, pts, duration| (synth::theora_frame(key, 1, 60), pts, duration);
+  // The packets before it, the packet, and the entries of its own.
+  let cases: [(Kind, Vec<Offer>, Offer, usize); 5] = [
+    (
+      Kind::Opus,
+      vec![(opus_of(0xF8), -312, 960), (opus_of(0xF8), 648, 960)],
+      (opus_of(0xF8), 1608, 0),
+      1,
+    ),
+    (
+      Kind::Theora,
+      vec![theora(true, 0, 1), theora(false, 1, 1)],
+      theora(false, 2, 2),
+      1,
+    ),
+    (
+      Kind::Vp8,
+      vec![
+        vp8(true, true, 0, 1),
+        vp8(false, false, 1, 1),
+        vp8(false, false, 1, 1),
+        vp8(false, false, 2, 1),
+      ],
+      vp8(false, true, 1, 3),
+      2,
+    ),
+    (
+      Kind::Vorbis,
+      vec![],
+      (synth::vorbis_packet(false, true, 1, 60), 1323, 500),
+      2,
+    ),
+    (
+      Kind::Flac,
+      vec![],
+      (synth::flac_block(4096, 1000, 1, 60), 0, 4096),
+      1,
+    ),
+  ];
+  for (kind, before, (data, pts, duration), own) in cases {
+    // A FLAC track begins at zero, and the others' packets end a page's
+    // span before it: theirs begin 25 ms before zero.
+    let (head, start) = match kind {
+      Kind::Flac => (&early, -1200),
+      _ => (&material.opus, -312),
+    };
+    for tracks in [1, 2, 7] {
+      let context = format!("{kind:?} among {tracks}");
+      let at = tracks / 2;
+      let mut codecs = vec![opus(head); tracks];
+      codecs[at] = material.codec(kind);
+      let (mut muxer, known) = counted_from(&codecs, Sink::Unseekable, Duration::from_millis(10));
+      let most = muxer.packet_entries_max();
+      assert_eq!(most, tracks - 1 + own, "{context}");
+
+      let mut out = Vec::new();
+      for (data, pts, duration) in &before {
+        write(&mut muxer, at, data, *pts, *duration, &mut out);
+      }
+      let first = before.is_empty() && tracks > 1;
+      if first {
+        for pts in [start, start + 5760] {
+          write(&mut muxer, 0, &opus_of(0x19), pts, 5760, &mut out);
+        }
+      }
+      for track in (usize::from(first)..tracks).filter(|&track| track != at) {
+        write(&mut muxer, track, &opus_of(0xE8), start, 240, &mut out);
+      }
+      assert_eq!(muxer.report().uncarried()[known..], [], "{context}");
+      write(&mut muxer, at, &data, pts, duration, &mut out);
+      let added = &muxer.report().uncarried()[known..];
+      assert_eq!(
+        added.len(),
+        most - usize::from(first),
+        "{context}: {added:?}"
+      );
+      let late = added
+        .iter()
+        .filter(|entry| matches!(entry, Uncarried::PagesLate { .. }));
+      assert_eq!(late.count() + own, added.len(), "{context}: {added:?}");
+      assert_eq!(muxer.packet_entries_max(), most, "{context}");
+    }
+  }
+}
+
+/// **A track's end, and the file's, add as many entries to the report as
+/// the muxer says they may, and no more** (REVIEW-FINAL-5, 304):
+///
+/// - the end of a track of each codec, alone and beside one that has gone
+///   on 120 ms, says that its last pages are late, where there is another,
+///   and of Vorbis that it has one packet, of VP8 that the third frame of
+///   the run it ends on is read a tick late: as many entries as
+///   [`Muxer::end_entries_max`] says;
+/// - the file's end in its place adds the same, which is as many as
+///   [`Muxer::finish_entries_max`] says of one track and of two; and of
+///   the Vorbis and the VP8 track beside the other, four;
+/// - of two VP8 tracks both have late pages at the end: one of frames of
+///   three seconds ends on two invisible frames, the first of which leaves
+///   behind the other's page, and the second, three seconds on, before the
+///   other's last. The other ends on a run of three, and says so. That is
+///   three, as many as the muxer says: the first has no more to say.
+///
+/// A FLAC track over a sink that seeks adds one fewer than is said here:
+/// that its samples are past what its block counts
+/// (`a_recording_of_more_samples_than_a_streaminfo_counts_is_reported`).
+#[test]
+fn an_end_adds_as_many_entries_as_the_muxer_says() {
+  let mut material = Material::new();
+  // A block of 77 samples.
+  material.flac[17] = 77;
+  let hidden = || (synth::vp8_frame(false, false, 2, 60), 1, 1);
+  // What its end adds at most of its own, and what of that not here.
+  let cases: [(Kind, Sink, Vec<Offer>, usize, usize); 6] = [
+    (
+      Kind::Opus,
+      Sink::Unseekable,
+      vec![(opus_of(0xF8), -312, 960)],
+      0,
+      0,
+    ),
+    (
+      Kind::Vorbis,
+      Sink::Unseekable,
+      vec![(synth::vorbis_packet(false, true, 1, 60), -576, 576)],
+      1,
+      0,
+    ),
+    (
+      Kind::Theora,
+      Sink::Unseekable,
+      vec![(synth::theora_frame(true, 1, 60), 0, 1)],
+      0,
+      0,
+    ),
+    (
+      Kind::Vp8,
+      Sink::Unseekable,
+      vec![
+        (synth::vp8_frame(true, true, 1, 60), 0, 1),
+        hidden(),
+        hidden(),
+        hidden(),
+      ],
+      1,
+      0,
+    ),
+    (
+      Kind::Flac,
+      Sink::Unseekable,
+      vec![(synth::flac_block(77, 0, 1, 60), 0, 77)],
+      0,
+      0,
+    ),
+    (
+      Kind::Flac,
+      Sink::Seekable,
+      vec![(synth::flac_block(4096, 0, 1, 60), 0, 4096)],
+      2,
+      1,
+    ),
+  ];
+  for (kind, sink, packets, own, unseen) in cases {
+    for (others, finished) in [(0, false), (0, true), (1, false), (1, true)] {
+      let context = format!("{kind:?} beside {others}, {sink:?}, finished {finished}");
+      let codecs = [kind, Kind::Opus].map(|kind| material.codec(kind));
+      let (mut muxer, known) = counted_from(&codecs[..=others], sink, Duration::from_millis(10));
+      let mut out = Vec::new();
+      for (data, pts, duration) in &packets {
+        write(&mut muxer, 0, data, *pts, *duration, &mut out);
+      }
+      for nth in 0..2 * others as i64 {
+        let pts = -312 + nth * 5760;
+        write(&mut muxer, 1, &opus_of(0x19), pts, 5760, &mut out);
+      }
+      assert_eq!(muxer.report().uncarried().len(), known, "{context}");
+      assert_eq!(muxer.end_entries_max(), others + own, "{context}");
+      assert_eq!(muxer.finish_entries_max(), others + own, "{context}");
+      let pages = if finished {
+        muxer.finish()
+      } else {
+        muxer.end_track(0)
+      };
+      drain(pages.expect("an end"), &mut out);
+      let added = &muxer.report().uncarried()[known..];
+      assert_eq!(added.len(), others + own - unseen, "{context}: {added:?}");
+    }
+  }
+
+  let codecs = [Kind::Vorbis, Kind::Vp8, Kind::Opus].map(|kind| material.codec(kind));
+  let (mut muxer, known) = counted_from(&codecs, Sink::Unseekable, Duration::from_millis(10));
+  let mut out = Vec::new();
+  let vorbis = synth::vorbis_packet(false, true, 1, 60);
+  write(&mut muxer, 0, &vorbis, -576, 576, &mut out);
+  for (nth, pts) in [0, 1, 1, 1].into_iter().enumerate() {
+    let frame = synth::vp8_frame(nth == 0, nth == 0, 1, 60);
+    write(&mut muxer, 1, &frame, pts, 1, &mut out);
+  }
+  for nth in 0..2 {
+    let pts = -312 + nth * 5760;
+    write(&mut muxer, 2, &opus_of(0x19), pts, 5760, &mut out);
+  }
+  assert_eq!(muxer.report().uncarried()[known..], []);
+  assert_eq!(muxer.finish_entries_max(), 4);
+  drain(muxer.finish().expect("an end"), &mut out);
+  assert_eq!(muxer.report().uncarried().len(), known + 4);
+
+  let codecs =
+    [(1, 1), (1, 3)].map(|rate| Codec::Vp8(vp8::Header::new(320, 240, rate).expect("a header")));
+  let (mut muxer, known) = counted_from(&codecs, Sink::Unseekable, Duration::ZERO);
+  let mut out = Vec::new();
+  let mut offer = |track, key, shown, at| {
+    let frame = synth::vp8_frame(key, shown, 1, 60);
+    write(&mut muxer, track, &frame, at, 1, &mut out);
+  };
+  offer(1, true, true, 0);
+  offer(1, false, false, 1);
+  offer(0, true, false, 4);
+  offer(0, false, false, 4);
+  offer(0, false, false, 4);
+  offer(1, false, false, 1);
+  assert_eq!(muxer.report().uncarried()[known..], []);
+  assert_eq!(muxer.finish_entries_max(), 3);
+  drain(muxer.finish().expect("an end"), &mut out);
+  let late = |track| Uncarried::PagesLate { track };
+  let times = Uncarried::InvisibleFrameTimes { track: 0 };
+  assert_eq!(
+    muxer.report().uncarried()[known..],
+    [late(1), late(0), times]
+  );
 }

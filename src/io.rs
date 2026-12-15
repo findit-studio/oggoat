@@ -459,8 +459,9 @@ impl<W> Writer<W> {
   }
 
   /// The muxer: what each track has laid and handed out
-  /// ([`Muxer::counts`]), and whether a write failed, after which the
-  /// writer takes nothing more ([`Muxer::is_failed`]).
+  /// ([`Muxer::counts`]), whether a write failed, after which the writer
+  /// takes nothing more ([`Muxer::is_failed`]), and how many entries one
+  /// call adds to the report at most ([`Muxer::packet_entries_max`]).
   pub const fn muxer(&self) -> &Muxer {
     &self.muxer
   }
