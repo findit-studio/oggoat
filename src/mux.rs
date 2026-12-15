@@ -1752,7 +1752,7 @@ impl Muxer {
     );
     let first = stream.end.is_none();
     let vorbis = matches!(timeline, Timeline::Vorbis(_));
-    let begins_late = first && vorbis && placed.end > 0;
+    let begins_late = first && placed.end > 0;
     let starts_restated = !stream.starts_reported && vorbis && placed.start != packet.pts();
     let numbered_from = match &timeline {
       Timeline::Flac(after) if first => after.numbered_from(),
