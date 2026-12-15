@@ -256,8 +256,8 @@ pub enum CommentLoss {
   },
   /// The reader reads the field under one name with the field at `with`
   /// — the same name in another case, or one it renames to the other's —
-  /// and joins their values, or lists them under that name: the two are
-  /// no longer told apart.
+  /// and joins their values, or lists them under that name, once where
+  /// they are the same: the two are no longer told apart.
   Merged {
     /// The first other field of that name, by its place in the list.
     with: usize,

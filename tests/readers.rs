@@ -6581,3 +6581,697 @@ fn a_vp8_frame_after_a_gap_and_a_long_run_is_refused() {
     }
   }
 }
+
+/// Numbers no two seeds share the order of.
+struct Draws(u64);
+
+impl Draws {
+  /// The next, below `most`.
+  fn below(&mut self, most: u64) -> u64 {
+    self.0 ^= self.0 << 13;
+    self.0 ^= self.0 >> 7;
+    self.0 ^= self.0 << 17;
+    (self.0 >> 20) % most
+  }
+
+  /// One of `values`.
+  fn of<T: Copy>(&mut self, values: &[T]) -> T {
+    values[self.below(values.len() as u64) as usize]
+  }
+
+  /// Once in `times`.
+  fn once_in(&mut self, times: u64) -> bool {
+    self.below(times) == 0
+  }
+}
+
+/// A track packets are drawn for, and those the writer took.
+struct DrawnTrack<'a> {
+  codec: Codec<'a>,
+  /// Where the next packet lies in step.
+  next: i64,
+  /// Whether the last packet was of Vorbis's long block.
+  long: bool,
+  taken: Vec<EncodedPacket>,
+}
+
+impl<'a> DrawnTrack<'a> {
+  fn new(codec: Codec<'a>, draws: &mut Draws) -> Self {
+    let next = match codec {
+      Codec::Opus(head) => {
+        let first = -i64::from(head.pre_skip());
+        draws.of(&[first, first, first, 0, 5000])
+      }
+      Codec::Vorbis(_) => draws.of(&[-1000, -128, 0, 0, 700]),
+      Codec::Flac(_) => 0,
+      _ => draws.of(&[0, 0, 0, -1, 1, 2, 40]),
+    };
+    Self {
+      codec,
+      next,
+      long: false,
+      taken: Vec::new(),
+    }
+  }
+
+  /// A packet, most often one that follows the last taken, of any size
+  /// up to a page's and past it, and where the next then lies: now and
+  /// then its duration is another, and of video a gap lies before it.
+  fn draw(&self, draws: &mut Draws) -> (EncodedPacket, i64) {
+    let first = self.taken.is_empty();
+    let seed = draws.below(1 << 30);
+    let len = match draws.below(8) {
+      0 => draws.below(70_000),
+      1 => 250 + draws.below(12),
+      2 => 64_000 + draws.below(2000),
+      _ => 1 + draws.below(900),
+    } as usize;
+    let nth = self.taken.len() as u64;
+    let key = first || draws.once_in(8);
+    let gap = if draws.once_in(5) {
+      draws.below(30) as i64
+    } else {
+      0
+    };
+    let (data, samples) = match self.codec {
+      Codec::Opus(_) => {
+        let (toc, samples) = draws.of(&[(0xF8, 960), (0xE0, 120), (0x18, 2880), (0xF0, 480)]);
+        let mut data = support::noise(len, seed);
+        data[0] = toc;
+        (data, samples)
+      }
+      Codec::Vorbis(_) => {
+        let long = draws.once_in(2);
+        let before = if first { draws.once_in(2) } else { self.long };
+        let named = before != draws.once_in(40);
+        let data = synth::vorbis_packet(named, long, seed, len);
+        (
+          data,
+          synth::vorbis_samples(if first { long } else { before }, long),
+        )
+      }
+      Codec::Flac(_) => {
+        let samples = if draws.once_in(15) {
+          1 + draws.below(4096)
+        } else {
+          4096
+        };
+        (synth::flac_frame(samples as u32, nth, seed, len), samples)
+      }
+      Codec::Theora(_) if !key && draws.once_in(6) => (Vec::new(), 1),
+      Codec::Theora(_) => (synth::theora_frame(key, seed, len), 1),
+      _ => (synth::vp8_frame(key, !draws.once_in(3), seed, len), 1),
+    };
+    let video = matches!(self.codec, Codec::Theora(_) | Codec::Vp8(_));
+    let duration = if draws.once_in(if video { 12 } else { 25 }) {
+      draws.below(if video { 5 } else { samples + 1 })
+    } else {
+      samples
+    };
+    let pts = self.next + if video { gap } else { 0 };
+    let next = match self.codec {
+      Codec::Vp8(_) if hides(&data) => pts,
+      Codec::Theora(_) | Codec::Vp8(_) => pts + 1,
+      _ => pts + duration as i64,
+    };
+    (offered(data, pts, duration, key || !video), next)
+  }
+}
+
+/// Whether a VP8 packet is of a frame that is never shown.
+fn hides(packet: &[u8]) -> bool {
+  packet[0] & 0x10 == 0
+}
+
+/// **Whatever a packet is offered with is read as offered, refused, or
+/// reported by name**: files of one to three tracks of the five codecs,
+/// by any page rules, over a sink that seeks and one that does not, each
+/// track begun at zero, before it or after, and offered packets of any
+/// size in any order, with durations of their own, gaps between frames,
+/// runs of invisible frames, blocks that name another before them, and
+/// ends of any track at any place. libavformat hands over every packet
+/// the writer took, its bytes, its key flag, its time and its duration as
+/// offered, but for the ones an entry of the report names.
+///
+/// `OGGOAT_CASES` draws more of them than the four hundred here.
+///
+/// Before the rules it found, 28 files of three thousand were read
+/// otherwise with nothing said: those of
+/// [`PacketRefusal::VorbisBlockBefore`], [`PacketRefusal::FlacNotAFrame`],
+/// [`PacketRefusal::Vp8NotAFrame`] and [`PacketRefusal::Vp8GapAfterRun`],
+/// and the end of a stream whose first packet passes a page.
+#[test]
+#[cfg_attr(miri, ignore = "runs the reader programs")]
+fn whatever_is_offered_is_read_as_offered_refused_or_reported() {
+  let law = "whatever_is_offered_is_read_as_offered_refused_or_reported";
+  let Some(tools) = tools(law) else { return };
+  let dir = tempfile::tempdir().expect("a directory");
+  let path = dir.path().join("drawn.ogg");
+  let heads = [synth::opus_head(1, 312), synth::opus_head(2, 0)];
+  let sound = (
+    synth::vorbis_identification(2, 44_100),
+    synth::vorbis_setup(0),
+  );
+  let block = synth::flac_streaminfo(2, 44_100, 16);
+  let video = (
+    synth::theora_identification(160, 120, (25, 1), 4),
+    synth::theora_setup(100),
+  );
+  let codecs = [
+    Codec::Opus(opus::Head::parse(&heads[0]).expect("a head")),
+    Codec::Opus(opus::Head::parse(&heads[1]).expect("a head")),
+    Codec::Vorbis(vorbis::Headers::new(&sound.0, &sound.1).expect("headers")),
+    Codec::Flac(flac::StreamInfo::from_extradata(&block).expect("a block")),
+    Codec::Theora(theora::Headers::new(&video.0, &video.1).expect("headers")),
+    Codec::Vp8(vp8::Header::new(160, 120, (25, 1)).expect("a header")),
+  ];
+  let cases = std::env::var("OGGOAT_CASES").map_or(400, |cases| cases.parse().expect("a count"));
+  let (mut files, mut packets, mut refused) = (0, 0, 0);
+  for case in 0..cases {
+    let mut draws = Draws(u64::wrapping_mul(case, 0x9E37_79B9_7F4A_7C15) | 1);
+    let mut drawn: Vec<DrawnTrack<'_>> = (0..1 + draws.below(3))
+      .map(|_| DrawnTrack::new(draws.of(&codecs), &mut draws))
+      .collect();
+    let tracks: Vec<Track<'_>> = (0..)
+      .zip(&drawn)
+      .map(|(serial, track)| Track::new(Serial::new(serial), track.codec))
+      .collect();
+    let options = match draws.below(4) {
+      0 => Options::new(),
+      1 => Options::new().with_page_duration(Duration::ZERO),
+      2 => Options::new().with_page_duration(Duration::from_millis(draws.below(400))),
+      _ => Options::new().with_page_bytes(1 + draws.below(20_000) as usize),
+    };
+    let sink = Cursor::new(Vec::new());
+    let mut writer = if draws.once_in(2) {
+      Writer::open_seekable(sink, &tracks, options)
+    } else {
+      Writer::open(sink, &tracks, options)
+    }
+    .expect("a table");
+    for _ in 0..1 + draws.below(40) {
+      let track = draws.below(drawn.len() as u64) as usize;
+      let (packet, next) = drawn[track].draw(&mut draws);
+      match writer.write(
+        track,
+        Packet::new(&packet.data, packet.pts, packet.duration),
+      ) {
+        Ok(()) => {
+          let drawn = &mut drawn[track];
+          if let Codec::Vorbis(headers) = drawn.codec {
+            drawn.long = headers.block_size(&packet.data) == Some(2048);
+          }
+          drawn.next = next;
+          drawn.taken.push(packet);
+        }
+        Err(WriteError::Refused(_)) => refused += 1,
+        Err(error) => panic!("case {case}: {error}"),
+      }
+      if draws.once_in(30) {
+        // Refused where nothing of the file would be left, and the like.
+        let _ = writer.end_track(track);
+      }
+    }
+    let streams: Vec<usize> = (0..drawn.len())
+      .map(|track| writer.muxer().reader_index(track).expect("a track"))
+      .collect();
+    // An end may be refused: an Opus stream short of its pre-skip.
+    let Ok((sink, report)) = writer.finish() else {
+      continue;
+    };
+    std::fs::write(&path, sink.into_inner()).expect("the file");
+    let Some(read) = tools.avformat_packets(&path) else {
+      return;
+    };
+    assert_eq!(
+      (read.refused, read.streams.len()),
+      (None, drawn.len()),
+      "case {case}"
+    );
+    files += 1;
+    for (track, (drawn, stream)) in drawn.iter().zip(streams).enumerate() {
+      let read = &read.streams[stream].packets;
+      assert_eq!(read.len(), drawn.taken.len(), "case {case}, track {track}");
+      let says = |entry| report.uncarried().contains(&entry);
+      let one = says(Uncarried::VorbisOnePacket { track });
+      let first = one || says(Uncarried::VorbisFirstDuration { track });
+      let last = says(Uncarried::CutToNoSample { track });
+      let durations = says(Uncarried::FrameDurations { track });
+      let invisible = says(Uncarried::InvisibleFrameTimes { track });
+      for (nth, (read, packet)) in read.iter().zip(&drawn.taken).enumerate() {
+        let hidden = invisible && hides(&packet.data);
+        let named = first && nth == 0 || hidden;
+        let mut expected = AvPacket {
+          pts: packet.pts,
+          duration: packet.duration as i64,
+          key: packet.key,
+          size: packet.data.len(),
+          checksum: support::checksum(&packet.data),
+        };
+        if named {
+          expected.pts = read.pts;
+        }
+        if named || durations || last && nth + 1 == drawn.taken.len() {
+          expected.duration = read.duration;
+        }
+        assert_eq!(
+          *read,
+          expected,
+          "case {case}, track {track}, packet {nth} of {}: {:?}",
+          drawn.taken.len(),
+          report.uncarried()
+        );
+      }
+      packets += read.len();
+    }
+  }
+  assert!(
+    files * 10 > cases * 9 && packets as u64 > files * 10 && refused > files,
+    "{files} files of {packets} packets, {refused} refused"
+  );
+}
+
+/// Names of fields FFmpeg's reader gives another, or takes for another
+/// thing, names a letter off them, and others.
+const NAMES: [&str; 40] = [
+  "TITLE",
+  "Artist",
+  "ALBUMARTIST",
+  "album_artist",
+  "TRACKNUMBER",
+  "track",
+  "DISCNUMBER",
+  "disc",
+  "DISCSUBTITLE",
+  "disc_subtitle",
+  "DESCRIPTION",
+  "comment",
+  "ENCODER",
+  "LANGUAGE",
+  "DATE",
+  "creation_time",
+  "COVERART",
+  "COVERARTMIME",
+  "METADATA_BLOCK_PICTUR",
+  "METADATA_BLOCK_PICTURES",
+  "CHAPTER",
+  "CHAPTER0",
+  "CHAPTER001",
+  "CHAPTER01NAME",
+  "CHAPTER001NAME",
+  "CHAPTER0010",
+  "CHAPTER001URL",
+  "chapter 1",
+  "R128_TRACK_GAIN",
+  "REPLAYGAIN_TRACK_GAIN",
+  "WAVEFORMATEXTENSIBLE_CHANNEL_MASK",
+  "title-eng",
+  "rotate",
+  "duration",
+  "filename",
+  " ",
+  "a b",
+  "a:b",
+  "%s",
+  "}",
+];
+
+/// Values a reader may cut, join, or read a time in, and others.
+const VALUES: [&str; 24] = [
+  "",
+  "a",
+  "b",
+  "a;b",
+  ";",
+  "cut\0here",
+  "\0",
+  "a=b",
+  "=",
+  " a ",
+  "a\nb",
+  "\r\n",
+  "\t",
+  "鳥 — é",
+  "\u{FEFF}x",
+  "\u{1}",
+  "\u{10FFFF}",
+  "00:00:05.000",
+  "0:0:0.0",
+  "99:59:59.999 x",
+  "-6.5 dB",
+  "AAAA",
+  r"a\;b",
+  "'q'",
+];
+
+/// The strings a comment is drawn with: its vendor string, its fields, its
+/// chapters, each a number, a start and a title, and its pictures, each a
+/// type, a description and an image.
+struct DrawnComment {
+  vendor: String,
+  fields: Vec<(String, String)>,
+  chapters: Vec<(u16, u64, Option<String>)>,
+  pictures: Vec<(u32, String, usize)>,
+}
+
+impl DrawnComment {
+  fn draw(draws: &mut Draws, images: usize) -> Self {
+    let value = |draws: &mut Draws| match draws.below(8) {
+      0 => (0..draws.below(12))
+        .filter_map(|_| char::from_u32(draws.below(0x3400) as u32))
+        .collect(),
+      1 if draws.once_in(20) => "x".repeat(70_000),
+      _ => draws.of(&VALUES).to_owned(),
+    };
+    let fields = (0..draws.below(7))
+      .map(|_| {
+        let name: &str = draws.of(&NAMES);
+        let name = match draws.below(6) {
+          0 => name.to_lowercase(),
+          1 => name.to_uppercase(),
+          2 => (0..draws.below(9))
+            .map(|_| char::from(0x20 + draws.below(0x5F) as u8))
+            .collect(),
+          _ => name.to_owned(),
+        };
+        (name, value(draws))
+      })
+      .collect();
+    let (mut number, mut start) = (draws.below(3) as u16, 0);
+    let chapters = (0..draws.below(4))
+      .map(|_| {
+        let title = (!draws.once_in(3)).then(|| value(draws));
+        let chapter = (number, start, title);
+        number += draws.of(&[1, 1, 1, 2, 30, 900]);
+        start += draws.of(&[0, 1, 999, 1000, 60_000, 3_600_000, 350_000_000]);
+        chapter
+      })
+      .collect();
+    let pictures = (0..draws.below(4))
+      .map(|_| {
+        let image = draws.below(images as u64) as usize;
+        (draws.below(22) as u32, value(draws), image)
+      })
+      .collect();
+    Self {
+      vendor: value(draws),
+      fields,
+      chapters,
+      pictures,
+    }
+  }
+}
+
+/// The tags libavformat hands over of `fields` as their `losses` have it:
+/// one of an empty value is none, one of a NUL ends there, one of another
+/// name has that name, two of the same name in any case are one, their
+/// values joined, and two of one name and value are one.
+fn tags_told(
+  fields: &[(&str, &str)],
+  losses: &[(CommentAt, CommentLoss)],
+) -> Vec<(String, String)> {
+  let mut tags: Vec<(String, (String, String))> = Vec::new();
+  for (nth, &(name, value)) in fields.iter().enumerate() {
+    let told = |loss: &dyn Fn(&CommentLoss) -> bool| {
+      let of = losses.iter().filter(|(at, _)| *at == CommentAt::Field(nth));
+      of.map(|(_, told)| *told).find(|told| loss(told))
+    };
+    if told(&|loss| *loss == CommentLoss::Empty).is_some() {
+      continue;
+    }
+    let value = match told(&|loss| *loss == CommentLoss::Nul) {
+      Some(_) => value.split('\0').next().expect("a first"),
+      None => value,
+    };
+    let handed = match told(&|loss| matches!(loss, CommentLoss::Renamed { .. })) {
+      Some(CommentLoss::Renamed { name }) => name,
+      _ => name,
+    };
+    let merged = told(&|loss| matches!(loss, CommentLoss::Merged { .. })).is_some();
+    let raw = name.to_ascii_lowercase();
+    match tags.iter_mut().find(|(of, _)| merged && *of == raw) {
+      Some((_, (name, values))) => {
+        *name = handed.to_owned();
+        values.push(';');
+        values.push_str(value);
+      }
+      None => tags.push((raw, (handed.to_owned(), value.to_owned()))),
+    }
+  }
+  let mut tags: Vec<_> = tags.into_iter().map(|(_, tag)| tag).collect();
+  tags.sort();
+  tags.dedup();
+  tags
+}
+
+/// **Whatever a comment states is handed back, refused, or reported by
+/// name**: files of one or two of five encoders' tracks, each with a
+/// comment of a vendor string, fields, chapters and pictures drawn from
+/// names and values FFmpeg's reader changes, ones near them, and any
+/// characters. Of a table taken, libavformat hands over every tag of every
+/// track as written but where the report names the field ([`tags_told`]),
+/// every chapter, and every picture's bytes, size, description and type;
+/// opusfile, libvorbisfile and libFLAC hand over the vendor string, every
+/// field and chapter whole and in order, and opusfile every picture.
+///
+/// `OGGOAT_CASES` draws more than the three hundred here.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn whatever_a_comment_states_is_handed_back_refused_or_reported() {
+  let law = "whatever_a_comment_states_is_handed_back_refused_or_reported";
+  let Some(tools) = tools(law) else { return };
+  let encoders = [
+    "libopus",
+    "libvorbis",
+    "flac",
+    "libtheora",
+    "libvpx",
+    "mjpeg",
+  ];
+  if !tools.encodes(law, &encoders) {
+    return;
+  }
+  let dir = tempfile::tempdir().expect("a directory");
+  let path = dir.path().join("comment.ogg");
+  let encoded = encoders[..5].iter().map(|encoder| {
+    if encoder.starts_with("lib") && encoder.ends_with(['a', 'x']) {
+      tools.encode(
+        &["testsrc2=size=160x120:rate=25:duration=0.2"],
+        &["-c:v", encoder],
+      )
+    } else {
+      tools.encode(&["sine=duration=0.2:sample_rate=48000"], &["-c:a", encoder])
+    }
+  });
+  let encoded: Vec<Encoded> = encoded.collect();
+  let images = [
+    (png(32, 32), (32, 32)),
+    (png(5, 7), (5, 7)),
+    (image(&tools, "mjpeg"), (16, 8)),
+  ];
+  let cases = std::env::var("OGGOAT_CASES").map_or(300, |cases| cases.parse().expect("a count"));
+  let (mut files, mut told) = (0, 0);
+  for case in 0..cases {
+    let mut draws = Draws(u64::wrapping_mul(case, 0x9E37_79B9_7F4A_7C15) | 1);
+    let drawn: Vec<(usize, DrawnComment)> = (0..1 + draws.below(2))
+      .map(|_| {
+        (
+          draws.below(5) as usize,
+          DrawnComment::draw(&mut draws, images.len()),
+        )
+      })
+      .collect();
+    // A type past the last, and an icon of another size, are no picture.
+    let made: Vec<Vec<(Picture<'_>, &(u32, String, usize))>> = drawn
+      .iter()
+      .map(|(_, comment)| {
+        let pictures = comment.pictures.iter();
+        pictures
+          .filter_map(|picture| {
+            let image = &images[picture.2].0;
+            let made = Picture::from_image(picture.0, &picture.1, image).ok()?;
+            Some((made, picture))
+          })
+          .collect()
+      })
+      .collect();
+    let pictures: Vec<Vec<Picture<'_>>> = made
+      .iter()
+      .map(|made| made.iter().map(|(picture, _)| *picture).collect())
+      .collect();
+    let fields: Vec<Vec<(&str, &str)>> = drawn
+      .iter()
+      .map(|(_, comment)| {
+        let fields = comment.fields.iter();
+        fields
+          .map(|(name, value)| (name.as_str(), value.as_str()))
+          .collect()
+      })
+      .collect();
+    let chapters: Vec<Vec<Chapter<'_>>> = drawn
+      .iter()
+      .map(|(_, comment)| {
+        let chapters = comment.chapters.iter();
+        chapters
+          .map(|(number, start, title)| match title {
+            Some(title) => Chapter::new(*number, *start).with_title(title),
+            None => Chapter::new(*number, *start),
+          })
+          .collect()
+      })
+      .collect();
+    let tracks: Vec<Track<'_>> = drawn
+      .iter()
+      .enumerate()
+      .map(|(track, (of, comment))| {
+        let comment = Comment::new()
+          .with_vendor(&comment.vendor)
+          .with_fields(&fields[track])
+          .with_chapters(&chapters[track])
+          .with_pictures(&pictures[track]);
+        let codec = codec(&encoded[*of].streams[0]);
+        Track::new(Serial::new(serial(track)), codec).with_comment(comment)
+      })
+      .collect();
+    let Ok(mut writer) = Writer::open(Vec::new(), &tracks, Options::default()) else {
+      continue;
+    };
+    for (track, (of, _)) in drawn.iter().enumerate() {
+      for packet in packets_of(&encoded[*of], 0) {
+        let packet = Packet::new(&packet.data, packet.pts, packet.duration);
+        writer.write(track, packet).expect("an encoder's packet");
+      }
+    }
+    let streams: Vec<usize> = (0..drawn.len())
+      .map(|track| writer.muxer().reader_index(track).expect("a track"))
+      .collect();
+    let (bytes, report) = writer.finish().expect("an end");
+    std::fs::write(&path, bytes).expect("the file");
+    files += 1;
+    let losses: Vec<_> = (0..drawn.len())
+      .map(|track| field_losses(&report, track))
+      .collect();
+    told += losses.iter().map(Vec::len).sum::<usize>();
+
+    let Some(read) = tools.avformat(&path) else {
+      return;
+    };
+    let attached: usize = made.iter().map(Vec::len).sum();
+    let count = drawn.len() + attached;
+    assert_eq!(
+      (read.refused, read.streams.len()),
+      (None, count),
+      "case {case}"
+    );
+    let mut attached = read.streams[drawn.len()..].iter();
+    let mut table = BTreeMap::new();
+    // The tracks in the order of their streams, and so of their pictures.
+    let order = (0..drawn.len()).map(|stream| streams.iter().position(|&of| of == stream));
+    for track in order.map(|track| track.expect("a track")) {
+      let mut tags = read.streams[streams[track]].tags.clone();
+      tags.sort();
+      assert_eq!(
+        tags,
+        tags_told(&fields[track], &losses[track]),
+        "case {case}, track {track}"
+      );
+      for (_, (_, description, image)) in &made[track] {
+        let picture = attached.next().expect("a picture");
+        let (data, size) = &images[*image];
+        assert_eq!(picture.picture.as_ref(), Some(data), "case {case}");
+        assert_eq!((picture.width, picture.height), *size, "case {case}");
+        assert_eq!(
+          picture.tag("title").unwrap_or_default(),
+          description,
+          "case {case}"
+        );
+      }
+      for (nth, chapter) in chapters[track].iter().enumerate() {
+        let lost = |loss| losses[track].contains(&(CommentAt::Chapter(nth), loss));
+        let title = chapter.title().filter(|_| !lost(CommentLoss::Empty));
+        let title = title.map(|title| match lost(CommentLoss::Nul) {
+          true => title.split('\0').next().expect("a first").to_owned(),
+          false => title.to_owned(),
+        });
+        let start = chapter.start_ms() as i64;
+        table.insert(i64::from(chapter.number()), (start, title));
+      }
+    }
+    let mut handed = read.chapters_ms();
+    handed.sort();
+    let table: Vec<_> = table
+      .into_iter()
+      .map(|(number, (start, title))| (number, start, title))
+      .collect();
+    assert_eq!(handed, table, "case {case}");
+
+    for (track, (of, comment)) in drawn.iter().enumerate() {
+      // opusfile and libvorbisfile open the first stream of their codec.
+      let first = drawn.iter().position(|(other, _)| other == of) == Some(track);
+      let library = match of {
+        0 if first => tools.opusfile_comment(&path),
+        1 if first => tools.vorbisfile_comment(&path),
+        2 => tools.flac_comment(&path, serial(track)),
+        _ => None,
+      };
+      let Some(read) = library else { continue };
+      let mut read = read.expect("the library opens the file");
+      assert_eq!(
+        String::from_utf8(read.vendor).as_ref(),
+        Ok(&comment.vendor),
+        "case {case}"
+      );
+      let count = fields[track].len();
+      let pictures = match of {
+        0 => read.pictures.len(),
+        _ => {
+          let after = read.fields[count..].iter();
+          let pictures = after
+            .take_while(|field| field.starts_with(b"METADATA_BLOCK_PICTURE="))
+            .count();
+          read.fields.drain(count..count + pictures);
+          pictures
+        }
+      };
+      assert_eq!(pictures, made[track].len(), "case {case}");
+      for (read, (_, (kind, description, image))) in read.pictures.iter().zip(&made[track]) {
+        let OpusPicture::Read {
+          kind: read_kind,
+          description: read_description,
+          data,
+          ..
+        } = read
+        else {
+          panic!("case {case}: {read:?}");
+        };
+        assert_eq!(*read_kind, i64::from(*kind), "case {case}");
+        assert_eq!(read_description, description.as_bytes(), "case {case}");
+        assert_eq!(*data, images[*image].0, "case {case}");
+      }
+      let mut written: Vec<String> = fields[track]
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+      for chapter in &chapters[track] {
+        let (number, ms) = (chapter.number(), chapter.start_ms());
+        let (hours, minutes) = (ms / 3_600_000, ms / 60_000 % 60);
+        let (seconds, ms) = (ms / 1000 % 60, ms % 1000);
+        written.push(format!(
+          "CHAPTER{number:03}={hours:02}:{minutes:02}:{seconds:02}.{ms:03}"
+        ));
+        let title = chapter.title();
+        written.extend(title.map(|title| format!("CHAPTER{number:03}NAME={title}")));
+      }
+      let read: Vec<_> = read
+        .fields
+        .into_iter()
+        .map(|field| String::from_utf8(field).expect("text"))
+        .collect();
+      assert_eq!(read, written, "case {case}");
+    }
+  }
+  assert!(
+    files * 2 > cases && told as u64 > files,
+    "{files} files, {told} reported"
+  );
+}
