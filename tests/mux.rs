@@ -1875,7 +1875,7 @@ fn two_blocks() -> [flac::StreamInfo; 2] {
 #[cfg(feature = "std")]
 #[cfg_attr(miri, ignore = "writes files")]
 fn a_writer_over_a_file_writes_the_patches_where_its_stream_began() {
-  use std::io::{Read, Seek, SeekFrom, Write};
+  use std::io::{Seek, SeekFrom};
 
   use support::sink::Faulty;
   let [handed, info] = two_blocks();
@@ -1910,6 +1910,7 @@ fn a_writer_over_a_file_writes_the_patches_where_its_stream_began() {
     // hole: on Unix, where a file system that holds it takes a few pages.
     #[cfg(unix)]
     {
+      use std::io::{Read, Write};
       let mut file = tempfile::tempfile().expect("a file");
       file.write_all(&[0xEE; 200]).expect("the low bytes");
       file.seek(SeekFrom::Start(far)).expect("a seek");
