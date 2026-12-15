@@ -6924,14 +6924,16 @@ const VALUES: [&str; 24] = [
   "'q'",
 ];
 
+/// A picture drawn: its type, its description, and its image's place.
+type DrawnPicture = (u32, String, usize);
+
 /// The strings a comment is drawn with: its vendor string, its fields, its
-/// chapters, each a number, a start and a title, and its pictures, each a
-/// type, a description and an image.
+/// chapters, each a number, a start and a title, and its pictures.
 struct DrawnComment {
   vendor: String,
   fields: Vec<(String, String)>,
   chapters: Vec<(u16, u64, Option<String>)>,
-  pictures: Vec<(u32, String, usize)>,
+  pictures: Vec<DrawnPicture>,
 }
 
 impl DrawnComment {
@@ -7082,7 +7084,7 @@ fn whatever_a_comment_states_is_handed_back_refused_or_reported() {
       })
       .collect();
     // A type past the last, and an icon of another size, are no picture.
-    let made: Vec<Vec<(Picture<'_>, &(u32, String, usize))>> = drawn
+    let made: Vec<Vec<(Picture<'_>, &DrawnPicture)>> = drawn
       .iter()
       .map(|(_, comment)| {
         let pictures = comment.pictures.iter();
