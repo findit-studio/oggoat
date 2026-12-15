@@ -65,9 +65,9 @@
 //! to the frame shown before it and to nothing an invisible frame said.
 //!
 //! What the field cannot state is refused by name: a packet that is no
-//! frame ([`PacketRefusal::Vp8NotAFrame`]), a stream that opens on a frame that is
-//! not a key frame ([`PacketRefusal::StartsOnInterFrame`]), a frame past
-//! the 32 bits the frames are counted in
+//! frame ([`PacketRefusal::Vp8NotAFrame`]), a stream that opens on a frame
+//! that is not a key frame ([`PacketRefusal::StartsOnInterFrame`]), a
+//! frame past the 32 bits the frames are counted in
 //! ([`PacketRefusal::Vp8FrameCount`]) or the 27 the distance is
 //! ([`PacketRefusal::KeyFrameDistance`]).
 //!
@@ -114,13 +114,14 @@
 //! invisible frames or more has the third and those after it read at its
 //! own time, past the gap (both [`PacketRefusal::Vp8GapAfterRun`]): a
 //! frame shown at the tick after the last shown, and one a tick later,
-//! take the gap. And a
-//! track that ends on a run's second frame or later ends its last page of
-//! frames on it: the run from its second frame leaves on a page of its
+//! take the gap.
+//!
+//! A track that ends on a run's second frame or later ends its last page
+//! of frames on it: the run from its second frame leaves on a page of its
 //! own, so that no frame shown is read late. The reader reads the first
 //! frame of that page where the frame shown before the run ends, or where
 //! that is zero a tick late, and every one after it a tick late, which is
-//! reported
+//! reported where it is not what was offered
 //! ([`Uncarried::InvisibleFrameTimes`](crate::mux::Uncarried::InvisibleFrameTimes)).
 //!
 //! One more frame cannot be read at its time: a frame shown after a gap,

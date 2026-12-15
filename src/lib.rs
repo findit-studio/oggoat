@@ -107,18 +107,24 @@
 //!   duration the caller states is held to them; a packet that states
 //!   none ([`mapping::Packet::without_duration`]) lasts what it holds
 //!   ([`mapping`]).
-//! - **Refusals by name.** What a stream cannot state — times that
-//!   disagree with a packet's samples, a gap in a sound stream's times,
-//!   an Opus stream shorter than its pre-skip, a video stream that opens
-//!   on a frame that is not a key frame — is refused before anything is
-//!   changed, by a variant that names it, and the same packet,
-//!   corrected, is taken.
-//! - **Nothing left out in silence.** What a muxer was handed and its
-//!   pages do not hold is in its report ([`mux::Muxer::report`],
+//! - **What is taken reads back as it was stated.** What FFmpeg 9.0's
+//!   libavformat, opusfile, libvorbisfile and libFLAC hand an
+//!   application of a file is what the caller stated: a header's fields,
+//!   every packet's bytes, time, duration and key flag, the samples, the
+//!   tags, the chapters and the pictures. What one of them would hand
+//!   back otherwise is refused or reported, by name.
+//! - **Refusals by name.** What a stream cannot state, or a reader would
+//!   misread — times that disagree with a packet's samples, a gap in a
+//!   sound stream's times, a tag a reader takes for a chapter, a video
+//!   stream that opens on a frame that is not a key frame — is refused
+//!   before anything is changed, by a variant that names it, and the same
+//!   packet, corrected, is taken.
+//! - **Nothing left out in silence.** What is taken, and a reader hands
+//!   back otherwise, is in a muxer's report ([`mux::Muxer::report`],
 //!   [`mux::Uncarried`]).
 //! - **The sink is the caller's.** [`io::Writer`] hands its sink back
-//!   whatever happens, with the report at a good end and at a bad one
-//!   ([`io::OpenError`], [`io::FinishError`]).
+//!   whatever happens ([`io::OpenError`], [`io::FinishError`]). An error
+//!   from [`io::Writer::finish`] means the stream is not delivered.
 //!
 //! # What the caller owes it
 //!
@@ -133,14 +139,16 @@
 //!   are written in the order of the table a muxer is opened with, which
 //!   is not reordered: a caller that muxes video with sound puts the
 //!   video track first ([`mux::Muxer::open`]).
+//! - **A sink nothing else moves**, from [`io::Writer::open_seekable`] to
+//!   the end of [`io::Writer::finish`].
 //!
 //! # Features
 //!
 //! - `std` (default): [`io`], and the detection at run time of the
 //!   processor's carry-less multiply.
 //! - `alloc`: [`mux`]. Without it the crate is `no_std` and allocates
-//!   nothing: [`crc`], [`page`], [`comment`] and [`mapping`] over buffers
-//!   the caller gives.
+//!   nothing: [`crc`], [`page`], [`comment`], [`picture`] and [`mapping`]
+//!   over buffers the caller gives.
 //!
 //! # Unsafe code
 //!

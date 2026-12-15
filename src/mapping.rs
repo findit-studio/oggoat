@@ -638,11 +638,12 @@ pub enum PacketRefusal {
   /// sample rate, a channel assignment and a bit depth that are not
   /// reserved, its coded number, the header's own checksum, and behind it
   /// a subframe of a type that is not reserved (RFC 9639, sections 9.1 and
-  /// 9.2.1): each packet after the headers is one frame (section 10.1). The packet of no bytes FFmpeg's encoder ends with, which
-  /// carries its last STREAMINFO beside it, is refused so: a stream that
-  /// is not seekable has no place to put it. So is a frame whose number is
-  /// coded in seven bytes, a sample's past 31 bits. FFmpeg's reader reads
-  /// no header of either, and so no duration (`frame_header_is_valid`,
+  /// 9.2.1): each packet after the headers is one frame (section 10.1).
+  /// The packet of no bytes FFmpeg's encoder ends with, which carries its
+  /// last STREAMINFO beside it, is refused so: a stream that is not
+  /// seekable has no place to put it. So is a frame whose number is coded
+  /// in seven bytes, a sample's past 31 bits. FFmpeg's reader reads no
+  /// header of either, and so no duration (`frame_header_is_valid`,
   /// `libavcodec/flac_parser.c` in FFmpeg 9.0.1).
   #[error("the FLAC packet does not open with a frame's header every reader takes")]
   FlacNotAFrame,
