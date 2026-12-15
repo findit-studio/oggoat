@@ -11,8 +11,13 @@
  *   vendor <string>
  *   field <string>
  *
+ * With `samples` after the file, prints instead the samples decoded, and
+ * a sum of every one of them, each channel's in turn (FNV-1a of their 32
+ * bits each), by which the sound of two files is told to be the same.
+ *
  * The reader laws run it (`tests/support/cli.rs`); `ci/readers.sh`
  * builds it. */
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <vorbis/vorbisfile.h>
@@ -25,9 +30,16 @@ static void line(const char *name, const char *string, size_t length) {
   putchar('\n');
 }
 
+static uint64_t summed(uint64_t sum, float sample) {
+  uint32_t bits;
+  memcpy(&bits, &sample, sizeof bits);
+  return (sum ^ bits) * 0x100000001B3u;
+}
+
 int main(int argc, char **argv) {
-  if (argc != 2 && !(argc == 3 && strcmp(argv[2], "comment") == 0)) {
-    fprintf(stderr, "usage: %s <file> [comment]\n", argv[0]);
+  int samples = argc == 3 && strcmp(argv[2], "samples") == 0;
+  if (argc != 2 && !samples && !(argc == 3 && strcmp(argv[2], "comment") == 0)) {
+    fprintf(stderr, "usage: %s <file> [comment | samples]\n", argv[0]);
     return 2;
   }
   OggVorbis_File file;
@@ -36,7 +48,7 @@ int main(int argc, char **argv) {
     printf("refused %d\n", error);
     return 0;
   }
-  if (argc == 3) {
+  if (argc == 3 && !samples) {
     const vorbis_comment *comment = ov_comment(&file, -1);
     line("vendor", comment->vendor, strlen(comment->vendor));
     for (int nth = 0; nth < comment->comments; nth++) {
@@ -46,13 +58,16 @@ int main(int argc, char **argv) {
     return 0;
   }
   vorbis_info *info = ov_info(&file, -1);
-  printf("channels %d\n", info->channels);
-  printf("rate %ld\n", info->rate);
-  printf("bitrate_upper %ld\n", info->bitrate_upper);
-  printf("bitrate_nominal %ld\n", info->bitrate_nominal);
-  printf("bitrate_lower %ld\n", info->bitrate_lower);
-  printf("pcm_total %lld\n", (long long)ov_pcm_total(&file, -1));
+  if (!samples) {
+    printf("channels %d\n", info->channels);
+    printf("rate %ld\n", info->rate);
+    printf("bitrate_upper %ld\n", info->bitrate_upper);
+    printf("bitrate_nominal %ld\n", info->bitrate_nominal);
+    printf("bitrate_lower %ld\n", info->bitrate_lower);
+    printf("pcm_total %lld\n", (long long)ov_pcm_total(&file, -1));
+  }
   long long decoded = 0;
+  uint64_t sum = 0xCBF29CE484222325u;
   int holes = 0;
   long read;
   for (;;) {
@@ -67,8 +82,16 @@ int main(int argc, char **argv) {
       break;
     }
     decoded += read;
+    for (long at = 0; samples && at < read; at++) {
+      for (int channel = 0; channel < info->channels; channel++) {
+        sum = summed(sum, pcm[channel][at]);
+      }
+    }
   }
   printf("decoded %lld\n", decoded);
+  if (samples) {
+    printf("sum %lld\n", (long long)(sum >> 1));
+  }
   printf("holes %d\n", holes);
   printf("error %ld\n", read < 0 ? read : 0);
   ov_clear(&file);

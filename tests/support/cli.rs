@@ -234,6 +234,17 @@ pub fn skip(law: &str, reason: &str) {
   println!("skipped: {law}: {reason}");
 }
 
+/// The `name value` lines a library's reader prints.
+fn values(output: &str) -> LibraryRead {
+  output
+    .lines()
+    .map(|line| {
+      let (name, value) = line.split_once(' ').expect("a name and a value");
+      (name.to_owned(), value.parse().expect("a number"))
+    })
+    .collect()
+}
+
 /// The major version of FFmpeg the laws are held to: the one whose Ogg
 /// writer and demuxer they were written beside, and the one CI pins
 /// (`ci/ffmpeg.sh`). Another's demuxer may read the same pages another
@@ -351,26 +362,8 @@ impl Tools {
 
     let probed = self.probe(&dir.path().join("packets.nut"));
     let times = std::fs::read_to_string(dir.path().join("packets.crc")).expect("the framecrc");
-    let mut streams: Vec<EncodedStream> = probed
-      .streams()
-      .iter()
-      .map(|stream| EncodedStream {
-        codec: stream["codec_name"].as_str().expect("a codec").to_owned(),
-        extradata: stream.get("extradata").map_or_else(Vec::new, hexdump),
-        time_base: (0, 0),
-        sample_rate: number(stream.get("sample_rate")).map(|rate| rate as u32),
-        channels: number(stream.get("channels")).map(|channels| channels as u8),
-        width: number(stream.get("width")).map(|width| width as u16),
-        height: number(stream.get("height")).map(|height| height as u16),
-        aspect: stream
-          .get("sample_aspect_ratio")
-          .and_then(Value::as_str)
-          .and_then(|ratio| ratio.split_once(':'))
-          .and_then(|(numerator, denominator)| {
-            Some((numerator.parse().ok()?, denominator.parse().ok()?))
-          }),
-      })
-      .collect();
+    // Their clocks are the encoder's, below, and not NUT's.
+    let mut streams: Vec<EncodedStream> = probed.streams().iter().map(EncodedStream::of).collect();
     let mut stated = Vec::new();
     for line in times.lines() {
       if let Some(rest) = line.strip_prefix("#tb ") {
@@ -571,6 +564,56 @@ impl Tools {
     }
   }
 
+  /// FFmpeg's own file `path` of `inputs`, with `arguments`: the container
+  /// is the one the name ends in.
+  pub fn make(&self, inputs: &[&str], arguments: &[&str], path: &Path) {
+    let output = Command::new(&self.ffmpeg)
+      .args(["-v", "error", "-y"])
+      .args(inputs)
+      .args(arguments)
+      .arg(path)
+      .output()
+      .expect("ffmpeg runs");
+    assert!(
+      output.status.success(),
+      "ffmpeg could not make {}: {}",
+      path.display(),
+      String::from_utf8_lossy(&output.stderr)
+    );
+  }
+
+  /// Every sample of `path`'s first stream of sound, or every picture of
+  /// its first of video, as FFmpeg decodes it: 32 bits a sample, or each
+  /// picture once.
+  pub fn raw(&self, path: &Path, video: bool) -> Vec<u8> {
+    let arguments = if video {
+      [
+        "-map",
+        "0:v:0",
+        "-fps_mode",
+        "passthrough",
+        "-f",
+        "rawvideo",
+      ]
+    } else {
+      ["-map", "0:a:0", "-c:a", "pcm_f32le", "-f", "f32le"]
+    };
+    let output = Command::new(&self.ffmpeg)
+      .args(["-v", "error", "-i"])
+      .arg(path)
+      .args(arguments)
+      .arg("-")
+      .output()
+      .expect("ffmpeg runs");
+    assert!(
+      output.status.success(),
+      "ffmpeg could not decode {}: {}",
+      path.display(),
+      String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+  }
+
   /// What `ffprobe` reads of `path`: its streams, packets with their
   /// bytes, chapters and tags.
   pub fn probe(&self, path: &Path) -> Probed {
@@ -637,6 +680,21 @@ impl Tools {
     self.library(self.opusfile.as_deref(), "OGGOAT_OPUSFILE", path)
   }
 
+  /// The samples opusfile decodes of `path` and a sum of every one of
+  /// them, or `None` as [`Self::opusfile`].
+  pub fn opusfile_samples(&self, path: &Path) -> Option<LibraryRead> {
+    let reader = self.opusfile.as_deref();
+    let output = self.run(reader, "OGGOAT_OPUSFILE", path, &["samples"])?;
+    Some(values(&output))
+  }
+
+  /// [`Self::opusfile_samples`] of libvorbisfile.
+  pub fn vorbisfile_samples(&self, path: &Path) -> Option<LibraryRead> {
+    let reader = self.vorbisfile.as_deref();
+    let output = self.run(reader, "OGGOAT_VORBISFILE", path, &["samples"])?;
+    Some(values(&output))
+  }
+
   /// What opusfile hands an application of the comment of `path`'s first
   /// Opus stream — or the error it refused the file with — or `None`, the
   /// reading skipped, where `OGGOAT_OPUSFILE` names no reader.
@@ -675,15 +733,41 @@ impl Tools {
   pub fn flac(&self, path: &Path, serial: u32) -> Option<LibraryRead> {
     let serial = serial.to_string();
     let output = self.run(self.flac.as_deref(), "OGGOAT_FLAC", path, &[&serial])?;
-    Some(
-      output
-        .lines()
-        .map(|line| {
-          let (name, value) = line.split_once(' ').expect("a name and a value");
-          (name.to_owned(), value.parse().expect("a number"))
-        })
-        .collect(),
-    )
+    Some(values(&output))
+  }
+
+  /// What libFLAC's seeks come to in the FLAC stream of serial number
+  /// `serial` in `path` (`FLAC__stream_decoder_seek_absolute`), each of
+  /// `samples` sought by a decoder opened afresh: the samples the stream
+  /// plays from its start, and for each sample sought whether it returned
+  /// the ones played from there, or `None` where it failed. `None`
+  /// altogether, the reading skipped, where `OGGOAT_FLAC` names no reader.
+  pub fn flac_seeks(
+    &self,
+    path: &Path,
+    serial: u32,
+    samples: &[i64],
+  ) -> Option<(i64, Vec<Option<bool>>)> {
+    let mut arguments = vec![serial.to_string(), "seeks".to_owned()];
+    arguments.extend(samples.iter().map(i64::to_string));
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    let output = self.run(self.flac.as_deref(), "OGGOAT_FLAC", path, &arguments)?;
+    let mut lines = output.lines().map(|line| {
+      let (name, value) = line.split_once(' ').expect("a name and a value");
+      (name, value.parse::<i64>().expect("a number"))
+    });
+    let (name, decoded) = lines.next().expect("the samples decoded");
+    assert_eq!(name, "decoded");
+    let came: Vec<Option<bool>> = samples
+      .iter()
+      .zip(lines)
+      .map(|(sample, (sought, came))| {
+        assert_eq!(sought, sample.to_string());
+        (came >= 0).then_some(came == 1)
+      })
+      .collect();
+    assert_eq!(came.len(), samples.len(), "a line for each sample");
+    Some((decoded, came))
   }
 
   /// What libavformat hands an application of `path`, or `None`, the
@@ -762,15 +846,7 @@ impl Tools {
 
   fn library(&self, program: Option<&Path>, variable: &str, path: &Path) -> Option<LibraryRead> {
     let output = self.run(program, variable, path, &[])?;
-    Some(
-      output
-        .lines()
-        .map(|line| {
-          let (name, value) = line.split_once(' ').expect("a name and a value");
-          (name.to_owned(), value.parse().expect("a number"))
-        })
-        .collect(),
-    )
+    Some(values(&output))
   }
 
   /// What the reader `program` prints of `path` — given `arguments` after
@@ -875,6 +951,26 @@ pub struct EncodedStream {
   pub aspect: Option<(u32, u32)>,
 }
 
+impl EncodedStream {
+  /// The stream `ffprobe` read, its clock the one libavformat reads it in.
+  fn of(stream: &Value) -> Self {
+    let pair = |name: &str, between: char| {
+      let (first, second) = stream.get(name)?.as_str()?.split_once(between)?;
+      Some((first.parse().ok()?, second.parse().ok()?))
+    };
+    Self {
+      codec: stream["codec_name"].as_str().expect("a codec").to_owned(),
+      extradata: stream.get("extradata").map_or_else(Vec::new, hexdump),
+      time_base: pair("time_base", '/').expect("a time base"),
+      sample_rate: number(stream.get("sample_rate")).map(|rate| rate as u32),
+      channels: number(stream.get("channels")).map(|channels| channels as u8),
+      width: number(stream.get("width")).map(|width| width as u16),
+      height: number(stream.get("height")).map(|height| height as u16),
+      aspect: pair("sample_aspect_ratio", ':'),
+    }
+  }
+}
+
 /// A packet of an encoder run.
 #[derive(Debug, Clone)]
 pub struct EncodedPacket {
@@ -893,6 +989,35 @@ pub struct ProbedPacket {
   pub duration: Option<i64>,
   pub key: bool,
   pub data: Vec<u8>,
+}
+
+/// A stream of a file as libavformat hands it over, with what a caller
+/// that copies it is told beside its packets.
+pub struct Demuxed {
+  pub stream: EncodedStream,
+  /// The frames a second, of video.
+  pub frame_rate: Option<(u32, u32)>,
+  /// The samples at its start the container says are not sound
+  /// (`AVCodecParameters.initial_padding`).
+  pub padding: i64,
+  pub packets: Vec<DemuxedPacket>,
+}
+
+/// A packet of a [`Demuxed`] stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DemuxedPacket {
+  /// Its presentation time, or `None` of none.
+  pub pts: Option<i64>,
+  /// Its duration, as `AVPacket` holds it: 0 of one not known.
+  pub duration: i64,
+  pub key: bool,
+  pub data: Vec<u8>,
+  /// Where it lies in the file (`AVPacket.pos`): of Ogg, where its page
+  /// does.
+  pub position: Option<i64>,
+  /// The samples at its end the container says to drop
+  /// (`AV_PKT_DATA_SKIP_SAMPLES`).
+  pub discard: i64,
 }
 
 /// What `ffprobe` read of a file.
@@ -926,6 +1051,43 @@ impl Probed {
         data: packet.get("data").map_or_else(Vec::new, hexdump),
       })
       .collect()
+  }
+
+  /// One stream, as libavformat hands it over.
+  pub fn demuxed(&self, stream: usize) -> Demuxed {
+    let read = &self.streams()[stream];
+    let rate = read["r_frame_rate"].as_str().and_then(|rate| {
+      let (frames, seconds) = rate.split_once('/')?;
+      Some((frames.parse().ok()?, seconds.parse().ok()?))
+    });
+    let packets = self.json["packets"].as_array().expect("packets");
+    let packets = packets
+      .iter()
+      .filter(|packet| number(packet.get("stream_index")) == Some(stream as i64))
+      .map(|packet| DemuxedPacket {
+        pts: number(packet.get("pts")),
+        duration: number(packet.get("duration")).unwrap_or(0),
+        key: packet["flags"]
+          .as_str()
+          .is_some_and(|flags| flags.starts_with('K')),
+        data: packet.get("data").map_or_else(Vec::new, hexdump),
+        position: number(packet.get("pos")),
+        discard: packet["side_data_list"]
+          .as_array()
+          .and_then(|list| {
+            list
+              .iter()
+              .find_map(|data| number(data.get("discard_padding")))
+          })
+          .unwrap_or(0),
+      })
+      .collect();
+    Demuxed {
+      stream: EncodedStream::of(read),
+      frame_rate: rate.filter(|&(_, seconds)| seconds != 0),
+      padding: number(read.get("initial_padding")).unwrap_or(0),
+      packets,
+    }
   }
 
   /// The packets of one stream.

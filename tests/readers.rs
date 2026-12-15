@@ -21,7 +21,7 @@
 //! | FFmpeg's demuxer and decoders (`ffprobe`, `framecrc`) | packets, times, durations and key frames; every frame decoded, beside FFmpeg's own file |
 //! | libavformat's API after `avformat_find_stream_info` (`ci/readers/avformat.c`) | byte for byte what an application is handed: the extradata, the size, the shape, the rate, the channels, the pre-skip, the clock, every packet's times and bytes, the tags, the pictures and the chapters |
 //! | opusfile and libvorbisfile | the file's first stream of their codec: its header, the samples it plays and decodes; its vendor string, its fields and, of opusfile, its pictures |
-//! | libFLAC 1.5.0 | every FLAC stream, by its serial number: its STREAMINFO, every sample decoded, the MD5 the block states checked; its vendor string and fields |
+//! | libFLAC 1.5.0 | every FLAC stream, by its serial number: its STREAMINFO, every sample decoded, the MD5 the block states checked, the samples a seek returns beside the ones played; its vendor string and fields |
 //! | symphonia | packets of Opus, Vorbis and FLAC, the samples spanned, and the last two decoded |
 //!
 //! `hold` holds an encoder's packets to all of them, and
@@ -42,7 +42,9 @@ use std::{collections::BTreeMap, io::Cursor, path::Path, time::Duration};
 use oggoat::{
   comment::{Chapter, Comment, CommentAt, CommentLoss, CommentRefusal},
   io::{WriteError, Writer},
-  mapping::{EndRefusal, HeaderRefusal, Packet, PacketRefusal, flac, opus, theora, vorbis, vp8},
+  mapping::{
+    EndRefusal, HeaderRefusal, Packet, PacketRefusal, Placed, flac, opus, theora, vorbis, vp8,
+  },
   mux::{Codec, MuxOpenError, MuxRefusal, MuxReport, Muxer, Options, Sink, Track, Uncarried},
   page::Serial,
   picture::Picture,
@@ -50,8 +52,8 @@ use oggoat::{
 use support::{
   RawStream,
   cli::{
-    AvPacket, AvRead, AvStream, Encoded, EncodedPacket, EncodedStream, LibraryComment, LibraryRead,
-    OpusPicture, ProbedPacket, Tools, tools,
+    AvPacket, AvRead, AvStream, Demuxed, DemuxedPacket, Encoded, EncodedPacket, EncodedStream,
+    LibraryComment, LibraryRead, OpusPicture, ProbedPacket, Tools, tools,
   },
   read_with_ogg_crate,
   synth::{self, base64, sized_block},
@@ -3690,11 +3692,124 @@ fn the_chapters_of_every_track_read_back_as_one_table_or_are_refused() {
   libraries_play(&tools, &path, &encoder_spans(&encoded), "one chapter twice");
 }
 
-/// An image of 16 by 8 pixels of FFmpeg's encoder `encoder`.
-fn image(tools: &Tools, encoder: &str) -> Vec<u8> {
+/// An image, and what its header states of it.
+struct ImageFile {
+  data: Vec<u8>,
+  mime: &'static str,
+  /// FFmpeg's name of its codec.
+  codec: &'static str,
+  /// Its width, its height, its depth and the colours of its palette.
+  size: [u32; 4],
+}
+
+/// An image of each kind this crate reads the size of: FFmpeg's JPEG,
+/// GIF, BMP and TIFF; two PNGs of [`png`]; and a WebP plain and extended
+/// ([`webps`]). Beside them images of 48 bits a pixel — FFmpeg's TIFF, and
+/// `tests/media/rgb48.png`, of the PNG encoder of an FFmpeg 9.0.2 that has
+/// zlib — and images of a palette, of each format that has one: FFmpeg's
+/// GIF, BMP and TIFF, and `tests/media/palette.png`, of the same PNG
+/// encoder, of 256 colours each; and `tests/media/palette.gif`, of macOS's
+/// `sips`, of eight. The size, the depth and the colours of each are stated
+/// here, and not read of the bytes.
+fn images(tools: &Tools) -> Vec<ImageFile> {
+  let [webp, extended] = webps();
+  let made = |encoder, pixels| image(tools, encoder, pixels);
+  [
+    (made("mjpeg", "yuvj420p"), "jpeg", "mjpeg", [16, 8, 24, 0]),
+    (made("gif", "pal8"), "gif", "gif", [16, 8, 24, 256]),
+    (made("bmp", "bgr24"), "bmp", "bmp", [16, 8, 24, 0]),
+    (made("tiff", "rgb24"), "tiff", "tiff", [16, 8, 24, 0]),
+    (png(32, 32), "png", "png", [32, 32, 32, 0]),
+    (png(300, 200), "png", "png", [300, 200, 32, 0]),
+    (webp, "webp", "webp", [16, 8, 24, 0]),
+    (extended, "webp", "webp", [16, 8, 24, 0]),
+    (made("tiff", "rgb48le"), "tiff", "tiff", [16, 8, 48, 0]),
+    (
+      include_bytes!("media/rgb48.png").to_vec(),
+      "png",
+      "png",
+      [16, 8, 48, 0],
+    ),
+    (made("bmp", "pal8"), "bmp", "bmp", [16, 8, 8, 256]),
+    (made("tiff", "pal8"), "tiff", "tiff", [16, 8, 8, 256]),
+    (
+      include_bytes!("media/palette.png").to_vec(),
+      "png",
+      "png",
+      [16, 8, 24, 256],
+    ),
+    (
+      include_bytes!("media/palette.gif").to_vec(),
+      "gif",
+      "gif",
+      [16, 8, 24, 8],
+    ),
+  ]
+  .map(|(data, kind, codec, size)| ImageFile {
+    data,
+    mime: match kind {
+      "jpeg" => "image/jpeg",
+      "gif" => "image/gif",
+      "bmp" => "image/bmp",
+      "tiff" => "image/tiff",
+      "png" => "image/png",
+      _ => "image/webp",
+    },
+    codec,
+    size,
+  })
+  .into()
+}
+
+/// Holds what opusfile hands an application of a picture to every field
+/// its block states, and to the format it finds the data to be of
+/// (`opus_picture_tag_parse`): the type, the MIME type, the description,
+/// the width, the height, the depth, the colours and the bytes.
+fn opusfile_hands_out(
+  read: &OpusPicture,
+  (kind, description): (u32, &str),
+  image: &ImageFile,
+  context: &str,
+) {
+  let OpusPicture::Read {
+    kind: read_kind,
+    mime,
+    description: read_description,
+    size,
+    format,
+    data,
+  } = read
+  else {
+    panic!("{context}: {read:?}");
+  };
+  let format_of = match image.mime {
+    "image/jpeg" => 1,
+    "image/png" => 2,
+    "image/gif" => 3,
+    _ => -1,
+  };
+  assert_eq!(
+    (*read_kind, mime.as_slice(), *size, *format),
+    (
+      i64::from(kind),
+      image.mime.as_bytes(),
+      image.size,
+      format_of
+    ),
+    "{context}: {}",
+    image.mime
+  );
+  assert_eq!(read_description, description.as_bytes(), "{context}");
+  assert!(*data == image.data, "{context}: {}", image.mime);
+}
+
+/// An image of 16 by 8 pixels of FFmpeg's encoder `encoder`, its pixels of
+/// the format `pixels`.
+fn image(tools: &Tools, encoder: &str, pixels: &str) -> Vec<u8> {
   let output = std::process::Command::new(&tools.ffmpeg)
-    .args(["-v", "error", "-f", "lavfi", "-i", "color=c=red:size=16x8"])
-    .args(["-frames:v", "1", "-c:v", encoder, "-f", "image2pipe", "-"])
+    .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=16x8"])
+    .args(["-frames:v", "1", "-pix_fmt", pixels, "-c:v", encoder])
+    .args(["-f", "image2pipe", "-"])
     .output()
     .expect("ffmpeg runs");
   assert!(
@@ -3775,17 +3890,18 @@ fn webps() -> [Vec<u8>; 2] {
   [riff(&[&IMAGE]), riff(&[canvas, &IMAGE, metadata])]
 }
 
-/// **A picture is handed back as its image states**: a JPEG, a GIF, a BMP
-/// and a TIFF of FFmpeg's, two PNGs, and a WebP plain and extended with
-/// metadata, each made a picture of its bytes ([`Picture::from_image`]),
-/// of a type and a description, on libopus's stream, libvorbis's and the
-/// FLAC encoder's. Nothing of it is reported, and:
+/// **A picture is handed back as its image states**: an image of each
+/// format this crate reads, and of 48 bits a pixel and of a palette where
+/// the format has them ([`images`]), each made a picture of its bytes
+/// ([`Picture::from_image`]), of a type and a description, on libopus's
+/// stream, libvorbis's and the FLAC encoder's. Nothing of it is reported,
+/// and:
 ///
 /// - libavformat, after `avformat_find_stream_info`, hands out each as an
 ///   attached picture: the codec of its image, its bytes, its type by
 ///   name, its description, and the width and height of its header;
 /// - opusfile hands out each one's type, MIME type, description, width,
-///   height, depth, colours and bytes;
+///   height, depth, colours and bytes ([`opusfile_hands_out`]);
 /// - libvorbisfile and libFLAC, which have no call for a picture of a
 ///   comment, hand out the field: the same block, in base64.
 ///
@@ -3793,7 +3909,9 @@ fn webps() -> [Vec<u8>; 2] {
 /// every reader hands out the ones its block states (REVIEW-FINAL-3,
 /// 111); and a block of the caller's own, whose MIME type named another
 /// image than its bytes, was written with nothing said (110), which no
-/// caller can state now.
+/// caller can state now. A TIFF of a palette was written as one of no
+/// colours, with nothing said, and a depth past 32 bits was held by no
+/// reader (REVIEW-FINAL-4, 201 and 204).
 #[test]
 #[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
 fn a_picture_is_handed_back_as_its_image_states() {
@@ -3811,87 +3929,38 @@ fn a_picture_is_handed_back_as_its_image_states() {
   if !tools.encodes(law, &encoders) {
     return;
   }
-  let [webp, extended] = webps();
   // The picture type and the name FFmpeg's reader gives it
-  // (`ff_id3v2_picture_types`), the description, the image, its MIME type
-  // and FFmpeg's codec, and its width, height, depth and colours.
-  type Case<'a> = (u32, &'a str, &'a str, Vec<u8>, [&'a str; 2], [u32; 4]);
-  let pictures: [Case<'_>; 8] = [
-    (
-      3,
-      "Cover (front)",
-      "the cover — 鳥",
-      image(&tools, "mjpeg"),
-      ["image/jpeg", "mjpeg"],
-      [16, 8, 24, 0],
-    ),
-    (
-      4,
-      "Cover (back)",
-      "",
-      image(&tools, "gif"),
-      ["image/gif", "gif"],
-      [16, 8, 24, 256],
-    ),
-    (
-      0,
-      "Other",
-      "a bitmap",
-      image(&tools, "bmp"),
-      ["image/bmp", "bmp"],
-      [16, 8, 24, 0],
-    ),
-    (
-      18,
-      "Illustration",
-      "a drawing",
-      image(&tools, "tiff"),
-      ["image/tiff", "tiff"],
-      [16, 8, 24, 0],
-    ),
-    (
-      1,
-      "32x32 pixels 'file icon'",
-      "an icon",
-      png(32, 32),
-      ["image/png", "png"],
-      [32, 32, 32, 0],
-    ),
-    (
-      3,
-      "Cover (front)",
-      "",
-      png(300, 200),
-      ["image/png", "png"],
-      [300, 200, 32, 0],
-    ),
-    (
-      20,
-      "Publisher/Studio logotype",
-      "a logo",
-      webp,
-      ["image/webp", "webp"],
-      [16, 8, 24, 0],
-    ),
-    (
-      3,
-      "Cover (front)",
-      "with metadata",
-      extended,
-      ["image/webp", "webp"],
-      [16, 8, 24, 0],
-    ),
+  // (`ff_id3v2_picture_types`), and the description, for each image.
+  let images = images(&tools);
+  let pictures: [(u32, &str, &str); 14] = [
+    (3, "Cover (front)", "the cover — 鳥"),
+    (4, "Cover (back)", ""),
+    (0, "Other", "a bitmap"),
+    (18, "Illustration", "a drawing"),
+    (1, "32x32 pixels 'file icon'", "an icon"),
+    (3, "Cover (front)", ""),
+    (20, "Publisher/Studio logotype", "a logo"),
+    (3, "Cover (front)", "with metadata"),
+    (5, "Leaflet page", "48 bits a pixel"),
+    (6, "Media (e.g. label side of CD)", "48 bits a pixel"),
+    (7, "Lead artist/lead performer/soloist", "a palette"),
+    (8, "Artist/performer", "a palette"),
+    (9, "Conductor", "a palette"),
+    (10, "Band/Orchestra", "a palette of eight colours"),
   ];
+  let pictures: Vec<_> = pictures.into_iter().zip(&images).collect();
+  assert_eq!(pictures.len(), images.len());
   let made: Vec<Picture<'_>> = pictures
     .iter()
-    .map(|(kind, _, description, data, _, _)| {
-      Picture::from_image(*kind, description, data).expect("a picture")
+    .map(|((kind, _, description), image)| {
+      Picture::from_image(*kind, description, &image.data).expect("a picture")
     })
     .collect();
   let blocks: Vec<Vec<u8>> = pictures
     .iter()
-    .map(|(kind, _, description, data, [mime, _], size)| {
-      let block = sized_block(*kind, mime.as_bytes(), description.as_bytes(), *size, data);
+    .map(|((kind, _, description), image)| {
+      let mime = image.mime.as_bytes();
+      let block = sized_block(*kind, mime, description.as_bytes(), image.size, &image.data);
       format!("METADATA_BLOCK_PICTURE={}", base64(&block)).into_bytes()
     })
     .collect();
@@ -3911,21 +3980,17 @@ fn a_picture_is_handed_back_as_its_image_states() {
     if let Some(read) = tools.avformat(&path) {
       assert_eq!(read.refused, None, "{encoder}");
       assert_eq!(read.streams.len(), 1 + pictures.len(), "{encoder}");
-      for ((_, kind, description, data, [mime, codec], [width, height, ..]), stream) in
-        pictures.iter().zip(&read.streams[1..])
-      {
-        assert_eq!(stream.codec, *codec);
-        assert_eq!(stream.picture.as_deref(), Some(&data[..]), "{mime}");
+      for (((_, kind, description), image), stream) in pictures.iter().zip(&read.streams[1..]) {
+        let mime = image.mime;
+        assert_eq!(stream.codec, image.codec);
+        assert!(stream.picture.as_ref() == Some(&image.data), "{mime}");
         assert_eq!(stream.tag("comment"), Some(*kind), "{mime}");
         assert_eq!(
           stream.tag("title"),
           (!description.is_empty()).then_some(*description)
         );
-        assert_eq!(
-          (stream.width, stream.height),
-          (i64::from(*width), i64::from(*height)),
-          "{mime}"
-        );
+        let [width, height, ..] = image.size.map(i64::from);
+        assert_eq!((stream.width, stream.height), (width, height), "{mime}");
       }
     }
     let title = b"TITLE=t".to_vec();
@@ -3935,25 +4000,8 @@ fn a_picture_is_handed_back_as_its_image_states() {
           let read = read.expect("opusfile opens the file");
           assert_eq!(read.fields, [title]);
           assert_eq!(read.pictures.len(), pictures.len());
-          for ((kind, _, description, data, [mime, _], size), picture) in
-            pictures.iter().zip(&read.pictures)
-          {
-            let OpusPicture::Read {
-              kind: read_kind,
-              mime: read_mime,
-              description: read_description,
-              size: read_size,
-              data: read_data,
-              ..
-            } = picture
-            else {
-              panic!("{mime}: {picture:?}");
-            };
-            assert_eq!(*read_kind, i64::from(*kind));
-            assert_eq!(read_mime, mime.as_bytes());
-            assert_eq!(read_description, description.as_bytes());
-            assert_eq!(read_size, size, "{mime}");
-            assert_eq!(read_data, data, "{mime}");
+          for (((kind, _, description), image), picture) in pictures.iter().zip(&read.pictures) {
+            opusfile_hands_out(picture, (*kind, description), image, encoder);
           }
         }
         continue;
@@ -5541,6 +5589,15 @@ fn is_handed_back(
   report
 }
 
+/// The report's entries but an encoder's own comment header, which every
+/// Vorbis and Theora track of FFmpeg's encoders has.
+fn learned(report: &MuxReport) -> Vec<Uncarried> {
+  let entries = report.uncarried().iter().copied();
+  entries
+    .filter(|entry| !matches!(entry, Uncarried::EncoderComment { .. }))
+    .collect()
+}
+
 /// The serial numbers the laws on values give their tracks in turn: both
 /// ends of 32 bits, and of 31.
 const SERIALS: [u32; 5] = [0, 1, i32::MAX as u32, 1 << 31, u32::MAX];
@@ -5952,7 +6009,15 @@ fn a_start_is_read_as_offered_or_refused() {
     starts.push(latest);
     for start in starts {
       let context = format!("{} from {start}", encoded.streams[0].codec);
-      is_handed_back(&tools, &path, &context, (codec, 1), &from(start));
+      let report = is_handed_back(&tools, &path, &context, (codec, 1), &from(start));
+      // The encoder's own first packet ends at zero.
+      let late = [Uncarried::VorbisLateStart {
+        track: 0,
+        start: start as u64,
+      }];
+      let named = matches!(codec, Codec::Vorbis(_));
+      let named = if named { &late[..] } else { &[] };
+      assert_eq!(learned(&report), named, "{context}");
     }
     let (tracks, late) = ([Track::new(Serial::new(1), codec)], from(latest + 1));
     let mut writer = Writer::open(Vec::new(), &tracks, Options::default()).expect("a table");
@@ -6016,12 +6081,19 @@ fn a_flac_frames_number_follows_the_one_before_or_is_refused() {
       .map(|nth| numbered(nth, first + nth as u64))
       .collect();
     let context = format!("from frame {first}");
-    is_handed_back(&tools, &path, &context, (Codec::Flac(fixed), 1), &frames);
+    let report = is_handed_back(&tools, &path, &context, (Codec::Flac(fixed), 1), &frames);
+    let numbered = [Uncarried::FlacNumberedFrom {
+      track: 0,
+      coded: first * 1024,
+    }];
+    let numbered = if first == 0 { &[][..] } else { &numbered };
+    assert_eq!(report.uncarried(), numbered, "{context}");
     let frames: Vec<EncodedPacket> = (0..3)
       .map(|nth| counted(nth, first * 1024 + nth as u64 * 1024))
       .collect();
     let context = format!("from sample {}", first * 1024);
-    is_handed_back(&tools, &path, &context, (Codec::Flac(varied), 1), &frames);
+    let report = is_handed_back(&tools, &path, &context, (Codec::Flac(varied), 1), &frames);
+    assert_eq!(report.uncarried(), numbered, "{context}");
   }
   for (info, unit, make) in [
     (fixed, 1, &numbered as &dyn Fn(i64, u64) -> EncodedPacket),
@@ -6070,6 +6142,92 @@ fn a_flac_frames_number_follows_the_one_before_or_is_refused() {
       .map(|read| read.pts)
       .collect();
     assert_eq!(times, [0, 1024, 2048]);
+  }
+}
+
+/// **libFLAC seeks a stream to the samples it plays there, or the report
+/// names the number its frames begin at** (REVIEW-FINAL-4, 203): seven
+/// frames of FFmpeg's FLAC encoder, from its first and from its third and
+/// its tenth, the times counted from zero and the bytes as they are. Each
+/// file plays whole, from its start. Of the frames from the encoder's
+/// first, a seek to every place tried returns the samples played from
+/// there, and nothing is reported. Of the others, whose frames are not
+/// numbered from zero, no seek does: each fails, or returns other samples
+/// than played — and the report is [`Uncarried::FlacNumberedFrom`] with
+/// the first frame's number, alone. The same holds over a sink that seeks,
+/// whose STREAMINFO states the samples written.
+///
+/// Before this law the cuts were written with nothing said.
+#[test]
+#[cfg_attr(miri, ignore = "runs the reader programs")]
+fn a_flac_stream_seeks_to_what_it_plays_or_its_numbers_are_reported() {
+  let law = "a_flac_stream_seeks_to_what_it_plays_or_its_numbers_are_reported";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["flac"]) {
+    return;
+  }
+  let encoded = tools.encode(&[SOUND_44K], &["-c:a", "flac"]);
+  let Codec::Flac(info) = codec(&encoded.streams[0]) else {
+    panic!("a FLAC stream");
+  };
+  let info = info.with_total_samples(0, None).expect("no total");
+  let frames = packets_of(&encoded, 0);
+  let block = frames[0].duration as i64;
+  let path = encoded.dir.path().join("cut.ogg");
+  let end = 7 * block;
+  let sought = [
+    0,
+    1,
+    1024,
+    block - 1,
+    block,
+    2 * block,
+    3 * block + 100,
+    end - block - 1,
+    end - 1,
+  ];
+  for first in [0, 2, 9] {
+    let cut: Vec<EncodedPacket> = frames[first..first + 7]
+      .iter()
+      .map(|&frame| EncodedPacket {
+        pts: frame.pts - first as i64 * block,
+        ..frame.clone()
+      })
+      .collect();
+    let context = format!("from frame {first}");
+    let report = is_handed_back(&tools, &path, &context, (Codec::Flac(info), 1), &cut);
+    let tracks = [Track::new(Serial::new(1), Codec::Flac(info))];
+    let sink = Cursor::new(Vec::new());
+    let mut writer = Writer::open_seekable(sink, &tracks, Options::default()).expect("a table");
+    for packet in &cut {
+      let packet = Packet::new(&packet.data, packet.pts, packet.duration);
+      writer.write(0, packet).expect("a frame");
+    }
+    let (sink, seekable) = writer.finish().expect("an end");
+    let restated = path.with_extension("restated.ogg");
+    std::fs::write(&restated, sink.into_inner()).expect("the file");
+    assert_eq!(report.uncarried(), seekable.uncarried(), "{context}");
+    let named = [Uncarried::FlacNumberedFrom {
+      track: 0,
+      coded: (first as i64 * block) as u64,
+    }];
+    let named = if first == 0 { &[][..] } else { &named };
+    assert_eq!(report.uncarried(), named, "{context}");
+    for path in [&path, &restated] {
+      let Some((decoded, came)) = tools.flac_seeks(path, 1, &sought) else {
+        return;
+      };
+      assert_eq!(decoded, end, "{context}");
+      if first == 0 {
+        assert_eq!(came, [Some(true); 9], "{context}");
+      } else {
+        assert!(!came.contains(&Some(true)), "{context}: {came:?}");
+      }
+      // Both ways a cut goes wrong are among these: a seek that returns
+      // other samples, and one that fails.
+      assert_eq!(came.contains(&Some(false)), first == 2, "{context}");
+      assert_eq!(came.contains(&None), first != 0, "{context}");
+    }
   }
 }
 
@@ -6399,7 +6557,12 @@ fn a_stream_whose_first_packet_passes_a_page_begins_where_it_was_offered() {
         ];
         let sound = &sound[..packets];
         let (bytes, report) = written(Codec::Vorbis(headers), 1, sound);
-        assert_eq!(report.uncarried(), [], "{context}");
+        let late = [Uncarried::VorbisLateStart {
+          track: 0,
+          start: start as u64,
+        }];
+        let named = if start == 0 { &[][..] } else { &late };
+        assert_eq!(report.uncarried(), named, "{context}");
         if let Some(read) = times_read(&tools, &path, &bytes) {
           assert_eq!(read, times_offered(sound), "{context}");
         }
@@ -6631,7 +6794,12 @@ struct DrawnTrack<'a> {
   next: i64,
   /// Whether the last packet was of Vorbis's long block.
   long: bool,
+  /// The number of a FLAC stream's first frame.
+  numbered: u64,
+  /// The packets taken, each as its place in the stream has it.
   taken: Vec<EncodedPacket>,
+  /// Whether one of them stated a later start than that.
+  late: bool,
 }
 
 impl<'a> DrawnTrack<'a> {
@@ -6649,14 +6817,19 @@ impl<'a> DrawnTrack<'a> {
       codec,
       next,
       long: false,
+      numbered: draws.of(&[0, 0, 0, 3]),
       taken: Vec::new(),
+      late: false,
     }
   }
 
   /// A packet, most often one that follows the last taken, of any size
   /// up to a page's and past it, and where the next then lies: now and
-  /// then its duration is another, and of video a gap lies before it.
-  fn draw(&self, draws: &mut Draws) -> (EncodedPacket, i64) {
+  /// then its duration is another, and of video a gap lies before it. And
+  /// how many ticks later than that it is offered to begin, its end where
+  /// it was: of Vorbis, now and then, as libavformat states a short block
+  /// after a long one.
+  fn draw(&self, draws: &mut Draws) -> (EncodedPacket, i64, i64) {
     let first = self.taken.is_empty();
     let seed = draws.below(1 << 30);
     let len = match draws.below(8) {
@@ -6695,7 +6868,11 @@ impl<'a> DrawnTrack<'a> {
         } else {
           4096
         };
-        (synth::flac_frame(samples as u32, nth, seed, len), samples)
+        let number = self.numbered + nth;
+        (
+          synth::flac_frame(samples as u32, number, seed, len),
+          samples,
+        )
       }
       Codec::Theora(_) if !key && draws.once_in(6) => (Vec::new(), 1),
       Codec::Theora(_) => (synth::theora_frame(key, seed, len), 1),
@@ -6713,7 +6890,13 @@ impl<'a> DrawnTrack<'a> {
       Codec::Theora(_) | Codec::Vp8(_) => pts + 1,
       _ => pts + duration as i64,
     };
-    (offered(data, pts, duration, key || !video), next)
+    let late = match self.codec {
+      Codec::Vorbis(_) if !first && duration > 1 && draws.once_in(6) => {
+        1 + draws.below(duration - 1) as i64
+      }
+      _ => 0,
+    };
+    (offered(data, pts, duration, key || !video), next, late)
   }
 }
 
@@ -6727,10 +6910,14 @@ fn hides(packet: &[u8]) -> bool {
 /// by any page rules, over a sink that seeks and one that does not, each
 /// track begun at zero, before it or after, and offered packets of any
 /// size in any order, with durations of their own, gaps between frames,
-/// runs of invisible frames, blocks that name another before them, and
-/// ends of any track at any place. libavformat hands over every packet
-/// the writer took, its bytes, its key flag, its time and its duration as
-/// offered, but for the ones an entry of the report names.
+/// runs of invisible frames, blocks that name another before them, Vorbis
+/// packets that state a later start and their own end, FLAC frames not
+/// numbered from zero, and ends of any track at any place. libavformat
+/// hands over every packet the writer took, its bytes, its key flag, its
+/// time and its duration as offered, but for the ones an entry of the
+/// report names; and the report names a later start, a Vorbis stream that
+/// begins after zero and a number other than zero where there is one, and
+/// nowhere else.
 ///
 /// `OGGOAT_CASES` draws more of them than the four hundred here.
 ///
@@ -6790,10 +6977,11 @@ fn whatever_is_offered_is_read_as_offered_refused_or_reported() {
     .expect("a table");
     for _ in 0..1 + draws.below(40) {
       let track = draws.below(drawn.len() as u64) as usize;
-      let (packet, next) = drawn[track].draw(&mut draws);
+      let (packet, next, late) = drawn[track].draw(&mut draws);
+      let duration = packet.duration - late as u64;
       match writer.write(
         track,
-        Packet::new(&packet.data, packet.pts, packet.duration),
+        Packet::new(&packet.data, packet.pts + late, duration),
       ) {
         Ok(()) => {
           let drawn = &mut drawn[track];
@@ -6801,6 +6989,7 @@ fn whatever_is_offered_is_read_as_offered_refused_or_reported() {
             drawn.long = headers.block_size(&packet.data) == Some(2048);
           }
           drawn.next = next;
+          drawn.late |= late > 0;
           drawn.taken.push(packet);
         }
         Err(WriteError::Refused(_)) => refused += 1,
@@ -6828,6 +7017,9 @@ fn whatever_is_offered_is_read_as_offered_refused_or_reported() {
       "case {case}"
     );
     files += 1;
+    let first_of_vorbis = drawn
+      .iter()
+      .position(|drawn| matches!(drawn.codec, Codec::Vorbis(_)));
     for (track, (drawn, stream)) in drawn.iter().zip(streams).enumerate() {
       let read = &read.streams[stream].packets;
       assert_eq!(read.len(), drawn.taken.len(), "case {case}, track {track}");
@@ -6837,6 +7029,39 @@ fn whatever_is_offered_is_read_as_offered_refused_or_reported() {
       let last = says(Uncarried::CutToNoSample { track });
       let durations = says(Uncarried::FrameDurations { track });
       let invisible = says(Uncarried::InvisibleFrameTimes { track });
+      assert_eq!(
+        says(Uncarried::VorbisPacketStarts { track }),
+        drawn.late,
+        "case {case}, track {track}"
+      );
+      // What its first packet says of it: where the sound begins, of the
+      // stream libvorbisfile opens, and the number a frame is coded with.
+      let start = drawn.taken.first().map(|packet| match drawn.codec {
+        Codec::Vorbis(_) => packet.pts + packet.duration as i64,
+        _ => 0,
+      });
+      let start = start.filter(|&end| end > 0 && first_of_vorbis == Some(track));
+      let start = start.map(|end| Uncarried::VorbisLateStart {
+        track,
+        start: end as u64,
+      });
+      let coded = match drawn.codec {
+        Codec::Flac(_) if !drawn.taken.is_empty() => drawn.numbered * 4096,
+        _ => 0,
+      };
+      let coded = (coded != 0).then_some(Uncarried::FlacNumberedFrom { track, coded });
+      let told = report.uncarried().iter().copied().filter(|entry| {
+        matches!(
+          entry,
+          Uncarried::VorbisLateStart { track: of, .. }
+            | Uncarried::FlacNumberedFrom { track: of, .. } if *of == track
+        )
+      });
+      assert!(
+        told.eq(start.into_iter().chain(coded)),
+        "case {case}, track {track}: {:?}",
+        report.uncarried()
+      );
       for (nth, (read, packet)) in read.iter().zip(&drawn.taken).enumerate() {
         let hidden = invisible && hides(&packet.data);
         let named = first && nth == 0 || hidden;
@@ -7059,7 +7284,9 @@ fn tags_told(
 /// track as written but where the report names the field ([`tags_told`]),
 /// every chapter, and every picture's bytes, size, description and type;
 /// opusfile, libvorbisfile and libFLAC hand over the vendor string, every
-/// field and chapter whole and in order, and opusfile every picture.
+/// field and chapter whole and in order, and opusfile every picture and
+/// every field of its block ([`opusfile_hands_out`]), of images of every
+/// format, depth and palette ([`images`]).
 ///
 /// `OGGOAT_CASES` draws more than the three hundred here.
 #[test]
@@ -7091,11 +7318,9 @@ fn whatever_a_comment_states_is_handed_back_refused_or_reported() {
     }
   });
   let encoded: Vec<Encoded> = encoded.collect();
-  let images = [
-    (png(32, 32), (32, 32)),
-    (png(5, 7), (5, 7)),
-    (image(&tools, "mjpeg"), (16, 8)),
-  ];
+  let mut images = images(&tools);
+  // The large one tells no more than the others, and takes the longest.
+  images.retain(|image| image.data.len() < 10_000);
   let cases = std::env::var("OGGOAT_CASES").map_or(300, |cases| cases.parse().expect("a count"));
   let (mut files, mut told) = (0, 0);
   for case in 0..cases {
@@ -7115,7 +7340,7 @@ fn whatever_a_comment_states_is_handed_back_refused_or_reported() {
         let pictures = comment.pictures.iter();
         pictures
           .filter_map(|picture| {
-            let image = &images[picture.2].0;
+            let image = &images[picture.2].data;
             let made = Picture::from_image(picture.0, &picture.1, image).ok()?;
             Some((made, picture))
           })
@@ -7204,9 +7429,14 @@ fn whatever_a_comment_states_is_handed_back_refused_or_reported() {
       );
       for (_, (_, description, image)) in &made[track] {
         let picture = attached.next().expect("a picture");
-        let (data, size) = &images[*image];
-        assert_eq!(picture.picture.as_ref(), Some(data), "case {case}");
-        assert_eq!((picture.width, picture.height), *size, "case {case}");
+        let image = &images[*image];
+        assert!(picture.picture.as_ref() == Some(&image.data), "case {case}");
+        let [width, height, ..] = image.size.map(i64::from);
+        assert_eq!(
+          (picture.width, picture.height),
+          (width, height),
+          "case {case}"
+        );
         assert_eq!(
           picture.tag("title").unwrap_or_default(),
           description,
@@ -7262,18 +7492,8 @@ fn whatever_a_comment_states_is_handed_back_refused_or_reported() {
       };
       assert_eq!(pictures, made[track].len(), "case {case}");
       for (read, (_, (kind, description, image))) in read.pictures.iter().zip(&made[track]) {
-        let OpusPicture::Read {
-          kind: read_kind,
-          description: read_description,
-          data,
-          ..
-        } = read
-        else {
-          panic!("case {case}: {read:?}");
-        };
-        assert_eq!(*read_kind, i64::from(*kind), "case {case}");
-        assert_eq!(read_description, description.as_bytes(), "case {case}");
-        assert_eq!(*data, images[*image].0, "case {case}");
+        let context = format!("case {case}");
+        opusfile_hands_out(read, (*kind, description), &images[*image], &context);
       }
       let mut written: Vec<String> = fields[track]
         .iter()
@@ -7415,6 +7635,629 @@ fn a_vorbis_stream_of_any_modes_is_read_as_offered_or_refused() {
         };
         assert_eq!(durations, expected, "{:?}", read.refused);
       }
+    }
+  }
+}
+
+/// What answers each packet's place, after the ones before it.
+type Counter = Box<dyn FnMut(Packet<'_>) -> Result<Placed, PacketRefusal>>;
+
+/// A codec's own rule of positions, which a caller counts its packets by
+/// (`Timeline::place`).
+fn counter(codec: &Codec<'_>) -> Counter {
+  macro_rules! by {
+    ($timeline:expr) => {{
+      let mut timeline = $timeline;
+      Box::new(move |packet: Packet<'_>| {
+        let (after, placed) = timeline.place(&packet)?;
+        timeline = after;
+        Ok(placed)
+      })
+    }};
+  }
+  match codec {
+    Codec::Opus(head) => by!(head.timeline()),
+    Codec::Vorbis(headers) => by!(headers.timeline()),
+    Codec::Flac(info) => by!(info.timeline()),
+    Codec::Theora(headers) => by!(headers.timeline()),
+    Codec::Vp8(header) => by!(header.timeline()),
+    _ => unreachable!("a codec this crate writes"),
+  }
+}
+
+/// The packets as libavformat hands them over, in the stream's own clock,
+/// each with its time and its duration: none where it states zero, which
+/// an `AVPacket` takes for a duration not known.
+fn as_they_come(packets: &[DemuxedPacket]) -> Vec<Packet<'_>> {
+  packets
+    .iter()
+    .map(|packet| {
+      let pts = packet.pts.expect("a time");
+      match packet.duration {
+        0 => Packet::without_duration(&packet.data, pts),
+        duration => Packet::new(&packet.data, pts, duration as u64),
+      }
+    })
+    .collect()
+}
+
+/// Whether a Vorbis stream of an Ogg file lies on one page, and is timed
+/// from zero, where its first packet, which gives no sample, belongs
+/// before it: libavformat counts the first packet's duration into the
+/// times of such a file, its one page of sound being its last
+/// (`vorbis_packet`, `oggparsevorbis.c` in FFmpeg 9.0.1). Told by the
+/// packets alone, as the README has a caller tell it: all are at one
+/// place in the file.
+fn lies_on_one_page(packets: &[DemuxedPacket]) -> bool {
+  let first = &packets[0];
+  first.pts == Some(0)
+    && packets
+      .iter()
+      .all(|packet| packet.position == first.position)
+}
+
+/// The packets of a Vorbis stream that [`lies_on_one_page`], as the README
+/// has a caller put them right: every one a first packet's duration
+/// earlier, and the last still ending where it did — at its time and its
+/// duration, which wraps at 2³² where it is below zero, or, stated with no
+/// time, where the packet before it ended.
+fn put_right(packets: &[DemuxedPacket]) -> Vec<Packet<'_>> {
+  let (first, (last, before)) = (&packets[0], packets.split_last().expect("a packet"));
+  let end = |packet: &DemuxedPacket| packet.pts.expect("a time") + packet.duration;
+  let mut offers: Vec<Packet<'_>> = before
+    .iter()
+    .map(|packet| {
+      let pts = packet.pts.expect("a time") - first.duration;
+      Packet::new(&packet.data, pts, packet.duration as u64)
+    })
+    .collect();
+  let (pts, ends) = match last.pts {
+    Some(pts) => (pts, pts + i64::from(last.duration as u32 as i32)),
+    None => (
+      end(&before[before.len() - 1]),
+      end(&before[before.len() - 1]),
+    ),
+  };
+  let pts = pts - first.duration;
+  offers.push(Packet::new(&last.data, pts, (ends - pts) as u64));
+  offers
+}
+
+/// The packets of a stream in a container whose clock does not count its
+/// ticks, Matroska's and WebM's milliseconds, as the README has a caller
+/// count them.
+///
+/// Of sound: the first begins the container's padding before zero, where
+/// the container's own first time is that within a tick of its clock, and
+/// at that time where it is not — a track that was cut, or starts late;
+/// each after it begins where the one before it ended, by the codec's own
+/// rule ([`counter`]), where the container's time is that within a tick,
+/// and at the container's time where it is not, which is a gap; each lasts
+/// its samples, the last less the ones the container says to drop. Of
+/// video: each at the tick nearest its time, of no duration stated.
+fn counted<'p>(codec: &Codec<'_>, demuxed: &'p Demuxed) -> Vec<Packet<'p>> {
+  let rate = codec.tick_rate();
+  let (seconds, ticks) = demuxed.stream.time_base;
+  // The container's time in the stream's ticks, to the nearest.
+  let of = i64::from(seconds) * i64::from(rate.ticks);
+  let per = i64::from(ticks) * i64::from(rate.seconds);
+  let nearest = |time: i64| (2 * time * of + per).div_euclid(2 * per);
+  let times = demuxed.packets.iter();
+  let times = times.map(|packet| nearest(packet.pts.expect("a time")));
+  if matches!(codec, Codec::Theora(_) | Codec::Vp8(_)) {
+    let frames = demuxed.packets.iter().zip(times);
+    return frames
+      .map(|(packet, at)| Packet::without_duration(&packet.data, at))
+      .collect();
+  }
+  let mut place = counter(codec);
+  let mut offers = Vec::new();
+  let mut at = -demuxed.padding;
+  for (packet, stated) in demuxed.packets.iter().zip(times) {
+    if (stated - at).abs() * per > of {
+      at = stated;
+    }
+    let whole = Packet::without_duration(&packet.data, at);
+    let Ok(placed) = place(whole) else {
+      // A gap, which the writer refuses by name.
+      offers.push(whole);
+      return offers;
+    };
+    offers.push(match packet.discard {
+      0 => whole,
+      drop => Packet::new(&packet.data, at, (placed.end - at - drop) as u64),
+    });
+    at = placed.end;
+  }
+  offers
+}
+
+/// `offers` written as a track of `codec`: the file and the report, or the
+/// packet refused, its number, and why.
+fn copied(
+  codec: Codec<'_>,
+  offers: &[Packet<'_>],
+) -> Result<(Vec<u8>, MuxReport), (usize, MuxRefusal)> {
+  let tracks = [Track::new(Serial::new(1), codec)];
+  let mut writer = Writer::open(Vec::new(), &tracks, Options::default()).expect("a table");
+  for (nth, &packet) in offers.iter().enumerate() {
+    match writer.write(0, packet) {
+      Ok(()) => {}
+      Err(WriteError::Refused(refusal)) => return Err((nth, refusal)),
+      Err(error) => panic!("packet {nth}: {error}"),
+    }
+  }
+  Ok(writer.finish().expect("an end"))
+}
+
+/// The stream of `demuxed`, its clock the one its frames count: of VP8 the
+/// one its header is made of, which libavformat hands over as a rate where
+/// the container's clock is another.
+fn counting(demuxed: &Demuxed) -> EncodedStream {
+  let mut stream = demuxed.stream.clone();
+  if stream.codec == "vp8" {
+    let (frames, seconds) = demuxed.frame_rate.expect("a frame rate");
+    stream.time_base = (seconds, frames);
+  }
+  stream
+}
+
+/// **An ordinary file is copied, its packets handed over as libavformat
+/// hands them over** (REVIEW-FINAL-4, 205): files of every codec this
+/// crate carries, of several encoders — FFmpeg's own of Opus, Vorbis and
+/// FLAC; libopus, libvorbis, libtheora and libvpx; `tests/media/
+/// libvorbis.ogg`, of libvorbis's encoder loop with libogg laying its
+/// pages; and `tests/media/coreaudio.flac`, of macOS's `afconvert` — in
+/// Ogg, Matroska or WebM, MP4, and FLAC's own files. Each packet is
+/// written with the time and the duration its `AVPacket` has. Every one is
+/// taken, and the copy is the sound or the pictures of the file:
+///
+/// - FFmpeg decodes both to the same samples, or the same pictures, byte
+///   for byte — of Opus in MP4, whose end its decoder does not cut, to as
+///   many of them as the packets state;
+/// - opusfile and libvorbisfile decode both of two Ogg files to the same
+///   samples, and libFLAC, opusfile and libvorbisfile read of the copy the
+///   samples its packets state;
+/// - libavformat reads each packet of the copy where its codec's rule
+///   puts it, one after another.
+///
+/// The one clock that does not count a stream's ticks is Matroska's, of
+/// milliseconds: of it this law takes what the README has a caller count
+/// in its place ([`counted`]). A packet as it comes, put in the stream's
+/// clock, is refused by name in every such file of sound.
+///
+/// Nothing is reported of any copy but a Vorbis stream of both blocks from
+/// Ogg: that its packets' starts were restated
+/// ([`Uncarried::VorbisPacketStarts`]).
+///
+/// Before this law a Vorbis stream from an ordinary Ogg file was refused
+/// at its first short block after a long one.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn an_ordinary_file_is_copied_as_libavformat_hands_it_over() {
+  let law = "an_ordinary_file_is_copied_as_libavformat_hands_it_over";
+  let Some(tools) = tools(law) else { return };
+  let encoders = [
+    "libopus",
+    "opus",
+    "libvorbis",
+    "vorbis",
+    "flac",
+    "libtheora",
+    "libvpx",
+  ];
+  if !tools.encodes(law, &encoders) {
+    return;
+  }
+  let dir = tempfile::tempdir().expect("a directory");
+  let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/media");
+  let mut files = vec![
+    (media.join("libvorbis.ogg"), true),
+    (media.join("coreaudio.flac"), false),
+  ];
+  for (encoder, input, arguments, containers) in [
+    ("libopus", SOUND, &[][..], &["ogg", "webm", "mp4"][..]),
+    ("opus", SOUND, &["-strict", "-2"], &["ogg", "mka"]),
+    ("libvorbis", CLICKS, &[], &["ogg", "webm", "mp4"]),
+    (
+      "vorbis",
+      SOUND_44K,
+      &["-strict", "-2", "-ac", "2"],
+      &["ogg", "mka"],
+    ),
+    ("flac", SOUND_44K, &[], &["ogg", "mka", "mp4", "flac"]),
+    ("libtheora", PICTURES, &[], &["ogg", "mkv"]),
+    (
+      "libvpx",
+      PICTURES,
+      &["-auto-alt-ref", "1", "-lag-in-frames", "16"],
+      &["ogg", "webm"],
+    ),
+  ] {
+    for container in containers {
+      let path = dir.path().join(format!("{encoder}.{container}"));
+      let inputs = ["-f", "lavfi", "-i", input];
+      let codec = if matches!(encoder, "libtheora" | "libvpx") {
+        "-c:v"
+      } else {
+        "-c:a"
+      };
+      let arguments = [&[codec, encoder][..], arguments].concat();
+      tools.make(&inputs, &arguments, &path);
+      files.push((path, encoder == "libvorbis" && *container == "ogg"));
+    }
+  }
+  let mut coarse = 0;
+  for (path, restated) in &files {
+    let context = path.file_name().expect("a name").to_string_lossy();
+    let demuxed = tools.probe(path).demuxed(0);
+    let stream = counting(&demuxed);
+    let codec = codec(&stream);
+    let sound = !matches!(codec, Codec::Theora(_) | Codec::Vp8(_));
+    // Whether the container's clock counts the stream's ticks.
+    let exact = demuxed.stream.time_base == stream_clock(&codec);
+    let matroska = ["webm", "mka", "mkv"].map(|name| context.ends_with(name));
+    assert_eq!(exact, matroska == [false; 3], "{context}");
+    let offers = if exact {
+      as_they_come(&demuxed.packets)
+    } else {
+      counted(&codec, &demuxed)
+    };
+    if sound && !exact {
+      let rate = i64::from(codec.tick_rate().ticks);
+      let converted: Vec<Packet<'_>> = as_they_come(&demuxed.packets)
+        .iter()
+        .map(|packet| {
+          let duration = packet.duration().expect("a duration") * rate as u64 / 1000;
+          Packet::new(packet.data(), packet.pts() * rate / 1000, duration)
+        })
+        .collect();
+      assert!(copied(codec, &converted).is_err(), "{context}");
+      coarse += 1;
+    }
+    assert_eq!(offers.len(), demuxed.packets.len(), "{context}");
+    let (bytes, report) =
+      copied(codec, &offers).unwrap_or_else(|refused| panic!("{context}: {refused:?}"));
+    let restated = if *restated {
+      &[Uncarried::VorbisPacketStarts { track: 0 }][..]
+    } else {
+      &[]
+    };
+    assert_eq!(learned(&report), restated, "{context}");
+    let copy = dir.path().join("copy.ogg");
+    std::fs::write(&copy, bytes).expect("the file");
+
+    // Where the codec's rule puts each packet, and where it is read.
+    let mut place = counter(&codec);
+    let placed: Vec<Placed> = offers
+      .iter()
+      .map(|&packet| place(packet).expect("in step"))
+      .collect();
+    let read = tools.probe(&copy).demuxed(0);
+    assert_eq!(read.packets.len(), offers.len(), "{context}");
+    for (nth, ((read, offered), placed)) in
+      read.packets.iter().zip(&offers).zip(&placed).enumerate()
+    {
+      assert_eq!(read.data, offered.data(), "{context}: packet {nth}");
+      if sound || !hides_frame(&codec, &read.data) {
+        assert_eq!(
+          (read.pts, read.duration),
+          (Some(placed.start), placed.end - placed.start),
+          "{context}: packet {nth}"
+        );
+      }
+    }
+    let times = placed
+      .iter()
+      .map(|placed| (placed.start, (placed.end - placed.start) as u64));
+    let span = span(times);
+    libraries_play(&tools, &copy, &[(codec, span)], &context);
+
+    let (source, ours) = (tools.raw(path, !sound), tools.raw(&copy, !sound));
+    assert!(!ours.is_empty(), "{context}");
+    if context == "libopus.mp4" {
+      let [.., end] = span;
+      let channels = usize::from(demuxed.stream.channels.expect("channels"));
+      assert_eq!(ours.len(), 4 * channels * end as usize, "{context}");
+      assert!(source.starts_with(&ours), "{context}");
+    } else {
+      assert!(
+        source == ours,
+        "{context}: FFmpeg decodes other than the file's"
+      );
+    }
+    if context.ends_with(".ogg") {
+      let samples = match codec {
+        Codec::Opus(_) => Tools::opusfile_samples,
+        Codec::Vorbis(_) => Tools::vorbisfile_samples,
+        _ => continue,
+      };
+      assert_eq!(samples(&tools, path), samples(&tools, &copy), "{context}");
+    }
+  }
+  assert_eq!((files.len(), coarse), (20, 5));
+}
+
+/// The seconds and the ticks of a codec's clock, in its lowest terms, as
+/// libavformat states a time base.
+fn stream_clock(codec: &Codec<'_>) -> (u32, u32) {
+  let rate = codec.tick_rate();
+  let (mut a, mut b) = (rate.ticks, rate.seconds);
+  while b != 0 {
+    (a, b) = (b, a % b);
+  }
+  (rate.seconds / a, rate.ticks / a)
+}
+
+/// Whether a packet is of a VP8 frame that is never shown.
+fn hides_frame(codec: &Codec<'_>, packet: &[u8]) -> bool {
+  matches!(codec, Codec::Vp8(_)) && hides(packet)
+}
+
+/// **Sound that begins after zero is reported, and a Vorbis file of one
+/// page is put right** (REVIEW-FINAL-4, 205): libavformat times a Vorbis
+/// stream whose sound lies on one page of an Ogg file — up to a second of
+/// it, of FFmpeg's writer — a first packet's duration late, but for the
+/// last packet's end. libvorbis's and FFmpeg's own encoder's, each ended a
+/// sample from a block's end, at it, and inside it:
+///
+/// - handed over as they come, a file is refused by name where its last
+///   packet states a duration below zero, and has no time to be handed
+///   over with where it states none; every other is taken, and the report
+///   says that the sound begins after zero
+///   ([`Uncarried::VorbisLateStart`]), where libvorbisfile plays as many
+///   samples fewer than of the file itself;
+/// - put right as the README has a caller do it ([`put_right`]), each is
+///   copied with nothing reported, and libvorbisfile decodes the file and
+///   the copy to the same samples. FFmpeg decodes as many of the copy; of
+///   the file itself it decodes the same but for its end, which it cuts by
+///   the first packet's duration more, or, where that is past the last
+///   packet's samples, not at all.
+///
+/// The control is the same encoders' sound on two pages and more: its first
+/// packet ends at zero, and nothing is said of its start. So is a stream
+/// that begins at a first packet's end for another reason, on two pages,
+/// which is no file to be put right: it is reported, and keeps its times.
+///
+/// Before this law the late copies were written with nothing said.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn sound_that_begins_late_is_reported_and_a_one_page_file_is_put_right() {
+  let law = "sound_that_begins_late_is_reported_and_a_one_page_file_is_put_right";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["libvorbis", "vorbis"]) {
+    return;
+  }
+  let dir = tempfile::tempdir().expect("a directory");
+  let (path, copy) = (dir.path().join("sound.ogg"), dir.path().join("copy.ogg"));
+  let sound = "aevalsrc=0.6*lt(mod(t\\,0.17)\\,0.003)+0.05*sin(2*PI*300*t):sample_rate=44100";
+  let make = |encoder: &str, samples: usize| {
+    let end = format!("atrim=end_sample={samples}");
+    let arguments = ["-af", &end, "-ac", "2", "-strict", "-2", "-c:a", encoder];
+    tools.make(&["-f", "lavfi", "-i", sound], &arguments, &path);
+    tools.probe(&path).demuxed(0)
+  };
+  let write = |codec: Codec<'_>, offers: &[Packet<'_>]| {
+    let (bytes, report) = copied(codec, offers)?;
+    std::fs::write(&copy, bytes).expect("the file");
+    Ok::<_, (usize, MuxRefusal)>(learned(&report))
+  };
+  let mut came = [0; 3];
+  for (encoder, samples) in [
+    ("libvorbis", 12_000),
+    ("libvorbis", 15_000),
+    ("libvorbis", 15_936),
+    ("libvorbis", 16_384),
+    ("vorbis", 896),
+    ("vorbis", 15_000),
+    ("vorbis", 16_384),
+  ] {
+    let context = format!("{encoder} of {samples} samples");
+    let demuxed = make(encoder, samples);
+    let codec = codec(&demuxed.stream);
+    let packets = &demuxed.packets;
+    assert!(lies_on_one_page(packets), "{context}");
+    let late = packets[0].duration;
+    let plays = |path: &Path| Some(tools.vorbisfile_samples(path)?["decoded"]);
+    if packets.iter().any(|packet| packet.pts.is_none()) {
+      came[0] += 1;
+    } else {
+      match write(codec, &as_they_come(packets)) {
+        Ok(report) => {
+          came[1] += 1;
+          let start = late as u64;
+          let begins = Uncarried::VorbisLateStart { track: 0, start };
+          assert_eq!(report, [begins], "{context}");
+          if let Some((file, copy)) = plays(&path).zip(plays(&copy)) {
+            assert_eq!(copy, file - late, "{context}");
+          }
+        }
+        Err((nth, refused)) => {
+          came[2] += 1;
+          assert_eq!(nth, packets.len() - 1, "{context}");
+          let MuxRefusal::Packet {
+            refusal: PacketRefusal::DurationDisagrees { stated, .. },
+            ..
+          } = refused
+          else {
+            panic!("{context}: {refused}");
+          };
+          assert_eq!(stated, packets[nth].duration as u64, "{context}");
+          assert!((stated as u32 as i32) < 0, "{context}: {stated}");
+        }
+      }
+    }
+    assert_eq!(write(codec, &put_right(packets)), Ok(vec![]), "{context}");
+    assert_eq!(
+      tools.vorbisfile_samples(&path),
+      tools.vorbisfile_samples(&copy),
+      "{context}"
+    );
+    let (file, ours) = (tools.raw(&path, false), tools.raw(&copy, false));
+    let both = file.len().min(ours.len());
+    assert!(file[..both] == ours[..both], "{context}");
+    if let Some(played) = plays(&path) {
+      assert_eq!(ours.len() as i64, 8 * played, "{context}");
+    }
+  }
+  assert!(!came.contains(&0), "{came:?}");
+  for encoder in ["libvorbis", "vorbis"] {
+    let demuxed = make(encoder, 70_000);
+    let codec = codec(&demuxed.stream);
+    assert!(!lies_on_one_page(&demuxed.packets), "{encoder}");
+    let begins = |report: Vec<Uncarried>| {
+      let mut entries = report.into_iter();
+      entries.find_map(|entry| match entry {
+        Uncarried::VorbisLateStart { start, .. } => Some(start),
+        _ => None,
+      })
+    };
+    let report = write(codec, &as_they_come(&demuxed.packets)).expect("a copy");
+    assert_eq!(begins(report), None, "{encoder}");
+    // The same stream from a first packet's duration on.
+    let late = demuxed.packets[0].duration;
+    let later: Vec<Packet<'_>> = as_they_come(&demuxed.packets)
+      .into_iter()
+      .map(|packet| {
+        let duration = packet.duration().expect("a duration");
+        Packet::new(packet.data(), packet.pts() + late, duration)
+      })
+      .collect();
+    let report = write(codec, &later).expect("a copy");
+    assert_eq!(begins(report), Some(late as u64), "{encoder}");
+    let again = tools.probe(&copy).demuxed(0);
+    assert_eq!(again.packets[0].pts, Some(0), "{encoder}");
+    assert!(!lies_on_one_page(&again.packets), "{encoder}");
+  }
+}
+
+/// **A count of samples in place of a coarse clock begins where the
+/// container does, and does not run over a gap** (REVIEW-FINAL-4, 205):
+/// FFmpeg's WebM of Opus and of Vorbis and its Matroska of FLAC, of
+/// milliseconds, counted as the README has a caller count them
+/// ([`counted`]):
+///
+/// - of a file a packet was dropped from, the count stops at the gap: the
+///   packet after it is offered at the container's time, and refused by
+///   name ([`PacketRefusal::Gap`]), as long after the packet before it as
+///   the one dropped lasts, within a tick of the container's clock. Counted
+///   on without a look at the container's times, as the control does, the
+///   same packets are taken where nothing in their bytes tells of the one
+///   missing, and everything after it is heard that much early;
+/// - of a track that begins half a second into its file, the first packet
+///   begins there, and not before zero, and the copy is the same sound,
+///   read from there: of FLAC, which no page can state that of, it is
+///   refused by name.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn a_count_of_samples_begins_where_the_container_does_and_stops_at_a_gap() {
+  let law = "a_count_of_samples_begins_where_the_container_does_and_stops_at_a_gap";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["libopus", "libvorbis", "flac"]) {
+    return;
+  }
+  let dir = tempfile::tempdir().expect("a directory");
+  for (encoder, input, container) in [
+    ("libopus", SOUND, "webm"),
+    ("libvorbis", SOUND, "webm"),
+    ("flac", SOUND_44K, "mka"),
+  ] {
+    let path = |name: &str| dir.path().join(format!("{encoder}-{name}.{container}"));
+    let whole = path("whole");
+    tools.make(&["-f", "lavfi", "-i", input], &["-c:a", encoder], &whole);
+    let file = whole.to_str().expect("a path");
+    let remake = |name: &str, arguments: &[&str]| {
+      let arguments = [&["-c", "copy"][..], arguments].concat();
+      tools.make(&["-i", file], &arguments, &path(name));
+      tools.probe(&path(name)).demuxed(0)
+    };
+
+    let demuxed = remake("gap", &["-bsf:a", "noise=drop=eq(n\\,30)"]);
+    let codec = codec(&demuxed.stream);
+    let ticks = i64::from(codec.tick_rate().ticks);
+    let offers = counted(&codec, &demuxed);
+    assert_eq!(offers.len(), 31, "{encoder}");
+    let refused = copied(codec, &offers).expect_err("a gap");
+    let (
+      30,
+      MuxRefusal::Packet {
+        refusal: PacketRefusal::Gap { expected, offered },
+        ..
+      },
+    ) = refused
+    else {
+      panic!("{encoder}: {refused:?}");
+    };
+    // The packets of this sound last the same, but a Vorbis stream's first.
+    let mut place = counter(&codec);
+    let lasts = offers[..30].iter().map(|&packet| {
+      let placed = place(packet).expect("in step");
+      placed.end - placed.start
+    });
+    let dropped = lasts.last().expect("a packet");
+    assert!(
+      (offered - expected - dropped).abs() <= ticks / 1000 + 1,
+      "{encoder}: {offered} after {expected}, {dropped} dropped"
+    );
+    let mut at = offers[0].pts();
+    let mut place = counter(&codec);
+    let mut unlooked = Vec::new();
+    for packet in &demuxed.packets {
+      let packet = Packet::without_duration(&packet.data, at);
+      unlooked.push(packet);
+      at = place(packet).map_or(at, |placed| placed.end);
+    }
+    match copied(codec, &unlooked) {
+      Ok((_, report)) => assert_eq!(learned(&report), [], "{encoder}"),
+      // Each FLAC frame's number tells.
+      Err((30, MuxRefusal::Packet { refusal, .. })) => assert!(
+        matches!(refusal, PacketRefusal::FlacNumber { .. }),
+        "{encoder}: {refusal:?}"
+      ),
+      Err(refused) => panic!("{encoder}: {refused:?}"),
+    }
+
+    let demuxed = remake("late", &["-output_ts_offset", "0.5"]);
+    let first = demuxed.packets[0].pts.expect("a time");
+    let begins = 500 - demuxed.padding * 1000 / ticks;
+    assert!((first - begins).abs() <= 1, "{encoder}: {first}");
+    let offers = counted(&codec, &demuxed);
+    let start = offers[0].pts();
+    assert!(
+      (start * 1000 - first * ticks).abs() <= 500,
+      "{encoder}: {start}"
+    );
+    let copy = dir.path().join("copy.ogg");
+    match copied(codec, &offers) {
+      Ok((bytes, report)) => {
+        let begins = Uncarried::VorbisLateStart {
+          track: 0,
+          start: (start + demuxed.padding) as u64,
+        };
+        let named = match codec {
+          Codec::Vorbis(_) => &[begins][..],
+          _ => &[],
+        };
+        assert_eq!(learned(&report), named, "{encoder}");
+        std::fs::write(&copy, bytes).expect("the file");
+        let read = tools.probe(&copy).demuxed(0);
+        assert_eq!(read.packets[0].pts, Some(start), "{encoder}");
+        assert!(
+          tools.raw(&copy, false) == tools.raw(&whole, false),
+          "{encoder}"
+        );
+      }
+      Err(refused) => assert_eq!(
+        refused,
+        (
+          0,
+          MuxRefusal::Packet {
+            track: 0,
+            refusal: PacketRefusal::FlacStartsElsewhere { pts: start }
+          }
+        ),
+        "{encoder}"
+      ),
     }
   }
 }

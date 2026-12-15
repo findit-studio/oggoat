@@ -48,7 +48,24 @@
 //!   **last**, fewer: an encoder ends a stream inside a block, and the
 //!   position says where ([`PacketRefusal::AfterCut`] of a packet after
 //!   it). More ticks than samples are refused by name
-//!   ([`PacketRefusal::DurationDisagrees`]).
+//!   ([`PacketRefusal::DurationDisagrees`]);
+//! - a later packet that states a later start and a duration that **ends
+//!   it where its blocks do** is in place: it begins where the one before
+//!   it ended, and lasts its samples. libavformat's Ogg demuxer states a
+//!   short block after a long one so. It times the packets of a page back
+//!   from the page's position, each counted with its parser reset, which
+//!   takes a short block to lie before a short one (`vorbis_packet`,
+//!   `oggparsevorbis.c` 467–522 in FFmpeg 9.0.1): the end is right, and
+//!   the start late. A packet lost before it, or samples counted twice,
+//!   moves the end, and is refused as above. That such starts were
+//!   restated is reported by name, once a track
+//!   ([`Uncarried::VorbisPacketStarts`](crate::mux::Uncarried::VorbisPacketStarts)).
+//!
+//! The sound begins where the first packet ends: at zero, of a stream
+//! encoded in the ordinary way. libvorbisfile counts a stream's samples
+//! from there, so the time before a later start is nowhere in what it
+//! reads, and the stream is reported by name
+//! ([`Uncarried::VorbisLateStart`](crate::mux::Uncarried::VorbisLateStart)).
 //!
 //! A long block's window also says whether the block before it was long,
 //! and FFmpeg's parser counts its samples by that, where libvorbis counts
@@ -623,6 +640,9 @@ impl Timeline {
     if let Some((stated, samples)) = self.cut {
       return Err(PacketRefusal::AfterCut { stated, samples });
     }
+    // Where the packet begins: where it says, or, where its end alone is
+    // the one its blocks give, where the one before it ended.
+    let mut pts = packet.pts();
     let (duration, cut) = match self.last {
       // The first packet gives no sample, and ends where its times say:
       // with none stated, where FFmpeg's parser ends it.
@@ -638,25 +658,27 @@ impl Timeline {
           return Err(PacketRefusal::VorbisBlockBefore { named, previous });
         }
         let samples = u64::from(previous / 4 + block / 4);
-        let duration = match packet.duration() {
-          None => samples,
-          Some(stated) if stated > samples => {
-            return Err(PacketRefusal::DurationDisagrees { stated, samples });
-          }
-          Some(stated) => stated,
-        };
-        follows(last, packet.pts())?;
-        (
-          duration,
-          (duration < samples).then_some((duration, samples)),
-        )
+        if ends_in_place(packet, last, samples) {
+          pts = last;
+          (samples, None)
+        } else {
+          let duration = match packet.duration() {
+            None => samples,
+            Some(stated) if stated > samples => {
+              return Err(PacketRefusal::DurationDisagrees { stated, samples });
+            }
+            Some(stated) => stated,
+          };
+          follows(last, pts)?;
+          (
+            duration,
+            (duration < samples).then_some((duration, samples)),
+          )
+        }
       }
     };
-    let unrepresentable = PacketRefusal::Unrepresentable {
-      pts: packet.pts(),
-      duration,
-    };
-    let end = end_of(packet.pts(), duration).ok_or(unrepresentable)?;
+    let unrepresentable = PacketRefusal::Unrepresentable { pts, duration };
+    let end = end_of(pts, duration).ok_or(unrepresentable)?;
     let position = position_of(end, 0).ok_or(unrepresentable)?;
     let start = if self.last.is_some() { self.start } else { end };
     // FFmpeg's reader times a page's packets after its first back from
@@ -667,7 +689,7 @@ impl Timeline {
     // no time at all and times the packet back as well.
     let short_after_long = self.last.is_some_and(|(_, previous)| block < previous);
     if short_after_long && self.last.is_some_and(|(last, _)| last == 0) {
-      return Err(PacketRefusal::VorbisShortBlockAtZero { pts: packet.pts() });
+      return Err(PacketRefusal::VorbisShortBlockAtZero { pts });
     }
     Ok((
       Self {
@@ -686,11 +708,24 @@ impl Timeline {
         } else {
           Placement::Shared
         },
-        start: packet.pts(),
+        start: pts,
         end,
         ends: cut.is_some(),
       },
     ))
+  }
+}
+
+/// Whether `packet`, after one that ended at `last`, states a later start
+/// than that, and a duration that ends it where `samples` from there end.
+///
+/// One of no duration stated so — of zero ticks, which an FFmpeg packet
+/// takes for a duration not known — states no end to go by, and its start
+/// is a gap.
+const fn ends_in_place(packet: &Packet<'_>, last: i64, samples: u64) -> bool {
+  match (packet.duration(), packet.end(), end_of(last, samples)) {
+    (Some(1..), Some(stated), Some(end)) => packet.pts() > last && stated == end,
+    _ => false,
   }
 }
 
@@ -1471,6 +1506,75 @@ pub(crate) mod tests {
     assert_eq!(placed.position.get(), 1156);
     assert_eq!(placed.placement, Placement::Opening);
     assert!(placed.ends);
+  }
+
+  /// **A packet that ends where its blocks end it is in place, however
+  /// late it states its start**: it begins where the one before it ended
+  /// and lasts its samples, as one that states its own start does, and
+  /// the stream goes on after it. libavformat's Ogg demuxer states a short
+  /// block after a long one so, 128 ticks long in place of 576. An end a
+  /// tick from there is a gap, whatever lies between; so is one stated by
+  /// a packet of no tick, which states no end to go by; and one that
+  /// starts early is an overlap or a duration of too many ticks.
+  #[test]
+  fn a_packet_that_ends_where_its_blocks_do_is_in_place() {
+    let (first, _) = timeline()
+      .place(&Packet::new(SHORT, -128, 128))
+      .expect("the first");
+    let (long, _) = first
+      .place(&Packet::new(LONG, 0, 576))
+      .expect("a long block");
+    let whole = long.place(&Packet::new(SHORT, 576, 576)).expect("whole");
+    assert_eq!(
+      (whole.1.start, whole.1.end, whole.1.ends),
+      (576, 1152, false)
+    );
+    for ticks in [1, 128, 575] {
+      let late = Packet::new(SHORT, 1152 - ticks, ticks as u64);
+      assert_eq!(long.place(&late), Ok(whole), "{ticks}");
+    }
+    // Wherever the block before it is of the same size, too.
+    assert_eq!(
+      whole.0.place(&Packet::new(SHORT, 1200, 80)),
+      whole.0.place(&Packet::new(SHORT, 1152, 128))
+    );
+    let gap = |offered| {
+      Err(PacketRefusal::Gap {
+        expected: 576,
+        offered,
+      })
+    };
+    for (pts, duration) in [
+      (1024, 127),
+      (1024, 129),
+      (1025, 128),
+      (1152, 0),
+      (1152, 128),
+    ] {
+      assert_eq!(
+        long.place(&Packet::new(SHORT, pts, duration)),
+        gap(pts),
+        "{pts} {duration}"
+      );
+    }
+    assert_eq!(
+      long.place(&Packet::without_duration(SHORT, 1024)),
+      gap(1024)
+    );
+    assert_eq!(
+      long.place(&Packet::new(SHORT, 448, 704)),
+      Err(PacketRefusal::DurationDisagrees {
+        stated: 704,
+        samples: 576
+      })
+    );
+    assert_eq!(
+      long.place(&Packet::new(SHORT, 575, 576)),
+      Err(PacketRefusal::Overlap {
+        expected: 576,
+        offered: 575
+      })
+    );
   }
 
   /// **A packet a decoder passes over is refused by name**: one of no

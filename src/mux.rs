@@ -159,10 +159,20 @@
 //!   **the samples of one of more than the block counts**
 //!   ([`Uncarried::FlacTotalUnstated`]): see [a FLAC stream's
 //!   length](self#a-flac-streams-length-over-a-sink-that-seeks).
+//! - **The samples a FLAC stream's frames are numbered from**, where that
+//!   is not zero ([`Uncarried::FlacNumberedFrom`]): a range cut from a
+//!   stream keeps its encoder's numbers, which libFLAC seeks by.
 //! - **A track a library reader never opens**
 //!   ([`Uncarried::NotFirstOfCodec`]): opusfile and libvorbisfile open the
 //!   file's first stream of their codec alone. libFLAC opens a stream
 //!   by its serial number, and FFmpeg's reader every stream.
+//! - **The time before a Vorbis stream that begins after its zero**
+//!   ([`Uncarried::VorbisLateStart`]): libvorbisfile counts a stream's
+//!   samples from its first.
+//! - **The start a Vorbis packet states past the end of the one before
+//!   it**, where its end is the one its blocks give it
+//!   ([`Uncarried::VorbisPacketStarts`]): libavformat's Ogg demuxer states
+//!   a short block after a long one so ([`vorbis`]).
 //! - **The times an invisible VP8 frame states**, where they are other
 //!   than the ones it is read at ([`Uncarried::InvisibleFrameTimes`]).
 //!   Such a frame is counted with the frame shown after it, whatever it
@@ -320,17 +330,20 @@ impl Codec<'_> {
       // only a track with a packet has a time to be late by; and a last
       // packet cut to no sample.
       Self::Opus(_) => 2,
-      // And a track of one packet, which has one, and a first packet
-      // FFmpeg's reader reads otherwise.
-      Self::Vorbis(_) => 4,
+      // And a first packet FFmpeg's reader reads otherwise, a stream that
+      // begins after its zero, and packets that state a later start than
+      // theirs. A track of one packet has none of those and no cut, and
+      // its own entry in their place.
+      Self::Vorbis(_) => 5,
       // And the frames' durations.
       Self::Theora(_) => 2,
       // And an invisible frame's times.
       Self::Vp8(_) => 3,
-      // And its block restated, and its samples past what that counts.
+      // And frames not numbered from zero; and its block restated, and its
+      // samples past what that counts.
       Self::Flac(_) => match sink {
-        Sink::Unseekable => 1,
-        Sink::Seekable => 3,
+        Sink::Unseekable => 2,
+        Sink::Seekable => 4,
       },
     }
   }
@@ -766,6 +779,20 @@ pub enum Uncarried {
     /// The samples it holds.
     samples: u64,
   },
+  /// A FLAC track whose first frame does not code the number zero: a range
+  /// cut from a stream, whose frames keep the numbers their encoder gave
+  /// them ([`flac`], on the number a frame codes). Every reader plays it
+  /// whole from its start, where this crate counts it from zero. libFLAC
+  /// seeks by the numbers (`FLAC__stream_decoder_seek_absolute`), and
+  /// lands elsewhere than asked, or fails. The frames are written as
+  /// handed over: numbers from zero take the frames encoded again.
+  /// Reported when the first frame is written.
+  FlacNumberedFrom {
+    /// The track.
+    track: usize,
+    /// The sample the first frame codes itself to begin at.
+    coded: u64,
+  },
   /// The times a VP8 track's invisible frames state, where one states
   /// other than it is read at: such a frame is counted with the frame
   /// shown after it, and its own presentation time and duration are not
@@ -844,6 +871,38 @@ pub enum Uncarried {
   /// but of a stream whose first mode is of the long block. Reported when
   /// the packet is written.
   VorbisFirstDuration {
+    /// The track.
+    track: usize,
+  },
+  /// The file's first Vorbis track, where its first packet ends after
+  /// zero: the sound begins there, and libvorbisfile does not count the
+  /// time before it. Its first sample is libvorbisfile's sample zero, and
+  /// `ov_pcm_total` is of the samples alone; FFmpeg's reader reads every
+  /// packet at its time. A stream encoded in the ordinary way has its
+  /// first packet end at zero, before the first sample, and has no such
+  /// entry.
+  ///
+  /// A caller that copies packets from libavformat's Ogg demuxer has this
+  /// of a file of one page of sound, whose first packet that demuxer
+  /// states at zero in place of before it: the packets are then late by
+  /// the first one's duration, and are moved back by it before they are
+  /// written ([the crate's documentation](crate) has the rule). Reported
+  /// when the first packet is written. One of the file's later Vorbis
+  /// tracks libvorbisfile never opens ([`Self::NotFirstOfCodec`]).
+  VorbisLateStart {
+    /// The track.
+    track: usize,
+    /// Where the sound begins, in samples: where the first packet ends.
+    start: u64,
+  },
+  /// The times a Vorbis track's packets state to begin at, where one
+  /// states a later time than the packet before it ended at, and a
+  /// duration that ends it where its blocks end it. It is counted where
+  /// they do, from the end of the packet before it, with every sample it
+  /// gives: libavformat's Ogg demuxer states a short block after a long
+  /// one so, late and short ([`vorbis`], on the position). Reported once a
+  /// track, at the first such packet written.
+  VorbisPacketStarts {
     /// The track.
     track: usize,
   },
@@ -1101,6 +1160,9 @@ struct Stream {
   hidden: [bool; 2],
   /// Whether the report says that a frame's duration was not written.
   durations_reported: bool,
+  /// Whether the report says that a Vorbis packet stated a later start
+  /// than its blocks give it.
+  starts_reported: bool,
   /// Whether the report says that a page of the track lies late.
   late_reported: bool,
   /// A FLAC track's first page, over a sink that seeks.
@@ -1468,6 +1530,7 @@ impl Muxer {
         times_reported: false,
         hidden: [false; 2],
         durations_reported: false,
+        starts_reported: false,
         late_reported: false,
         restate,
       });
@@ -1687,6 +1750,14 @@ impl Muxer {
       &stream.timeline,
       Timeline::Vorbis(timeline) if timeline.reads_first_otherwise(&packet, &placed)
     );
+    let first = stream.end.is_none();
+    let vorbis = matches!(timeline, Timeline::Vorbis(_));
+    let begins_late = first && vorbis && placed.end > 0;
+    let starts_restated = !stream.starts_reported && vorbis && placed.start != packet.pts();
+    let numbered_from = match &timeline {
+      Timeline::Flac(after) if first => after.numbered_from(),
+      _ => 0,
+    };
     stream.timeline = timeline;
     stream.page_start = page_start;
     stream.previous_start = stream.end.map(|_| stream.last_start);
@@ -1711,6 +1782,22 @@ impl Muxer {
     }
     if first_otherwise {
       self.note(Uncarried::VorbisFirstDuration { track });
+    }
+    if begins_late && self.first_vorbis() == Some(track) {
+      self.note(Uncarried::VorbisLateStart {
+        track,
+        start: placed.end as u64,
+      });
+    }
+    if starts_restated {
+      self.streams[track].starts_reported = true;
+      self.note(Uncarried::VorbisPacketStarts { track });
+    }
+    if numbered_from != 0 {
+      self.note(Uncarried::FlacNumberedFrom {
+        track,
+        coded: numbered_from,
+      });
     }
     Ok(Pages::over(
       self,
@@ -1806,6 +1893,15 @@ impl Muxer {
       .streams
       .iter()
       .position(|stream| matches!(stream.timeline, Timeline::Opus(_)))
+  }
+
+  /// The file's first Vorbis track: the stream libvorbisfile reads
+  /// ([`Uncarried::VorbisLateStart`]).
+  fn first_vorbis(&self) -> Option<usize> {
+    self
+      .streams
+      .iter()
+      .position(|stream| matches!(stream.timeline, Timeline::Vorbis(_)))
   }
 
   /// Ends every track still open, and answers their last pages, in the

@@ -20,9 +20,14 @@
  * the strings and the data in hexadecimal, `-` of none — or `refused
  * <error>` alone where opusfile refuses the file.
  *
+ * With `samples` after the file, prints instead the samples decoded, and
+ * a sum of every one of them, each channel's in turn (FNV-1a of their 32
+ * bits each), by which the sound of two files is told to be the same.
+ *
  * The reader laws run it (`tests/support/cli.rs`); `ci/readers.sh`
  * builds it. */
 #include <opusfile.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -66,9 +71,16 @@ static void comment(OggOpusFile *file) {
   }
 }
 
+static uint64_t summed(uint64_t sum, float sample) {
+  uint32_t bits;
+  memcpy(&bits, &sample, sizeof bits);
+  return (sum ^ bits) * 0x100000001B3u;
+}
+
 int main(int argc, char **argv) {
-  if (argc != 2 && !(argc == 3 && strcmp(argv[2], "comment") == 0)) {
-    fprintf(stderr, "usage: %s <file> [comment]\n", argv[0]);
+  int samples = argc == 3 && strcmp(argv[2], "samples") == 0;
+  if (argc != 2 && !samples && !(argc == 3 && strcmp(argv[2], "comment") == 0)) {
+    fprintf(stderr, "usage: %s <file> [comment | samples]\n", argv[0]);
     return 2;
   }
   int error = 0;
@@ -77,23 +89,26 @@ int main(int argc, char **argv) {
     printf("refused %d\n", error);
     return 0;
   }
-  if (argc == 3) {
+  if (argc == 3 && !samples) {
     comment(file);
     op_free(file);
     return 0;
   }
   const OpusHead *head = op_head(file, -1);
-  printf("channels %d\n", head->channel_count);
-  printf("pre_skip %u\n", head->pre_skip);
-  printf("input_rate %lu\n", (unsigned long)head->input_sample_rate);
-  printf("gain %d\n", head->output_gain);
-  printf("family %d\n", head->mapping_family);
-  printf("streams %d\n", head->stream_count);
-  printf("coupled %d\n", head->coupled_count);
-  printf("pcm_total %lld\n", (long long)op_pcm_total(file, -1));
+  if (!samples) {
+    printf("channels %d\n", head->channel_count);
+    printf("pre_skip %u\n", head->pre_skip);
+    printf("input_rate %lu\n", (unsigned long)head->input_sample_rate);
+    printf("gain %d\n", head->output_gain);
+    printf("family %d\n", head->mapping_family);
+    printf("streams %d\n", head->stream_count);
+    printf("coupled %d\n", head->coupled_count);
+    printf("pcm_total %lld\n", (long long)op_pcm_total(file, -1));
+  }
   /* 120 ms at 48 kHz, of eight channels: the most a packet holds. */
   static float pcm[5760 * 8];
   long long decoded = 0;
+  uint64_t sum = 0xCBF29CE484222325u;
   int holes = 0;
   int read;
   for (;;) {
@@ -106,8 +121,14 @@ int main(int argc, char **argv) {
       break;
     }
     decoded += read;
+    for (int at = 0; samples && at < read * head->channel_count; at++) {
+      sum = summed(sum, pcm[at]);
+    }
   }
   printf("decoded %lld\n", decoded);
+  if (samples) {
+    printf("sum %lld\n", (long long)(sum >> 1));
+  }
   printf("holes %d\n", holes);
   printf("error %d\n", read < 0 ? read : 0);
   op_free(file);

@@ -294,10 +294,19 @@ fn writing_allocates_nothing() {
   // The tracks' packets, a round at a time, are not in the order of their
   // times: FLAC's frames run ahead of the others, whose pages are
   // reported late as they leave — within the room the report was opened
-  // with. An invisible frame's times are passed over, and reported so too.
-  let late: Vec<Uncarried> = [0, 1, 3, 4]
-    .map(|track| Uncarried::PagesLate { track })
-    .into();
+  // with, as are the two tracks that do not begin as an encoder's do. An
+  // invisible frame's times are passed over, and reported so too.
+  let mut late = vec![
+    Uncarried::VorbisLateStart {
+      track: 1,
+      start: 1024,
+    },
+    Uncarried::FlacNumberedFrom {
+      track: 2,
+      coded: FIRST_FRAME * 4096,
+    },
+  ];
+  late.extend([0, 1, 3, 4].map(|track| Uncarried::PagesLate { track }));
   assert_eq!(muxer.report().uncarried(), late);
   let hidden = synth::vp8_frame(false, false, 8, 300);
   let ((), reported) = watch(|| {
@@ -423,15 +432,78 @@ fn a_report_that_fills_its_room_is_written_with_no_allocation() {
   );
 }
 
+/// **A Vorbis track's report of every entry is written with no
+/// allocation**: two Vorbis streams in pages of 20 ms, each of a first
+/// packet that lasts other than libavformat reads it and ends past zero,
+/// of a packet that states a later start than its blocks give it — and
+/// another, which adds nothing — of pages late in turn, and of a last
+/// packet cut to no sample. The late start is the first stream's alone,
+/// which libvorbisfile reads; it fills the room `Muxer::open` reserves for
+/// it. Nothing is asked of the allocator from the header pages to the end.
+#[test]
+fn a_vorbis_tracks_report_of_every_entry_is_written_with_no_allocation() {
+  let identification = synth::vorbis_identification(2, 44_100);
+  let setup = synth::vorbis_setup(0);
+  let headers = vorbis::Headers::new(&identification, &setup).expect("headers");
+  let tracks = [1, 2].map(|serial| Track::new(Serial::new(serial), Codec::Vorbis(headers)));
+  let options = Options::new().with_page_duration(std::time::Duration::from_millis(20));
+  let mut muxer = Muxer::open(&tracks, options).expect("a table");
+  let packet = synth::vorbis_packet(false, false, 1, 90);
+  let mut taken = 0u64;
+  let ((), written) = watch(|| {
+    drain(muxer.headers().expect("header pages"), &mut taken);
+    // Short blocks, of 128 samples each: the first packet states 100 ticks
+    // and ends at 100.
+    let mut write = |track: usize, pts: i64, duration: u64| {
+      let pages = muxer
+        .write(track, Packet::new(&packet, pts, duration))
+        .expect("a packet");
+      drain(pages, &mut taken);
+    };
+    for (track, packets) in [(0, 0..50), (1, 0..100), (0, 50..100)] {
+      for nth in packets {
+        match nth {
+          0 => write(track, 0, 100),
+          // Two late starts, of which the first is reported.
+          7 | 9 => write(track, 128 * nth, 100),
+          _ => write(track, 128 * nth - 28, 128),
+        }
+      }
+    }
+    write(0, 128 * 100 - 28, 0);
+    write(1, 128 * 100 - 28, 0);
+    drain(muxer.finish().expect("the end"), &mut taken);
+  });
+  assert_eq!((written.allocations, written.reallocations), (0, 0));
+  assert_eq!(
+    muxer.report().uncarried(),
+    [
+      Uncarried::NotFirstOfCodec { track: 1 },
+      Uncarried::VorbisFirstDuration { track: 0 },
+      Uncarried::VorbisLateStart {
+        track: 0,
+        start: 100,
+      },
+      Uncarried::VorbisPacketStarts { track: 0 },
+      Uncarried::VorbisFirstDuration { track: 1 },
+      Uncarried::VorbisPacketStarts { track: 1 },
+      Uncarried::PagesLate { track: 1 },
+      Uncarried::PagesLate { track: 0 },
+      Uncarried::CutToNoSample { track: 0 },
+      Uncarried::CutToNoSample { track: 1 },
+    ]
+  );
+}
+
 /// **FLAC tracks restated over a sink that seeks fill their report's room
 /// with no allocation** ([`Sink::Seekable`]): two tracks, each of a block
-/// of an MD5 and more samples than written, in pages of 20 ms. The first
-/// writes half its frames, the second all of its, the first the rest, so
-/// that each track's pages lie late in turn; each track ends short of its
-/// block, which is restated. Nothing is asked of the allocator from the
-/// header pages to the patches. The room `Muxer::open` reserves holds
-/// three entries a track, two more than over a sink that does not seek, by
-/// the bytes it asks for: the third is of a stream of more samples than a
+/// of an MD5 and more samples than written and of frames numbered from
+/// three, in pages of 20 ms. The first writes half its frames, the second
+/// all of its, the first the rest, so that each track's pages lie late in
+/// turn; each track ends short of its block, which is restated. Nothing is
+/// asked of the allocator from the header pages to the patches. The room `Muxer::open` reserves holds
+/// four entries a track, two more than over a sink that does not seek, by
+/// the bytes it asks for: the fourth is of a stream of more samples than a
 /// block counts, which a law of `tests/readers.rs` writes.
 #[test]
 fn flac_tracks_restated_over_a_sink_that_seeks_fill_their_room_with_no_allocation() {
@@ -442,16 +514,16 @@ fn flac_tracks_restated_over_a_sink_that_seeks_fill_their_room_with_no_allocatio
     .expect("a total");
   let tracks = [1, 2].map(|serial| Track::new(Serial::new(serial), Codec::Flac(handed)));
   let options = Options::new().with_page_duration(std::time::Duration::from_millis(20));
-  let (_, late_alone) = watch(|| Muxer::open(&tracks, options).expect("a table"));
+  let (_, unseekable) = watch(|| Muxer::open(&tracks, options).expect("a table"));
   let options = options.with_sink(Sink::Seekable);
-  let (mut muxer, all_three) = watch(|| Muxer::open(&tracks, options).expect("a table"));
+  let (mut muxer, seekable) = watch(|| Muxer::open(&tracks, options).expect("a table"));
   assert_eq!(
-    all_three.bytes - late_alone.bytes,
+    seekable.bytes - unseekable.bytes,
     tracks.len() * 2 * size_of::<Uncarried>()
   );
   assert_eq!(muxer.report().uncarried(), []);
   let frames: Vec<Vec<u8>> = (0..24)
-    .map(|number| synth::flac_frame(4096, number, 5, 40))
+    .map(|number| synth::flac_frame(4096, 3 + number, 5, 40))
     .collect();
   let mut taken = 0u64;
   let (patches, written) = watch(|| {
@@ -483,6 +555,10 @@ fn flac_tracks_restated_over_a_sink_that_seeks_fill_their_room_with_no_allocatio
   });
   assert_eq!((written.allocations, written.reallocations), (0, 0));
   assert_eq!(patches, [(0, 79), (79, 79)]);
+  let numbered_from = |track| Uncarried::FlacNumberedFrom {
+    track,
+    coded: 3 * 4096,
+  };
   let restated = |track| Uncarried::FlacRestated {
     track,
     stated: 48 * 4096,
@@ -491,6 +567,8 @@ fn flac_tracks_restated_over_a_sink_that_seeks_fill_their_room_with_no_allocatio
   assert_eq!(
     muxer.report().uncarried(),
     [
+      numbered_from(0),
+      numbered_from(1),
       Uncarried::PagesLate { track: 1 },
       Uncarried::PagesLate { track: 0 },
       restated(0),

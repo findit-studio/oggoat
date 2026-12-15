@@ -290,8 +290,10 @@ pub struct Placed {
   /// Where it may lie among its neighbours.
   pub placement: Placement,
   /// Where it begins, in ticks of the stream's clock: its presentation
-  /// time — or, of a frame that is never shown, the end of the frame
-  /// shown before it, whatever time it stated.
+  /// time — or, whatever time it stated, of a frame that is never shown
+  /// the end of the frame shown before it, and of a Vorbis packet that
+  /// ends where its blocks end it the end of the packet before it
+  /// ([`vorbis`](self::vorbis#the-position)).
   pub start: i64,
   /// Where it ends, in ticks of the stream's clock, as the rule has it:
   /// the duration is the one the packet's bytes state, where the caller
@@ -558,7 +560,9 @@ pub enum PacketRefusal {
   /// packets it completes, and by nothing else (RFC 7845, section 4): a
   /// gap in the times has no position, and is the caller's to fill — with
   /// packets of silence, or of concealment (section 4.1) — or to close by
-  /// restating the times.
+  /// restating the times. A Vorbis packet that states a later start and
+  /// ends where its blocks end it leaves no gap, and is taken
+  /// ([`vorbis`](self::vorbis#the-position)).
   #[error("a packet is presented at {offered} ticks: the one before it ended at {expected}")]
   Gap {
     /// Where the last packet ended, in ticks.
@@ -633,20 +637,35 @@ pub enum PacketRefusal {
   /// 4.3.1).
   #[error("the Vorbis packet is not an audio packet of the stream's modes")]
   VorbisNotAudio,
-  /// FLAC: the packet does not open with a frame's header that every
-  /// reader takes — its sync code, `0xFFF8` or `0xFFF9`, a block size, a
+  /// FLAC: the packet does not open with a frame's header — its sync
+  /// code, `0xFFF8` or `0xFFF9`, a block size, a
   /// sample rate, a channel assignment and a bit depth that are not
   /// reserved, its coded number, the header's own checksum, and behind it
   /// a subframe of a type that is not reserved (RFC 9639, sections 9.1 and
   /// 9.2.1): each packet after the headers is one frame (section 10.1).
   /// The packet of no bytes FFmpeg's encoder ends with, which carries its
   /// last STREAMINFO beside it, is refused so: a stream that is not
-  /// seekable has no place to put it. So is a frame whose number is coded
-  /// in seven bytes, a sample's past 31 bits. FFmpeg's reader reads no
-  /// header of either, and so no duration (`frame_header_is_valid`,
-  /// `libavcodec/flac_parser.c` in FFmpeg 9.0.1).
-  #[error("the FLAC packet does not open with a frame's header every reader takes")]
+  /// seekable has no place to put it.
+  #[error("the FLAC packet does not open with a frame's header")]
   FlacNotAFrame,
+  /// FLAC: the frame is a valid one, whose number is coded in seven bytes:
+  /// its first sample's, past 31 bits, in a stream of blocks of sizes of
+  /// their own (RFC 9639, section 9.1.5) — past twelve hours at 48 kHz.
+  /// libFLAC decodes it. FFmpeg's reader reads no number of seven bytes
+  /// (`GET_UTF8`, `libavutil/common.h` in FFmpeg 9.0.1) and so no header
+  /// of the frame, and hands its packet over with the duration of the last
+  /// frame it read one of: another's, where the block size changes.
+  ///
+  /// The refusal leaves the timeline as it was. A recording that long is
+  /// written of blocks of one size, whose frames number themselves and
+  /// stay within six bytes, or as a new stream.
+  #[error(
+    "a valid FLAC frame codes that it begins at sample {coded}, in seven bytes, a number FFmpeg's reader does not read"
+  )]
+  FlacNumberUnread {
+    /// The sample the frame begins at, by the number it codes.
+    coded: u64,
+  },
   /// FLAC: the frame's header states another sample rate, channel count
   /// or bit depth than the stream's STREAMINFO, or a block past the
   /// greatest it states (RFC 9639, section 8.2): the frame is another
