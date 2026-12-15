@@ -440,7 +440,12 @@ impl<'a> Comment<'a> {
       if value.contains('\0') {
         each(at, CommentLoss::Nul);
       }
-      if as_read(value).contains(&b';') {
+      // Up to its first NUL, which is all the reader reads.
+      if value
+        .split('\0')
+        .next()
+        .is_some_and(|read| read.contains(';'))
+      {
         each(at, CommentLoss::Semicolon);
       }
       let renamed = renamed(name);
@@ -627,15 +632,6 @@ impl Scan<'_> {
     self.0 = &self.0[field.len() - digits.len() + count..];
     Some(sign * number)
   }
-}
-
-/// A value as FFmpeg's reader keeps it: up to its first NUL.
-fn as_read(value: &str) -> &[u8] {
-  let bytes = value.as_bytes();
-  bytes
-    .iter()
-    .position(|&byte| byte == 0)
-    .map_or(bytes, |nul| &bytes[..nul])
 }
 
 /// The name FFmpeg's reader gives a field named `name` in place of its
@@ -937,7 +933,7 @@ pub(crate) mod tests {
       ("00:00:01.0001", true),
       ("00:00:01.000\0", true),
       ("00:00:01.\x001", false),
-      ("\000:00:01.000", false),
+      ("\x0000:00:01.000", false),
       ("99:99:99.999", true),
       ("123:00:00.000", false),
       ("00:00:10", false),
