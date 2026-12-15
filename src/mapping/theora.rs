@@ -97,10 +97,10 @@ pub const COMMENT_PREFIX: &[u8; 7] = b"\x81theora";
 
 /// The most bytes a header packet has: the 16 bits FFmpeg's reader keeps
 /// a header's length in ([`HeaderRefusal::TheoraHeaderTooLong`]).
-pub const HEADER_PACKET_BYTES_MAX: usize = 65_535;
+pub(crate) const HEADER_PACKET_BYTES_MAX: usize = 65_535;
 
 /// The bytes of an identification header.
-pub const IDENTIFICATION_BYTES: usize = 42;
+pub(crate) const IDENTIFICATION_BYTES: usize = 42;
 
 /// The least width of a picture: FFmpeg's decoder opens no narrower one.
 const PICTURE_WIDTH_MIN: u32 = 18;
@@ -228,7 +228,7 @@ impl<'a> Headers<'a> {
 
 /// Whether a data packet holds a key frame, by its own first byte: `None`
 /// where that byte says it is a header.
-pub const fn is_key_frame(packet: &[u8]) -> Option<bool> {
+pub(crate) const fn is_key_frame(packet: &[u8]) -> Option<bool> {
   match packet {
     // A packet of no bytes repeats the frame before it.
     [] => Some(false),

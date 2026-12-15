@@ -80,11 +80,11 @@ pub const HEADER_BYTES: usize = 27;
 pub const SEGMENTS_MAX: usize = 255;
 /// The bytes of a full segment, and the lacing value that says a packet
 /// goes on.
-pub const SEGMENT_BYTES: usize = 255;
+pub(crate) const SEGMENT_BYTES: usize = 255;
 /// The most bytes a page's body holds: 255 segments of 255 bytes.
 pub const BODY_BYTES_MAX: usize = SEGMENTS_MAX * SEGMENT_BYTES;
 /// The most bytes a page's header holds, its segment table full.
-pub const HEADER_BYTES_MAX: usize = HEADER_BYTES + SEGMENTS_MAX;
+pub(crate) const HEADER_BYTES_MAX: usize = HEADER_BYTES + SEGMENTS_MAX;
 /// The most bytes a page holds: 65 307 (RFC 3533, section 6).
 pub const PAGE_BYTES_MAX: usize = HEADER_BYTES_MAX + BODY_BYTES_MAX;
 /// The largest packet that fits one page: a packet of 65 025 bytes needs a
@@ -621,11 +621,6 @@ impl<B: PageBuffer> LogicalStream<B> {
   /// Whether the stream has ended.
   pub const fn is_ended(&self) -> bool {
     matches!(self.life, Life::Ended)
-  }
-
-  /// The buffer, handed back.
-  pub fn into_buffer(self) -> B {
-    self.buffer
   }
 
   /// Lays `packet`, which ends at `position`, and answers the pages it

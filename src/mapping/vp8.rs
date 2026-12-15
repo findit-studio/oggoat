@@ -156,7 +156,7 @@ use crate::page::GranulePosition;
 pub const COMMENT_PREFIX: &[u8; 7] = b"OVP80\x02\x20";
 
 /// The bytes of the mapping's first packet.
-pub const FIRST_PACKET_BYTES: usize = 26;
+pub(crate) const FIRST_PACKET_BYTES: usize = 26;
 
 /// The most frames a position counts since a key frame: 27 bits.
 const DISTANCE_MAX: u64 = (1 << 27) - 1;
@@ -291,7 +291,7 @@ impl Timeline {
   /// tick late where the track ends on it or on a later frame of its run:
   /// the run's third or later, or its second where no frame was shown
   /// before it (see [the page](self#the-page)).
-  #[cfg(any(feature = "alloc", test))]
+  #[cfg(feature = "alloc")]
   pub(crate) const fn reads_late(&self) -> bool {
     self.run > if self.shown.is_some() { 2 } else { 1 }
   }

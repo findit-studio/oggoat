@@ -16,7 +16,7 @@
 //! | carry-less multiply, AArch64 | PMULL (`aes`), little-endian | the same folding |
 //!
 //! [`update`] takes the carry-less road where the processor has it and the
-//! run is long enough to pay for it ([`FOLD_BYTES_MIN`]), and the scalar
+//! run is long enough to pay for it (`FOLD_BYTES_MIN`), and the scalar
 //! road otherwise. With `std` the processor is asked at run time; without
 //! it, only a feature the build itself enables is used. Under Miri the
 //! scalar road is the only one: the interpreter does not model every
@@ -55,12 +55,12 @@
 //! of exactly 16.
 
 /// The generator polynomial, less its leading term `x³²`.
-pub const POLYNOMIAL: u32 = 0x04C1_1DB7;
+pub(crate) const POLYNOMIAL: u32 = 0x04C1_1DB7;
 
 /// The shortest run the carry-less road is taken for: four lanes of 16
 /// bytes. Below it the scalar road is at least as fast, and the folding
 /// has nothing to fold.
-pub const FOLD_BYTES_MIN: usize = 64;
+pub(crate) const FOLD_BYTES_MIN: usize = 64;
 
 /// The scalar road's tables: `TABLES[k][b]` is the register after the byte
 /// `b` and `k` bytes of zeros.
@@ -182,7 +182,7 @@ pub enum Road {
 
 impl Road {
   /// The road [`update`] takes on this processor for a run of
-  /// [`FOLD_BYTES_MIN`] bytes or more.
+  /// `FOLD_BYTES_MIN` bytes or more.
   pub fn taken() -> Self {
     #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), not(miri)))]
     if x86::found() {
@@ -206,7 +206,7 @@ static FOLDS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize:
 /// The register after `bytes` by carry-less folding, on the road
 /// [`Road::taken`] names — the one asking of the processor, so that the
 /// road named is the road run — or `None` where that is the scalar road.
-/// `bytes` holds [`FOLD_BYTES_MIN`] or more.
+/// `bytes` holds `FOLD_BYTES_MIN` or more.
 #[inline]
 #[allow(unreachable_code, unused_variables, unsafe_code)]
 fn folded(crc: u32, bytes: &[u8]) -> Option<u32> {
@@ -587,7 +587,7 @@ mod tests {
   }
 
   /// **`update` takes the fold where the processor has the multiply**: a
-  /// run of [`FOLD_BYTES_MIN`] bytes or more is folded — the dispatch's
+  /// run of `FOLD_BYTES_MIN` bytes or more is folded — the dispatch's
   /// trace grows — and answers the scalar checksum; a shorter one takes
   /// the tables. On a processor without the multiply, and under Miri,
   /// nothing folds.

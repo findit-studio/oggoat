@@ -33,7 +33,7 @@
 //! the caller's word:
 //!
 //! - **how many samples an audio packet holds** — an Opus packet's first
-//!   bytes ([`opus::packet_samples`]), a FLAC frame's header, a Vorbis
+//!   bytes (`opus::packet_samples`), a FLAC frame's header, a Vorbis
 //!   packet's mode and the block sizes of the setup header
 //!   ([`vorbis::Headers::block_size`]). A
 //!   stated duration is held to them ([`PacketRefusal::DurationDisagrees`]),
@@ -197,7 +197,8 @@ impl TickRate {
   /// Whether the ticks from `start` to `end` last `nanos` nanoseconds or
   /// longer: whether a page that opens at one and ends at the other spans
   /// a page duration.
-  pub const fn spans(&self, start: i64, end: i64, nanos: u128) -> bool {
+  #[cfg(any(feature = "alloc", test))]
+  pub(crate) const fn spans(&self, start: i64, end: i64, nanos: u128) -> bool {
     // (end − start) · seconds · 10⁹ ≥ nanos · ticks, exactly. The left is
     // below 2⁶⁴ · 2³² · 2³⁰ in magnitude, within 127 bits; the right is
     // whatever the product is, and where it passes what the left can be —
@@ -224,7 +225,8 @@ impl TickRate {
 
   /// Whether `left` ticks of this clock end before `right` ticks of
   /// `other`'s.
-  pub const fn precedes(&self, left: i64, other: &Self, right: i64) -> bool {
+  #[cfg(any(feature = "alloc", test))]
+  pub(crate) const fn precedes(&self, left: i64, other: &Self, right: i64) -> bool {
     // left · seconds / ticks < right · other.seconds / other.ticks, the
     // rates positive: each product is within 128 bits.
     (left as i128) * (self.seconds as i128) * (other.ticks as i128)

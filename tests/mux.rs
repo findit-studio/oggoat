@@ -231,10 +231,8 @@ fn a_stream_opens_with_every_tracks_first_page() {
     .collect();
   let mut muxer = Muxer::open(&tracks, Options::default()).expect("a table");
   assert_eq!(muxer.tracks(), 5);
-  assert!(muxer.headers_pending());
   let mut out = Vec::new();
   drain(muxer.headers().expect("header pages"), &mut out);
-  assert!(!muxer.headers_pending());
 
   let pages = support::pages(&out);
   let serials: Vec<u32> = pages.iter().map(|page| page.serial).collect();
@@ -405,7 +403,7 @@ fn a_comment_past_a_page_is_continued_across_pages() {
     .with_fields(&[("LYRICS", "")])
     .encoded_len()
     .expect("a comment");
-  let longest = "x".repeat(theora::HEADER_PACKET_BYTES_MAX - theora::COMMENT_PREFIX.len() - empty);
+  let longest = "x".repeat(65_535 - theora::COMMENT_PREFIX.len() - empty);
   for kind in KINDS {
     let words = if kind == Kind::Theora {
       &longest
@@ -1850,6 +1848,7 @@ fn fill<W: std::io::Write>(writer: &mut Writer<W>, frames: [u32; 2]) {
 
 /// The blocks of two FLAC tracks: one of 3 × 4096 samples and an MD5, and
 /// one of neither.
+#[cfg(feature = "std")]
 fn two_blocks() -> [flac::StreamInfo; 2] {
   let info = flac::StreamInfo::from_extradata(&Material::new().flac).expect("STREAMINFO");
   let handed = info

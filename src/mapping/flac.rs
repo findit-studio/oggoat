@@ -106,16 +106,16 @@ use super::{
 use crate::page::Placement;
 
 /// The bytes of a STREAMINFO block.
-pub const STREAMINFO_BYTES: usize = 34;
+pub(crate) const STREAMINFO_BYTES: usize = 34;
 
 /// The bytes of the mapping's first packet.
-pub const FIRST_PACKET_BYTES: usize = 51;
+pub(crate) const FIRST_PACKET_BYTES: usize = 51;
 
 /// The bytes of the block header a comment packet opens with.
-pub const COMMENT_PREFIX_BYTES: usize = 4;
+pub(crate) const COMMENT_PREFIX_BYTES: usize = 4;
 
 /// The most bytes a comment block holds: its length is 24 bits.
-pub const COMMENT_BYTES_MAX: usize = 0x00FF_FFFF;
+pub(crate) const COMMENT_BYTES_MAX: usize = 0x00FF_FFFF;
 
 /// The block header of a comment of `bytes` bytes, the stream's last
 /// metadata block: type 4, its flag set, and the length, most significant

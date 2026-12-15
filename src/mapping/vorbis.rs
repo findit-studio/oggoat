@@ -172,16 +172,6 @@ impl<'a> Headers<'a> {
     TickRate::new(self.sample_rate(), 1)
   }
 
-  /// The sizes of the short block and the long, in samples.
-  pub const fn block_sizes(&self) -> (u16, u16) {
-    (self.blocks.size(false), self.blocks.size(true))
-  }
-
-  /// The modes the setup header states.
-  pub const fn modes(&self) -> u8 {
-    self.blocks.modes.count
-  }
-
   /// The size of the block an audio packet is of, in samples, by the mode
   /// its first bits state: `None` of a packet that is no audio packet of
   /// the stream's modes. A packet after the stream's first gives a
@@ -199,12 +189,6 @@ impl<'a> Headers<'a> {
       cut: None,
     }
   }
-}
-
-/// Whether a packet is an audio packet: one of a byte at least, its
-/// first bit clear (the Vorbis I specification, 4.3.1).
-pub const fn is_audio(packet: &[u8]) -> bool {
-  matches!(packet, [first, ..] if *first & 1 == 0)
 }
 
 /// The bits `value` takes: the position of its highest set bit, zero of
@@ -862,8 +846,9 @@ pub(crate) mod tests {
     assert_eq!(headers.channels(), 2);
     assert_eq!(headers.sample_rate(), 44_100);
     assert_eq!(headers.tick_rate(), TickRate::new(44_100, 1));
-    assert_eq!(headers.block_sizes(), (256, 2048));
-    assert_eq!(headers.modes(), 2);
+    assert_eq!(headers.blocks.size(false), 256);
+    assert_eq!(headers.blocks.size(true), 2048);
+    assert_eq!(headers.blocks.modes.count, 2);
   }
 
   /// **Headers a reader would not open are refused by name**: extradata
@@ -1388,6 +1373,5 @@ pub(crate) mod tests {
         Err(PacketRefusal::VorbisNotAudio)
       );
     }
-    assert!(is_audio(&[0xFE]) && !is_audio(&[0xFF]));
   }
 }

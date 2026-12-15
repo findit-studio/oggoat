@@ -155,20 +155,10 @@ impl<'a> Picture<'a> {
     Ok(picture)
   }
 
-  /// The picture type.
-  pub const fn kind(&self) -> u32 {
-    self.kind
-  }
-
   /// The MIME type: `image/jpeg`, `image/png`, `image/gif`, `image/bmp`,
   /// `image/tiff` or `image/webp`.
   pub const fn mime(&self) -> &'static str {
     self.mime
-  }
-
-  /// The description.
-  pub const fn description(&self) -> &'a str {
-    self.description
   }
 
   /// The width, in pixels.
@@ -179,22 +169,6 @@ impl<'a> Picture<'a> {
   /// The height, in pixels.
   pub const fn height(&self) -> u32 {
     self.size.height
-  }
-
-  /// The depth, in bits a pixel: of a palette's image other than a BMP,
-  /// its colours' 24.
-  pub const fn depth(&self) -> u32 {
-    self.size.depth
-  }
-
-  /// The count of colours of an image of a palette, and 0 of another.
-  pub const fn colours(&self) -> u32 {
-    self.size.colours
-  }
-
-  /// The image.
-  pub const fn data(&self) -> &'a [u8] {
-    self.data
   }
 
   /// The bytes of the field's value: the block's, in base64 with padding.
@@ -1130,15 +1104,15 @@ mod tests {
     for (image, mime, size) in &images {
       for description in ["", "a", "ab", "abc"] {
         let picture = Picture::from_image(3, description, image).expect(mime);
-        assert_eq!((picture.kind(), picture.mime()), (3, *mime));
-        assert_eq!(picture.description(), description);
-        assert_eq!(picture.data(), &image[..]);
+        assert_eq!((picture.kind, picture.mime), (3, *mime));
+        assert_eq!(picture.description, description);
+        assert_eq!(picture.data, &image[..]);
         assert_eq!(
           [
-            picture.width(),
-            picture.height(),
-            picture.depth(),
-            picture.colours()
+            picture.size.width,
+            picture.size.height,
+            picture.size.depth,
+            picture.size.colours
           ],
           *size,
           "{mime}"

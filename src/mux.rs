@@ -1561,11 +1561,6 @@ impl Muxer {
       .map(|stream| stream.pages.is_ended())
   }
 
-  /// Whether the header pages are still to be read.
-  pub fn headers_pending(&self) -> bool {
-    self.phase == Phase::Headers
-  }
-
   /// Whether the stream has ended: [`Self::finish`]'s pages were read.
   pub fn is_finished(&self) -> bool {
     self.phase == Phase::Finished

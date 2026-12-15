@@ -94,11 +94,11 @@ use crate::picture::{self, Picture};
 pub const VENDOR: &str = concat!("oggoat ", env!("CARGO_PKG_VERSION"));
 
 /// The most chapters a comment numbers: 000 to 999.
-pub const CHAPTERS_MAX: usize = 1000;
+pub(crate) const CHAPTERS_MAX: usize = 1000;
 
 /// The first start a chapter cannot state: a hundred hours, in
 /// milliseconds. Its hours are two digits.
-pub const CHAPTER_START_END_MS: u64 = 100 * 60 * 60 * 1000;
+pub(crate) const CHAPTER_START_END_MS: u64 = 100 * 60 * 60 * 1000;
 
 /// The bytes of a chapter's start field: `CHAPTERnnn=HH:MM:SS.mmm`.
 const CHAPTER_START_BYTES: usize = 10 + 1 + 12;

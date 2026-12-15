@@ -2339,7 +2339,7 @@ fn a_theora_header_is_as_long_as_ffmpegs_reader_keeps() {
     tools.decode(&path)
   };
   let short = decoded(Comment::new().with_fields(&[("C", "c")]), "short.ogv");
-  let longest = value(theora::HEADER_PACKET_BYTES_MAX);
+  let longest = value(65_535);
   let fields = [("C", longest.as_str())];
   let long = Comment::new().with_fields(&fields);
   assert_eq!(
@@ -2359,7 +2359,7 @@ fn a_theora_header_is_as_long_as_ffmpegs_reader_keeps() {
     panic!("a Theora stream")
   };
   let mut setup = headers.setup().to_vec();
-  setup.resize(theora::HEADER_PACKET_BYTES_MAX, 0);
+  setup.resize(65_535, 0);
   let padded = theora::Headers::new(headers.identification(), &setup).expect("a setup header");
   let track = [Track::new(Serial::new(serial(0)), Codec::Theora(padded))];
   let mut writer = Writer::open(Vec::new(), &track, Options::default()).expect("a table");

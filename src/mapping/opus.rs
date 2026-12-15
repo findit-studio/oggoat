@@ -47,7 +47,7 @@
 //! The standard leaves a muxer no freedom over the positions: each grows
 //! by the samples of the packets completed, which a packet's own first
 //! bytes state, and by nothing else (section 4). So the [`Timeline`]
-//! reads each packet's samples from the packet ([`packet_samples`]) and
+//! reads each packet's samples from the packet (`packet_samples`) and
 //! holds the caller's times to them:
 //!
 //! - the **first** packet begins where its time says — at zero, or
@@ -109,7 +109,7 @@ pub const TAGS_PREFIX: &[u8; 8] = b"OpusTags";
 pub const TICK_RATE: TickRate = TickRate::new(48_000, 1);
 
 /// The most samples a packet holds: 120 ms (RFC 6716, section 3.2.5).
-pub const PACKET_SAMPLES_MAX: u32 = 5760;
+pub(crate) const PACKET_SAMPLES_MAX: u32 = 5760;
 
 /// The bytes of an `OpusHead` of mapping family 0.
 const HEAD_BYTES: usize = 19;
@@ -234,7 +234,7 @@ const fn is_ambisonic(channels: usize) -> bool {
 ///
 /// An Ogg packet of several Opus streams opens with the first stream's
 /// packet, which every other matches in duration (RFC 7845, section 3).
-pub const fn packet_samples(packet: &[u8]) -> Option<u32> {
+pub(crate) const fn packet_samples(packet: &[u8]) -> Option<u32> {
   let [toc, ..] = *packet else {
     return None;
   };
