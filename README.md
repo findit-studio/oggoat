@@ -47,40 +47,196 @@ use oggoat::{
   page::Serial,
 };
 
-// An encoder's extradata: an `OpusHead` of two channels, a pre-skip
-// of 312 samples, 48 kHz.
-let extradata = b"OpusHead\x01\x02\x38\x01\x80\xBB\x00\x00\x00\x00\x00";
-let fields = [("TITLE", "An example")];
-let chapters = [Chapter::new(0, 0).with_title("The first")];
-let track = Track::new(Serial::new(1), Codec::Opus(opus::Head::parse(extradata)?))
-  .with_comment(Comment::new().with_fields(&fields).with_chapters(&chapters));
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+  // An encoder's extradata: an `OpusHead` of two channels, a pre-skip
+  // of 312 samples, 48 kHz.
+  let extradata = b"OpusHead\x01\x02\x38\x01\x80\xBB\x00\x00\x00\x00\x00";
+  let fields = [("TITLE", "An example")];
+  let chapters = [Chapter::new(0, 0).with_title("The first")];
+  let track = Track::new(Serial::new(1), Codec::Opus(opus::Head::parse(extradata)?))
+    .with_comment(Comment::new().with_fields(&fields).with_chapters(&chapters));
 
-let mut muxer = Muxer::open(&[track], Options::default())?;
-let mut out = Vec::new();
-let mut pages = muxer.headers()?;
-while let Some(page) = pages.next() {
-  out.extend_from_slice(page.header());
-  out.extend_from_slice(page.body());
-}
-drop(pages);
+  let mut muxer = Muxer::open(&[track], Options::default())?;
+  let mut out = Vec::new();
+  let mut pages = muxer.headers()?;
+  while let Some(page) = pages.next() {
+    out.extend_from_slice(page.header());
+    out.extend_from_slice(page.body());
+  }
 
-// A packet of 20 ms, as its encoder times it: the first begins the
-// pre-skip before the stream's zero.
-let mut pages = muxer.write(0, Packet::new(&[0xF8, 0xFF, 0xFE], -312, 960))?;
-while let Some(page) = pages.next() {
-  out.extend_from_slice(page.header());
-  out.extend_from_slice(page.body());
-}
-drop(pages);
+  // A packet of 20 ms, as its encoder times it: the first begins the
+  // pre-skip before the stream's zero.
+  let mut pages = muxer.write(0, Packet::new(&[0xF8, 0xFF, 0xFE], -312, 960))?;
+  while let Some(page) = pages.next() {
+    out.extend_from_slice(page.header());
+    out.extend_from_slice(page.body());
+  }
 
-let mut pages = muxer.finish()?;
-while let Some(page) = pages.next() {
-  out.extend_from_slice(page.header());
-  out.extend_from_slice(page.body());
+  let mut pages = muxer.finish()?;
+  while let Some(page) = pages.next() {
+    out.extend_from_slice(page.header());
+    out.extend_from_slice(page.body());
+  }
+  Ok(())
 }
 ```
 
 `io::Writer` is the same over a sink, each call writing its pages. `page::LogicalStream` is the framing alone, for what brings its own packets and positions.
+
+## Copying another file's tags
+
+libvorbisfile and opusfile hand out a file's comment as its fields, each `NAME=value`, and a chapter and a picture are fields among them. Here they are not (`CommentRefusal::ChapterField`, `CommentRefusal::PictureField`): FFmpeg's reader makes a chapter or a picture of a field of their names and no tag, so a chapter is stated by its number and its start, and a picture by its image. This passes on every field of an ordinary file, read as libvorbisfile reads them:
+
+```rust
+use oggoat::{
+  comment::{Chapter, Comment},
+  picture::Picture,
+};
+use std::collections::BTreeMap;
+
+/// A field's value out of base64 (RFC 4648, section 4).
+fn base64(value: &str) -> Option<Vec<u8>> {
+  let mut bytes = Vec::with_capacity(value.len() / 4 * 3);
+  for group in value.trim_end_matches('=').as_bytes().chunks(4) {
+    let mut word = 0;
+    for (nth, &digit) in group.iter().enumerate() {
+      let six = match digit {
+        b'A'..=b'Z' => digit - b'A',
+        b'a'..=b'z' => digit - b'a' + 26,
+        b'0'..=b'9' => digit - b'0' + 52,
+        b'+' => 62,
+        b'/' => 63,
+        _ => return None,
+      };
+      word |= u32::from(six) << (18 - 6 * nth);
+    }
+    bytes.extend_from_slice(&word.to_be_bytes()[1..group.len()]);
+  }
+  Some(bytes)
+}
+
+/// The type, the description and the image of a picture block (RFC 9639,
+/// section 8.8). The MIME type, the size, the depth and the count of
+/// colours beside them are the image's own, and `Picture::from_image`
+/// reads them of it.
+fn picture(block: &[u8]) -> Option<(u32, &str, &[u8])> {
+  fn part(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (len, rest) = bytes.split_first_chunk()?;
+    rest.split_at_checked(u32::from_be_bytes(*len) as usize)
+  }
+  let (kind, rest) = block.split_first_chunk()?;
+  let (_mime, rest) = part(rest)?;
+  let (description, rest) = part(rest)?;
+  let (image, _) = part(rest.get(16..)?)?;
+  Some((u32::from_be_bytes(*kind), std::str::from_utf8(description).ok()?, image))
+}
+
+/// A chapter's number, and whether the field is its title's, of a name
+/// `CHAPTERnnn` or `CHAPTERnnnNAME`.
+fn chapter(name: &str) -> Option<(u16, bool)> {
+  let name = name.to_ascii_uppercase();
+  let number = name.strip_prefix("CHAPTER")?;
+  let (number, title) = match number.strip_suffix("NAME") {
+    Some(number) => (number, true),
+    None => (number, false),
+  };
+  let digits = number.len() == 3 && number.bytes().all(|digit| digit.is_ascii_digit());
+  digits.then_some((number.parse().ok()?, title))
+}
+
+/// A chapter's start, `HH:MM:SS.mmm`, in milliseconds.
+fn start(value: &str) -> Option<u64> {
+  let number = |at: std::ops::Range<usize>| value.get(at)?.parse::<u64>().ok();
+  let (hours, minutes) = (number(0..2)?, number(3..5)?);
+  let (seconds, ms) = (number(6..8)?, number(9..12)?);
+  let laid = format!("{hours:02}:{minutes:02}:{seconds:02}.{ms:03}") == value;
+  laid.then_some(((hours * 60 + minutes) * 60 + seconds) * 1000 + ms)
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+  // What `ov_comment` gives of a file: its vendor string, and its fields.
+  let vendor = "Xiph.Org libVorbis I 20200704 (Reducing Environment)";
+  let read = [
+    "TITLE=An example",
+    "ARTIST=Somebody",
+    "CHAPTER000=00:00:00.000",
+    "CHAPTER000NAME=The first",
+    "CHAPTER001=00:00:01.500",
+    "CHAPTER001NAME=The second",
+    "METADATA_BLOCK_PICTURE=AAAAAwAAAAlpbWFnZS9naWYAAAAJdGhlIGNvdmVyAAAAEAAAAAgAAAAYAAAABAAAABpH\
+     SUY4OWEQAAgAgQAAAAAA////AAAAAAAAOw==",
+  ];
+
+  let (mut fields, mut blocks) = (Vec::new(), Vec::new());
+  // The chapters by their numbers, the order a comment states them in.
+  let mut chapters: BTreeMap<u16, (Option<u64>, Option<(&str, &str)>)> = BTreeMap::new();
+  for field in read {
+    let (name, value) = field.split_once('=').ok_or("a field of no name")?;
+    if name.eq_ignore_ascii_case("METADATA_BLOCK_PICTURE") {
+      blocks.push(base64(value).ok_or("a picture of no base64")?);
+      continue;
+    }
+    match (chapter(name), start(value)) {
+      (Some((number, true)), _) => chapters.entry(number).or_default().1 = Some((name, value)),
+      (Some((number, false)), Some(at)) => chapters.entry(number).or_default().0 = Some(at),
+      // A field like any other: a chapter's start of another layout too,
+      // which the writer refuses by name where FFmpeg's reader reads one.
+      _ => fields.push((name, value)),
+    }
+  }
+  let chapters: Vec<Chapter<'_>> = chapters
+    .into_iter()
+    .filter_map(|(number, (start, title))| match (start, title) {
+      (Some(start), None) => Some(Chapter::new(number, start)),
+      (Some(start), Some((_, title))) => Some(Chapter::new(number, start).with_title(title)),
+      // A title of no chapter is a tag to FFmpeg's reader, and one here.
+      (None, title) => {
+        fields.extend(title);
+        None
+      }
+    })
+    .collect();
+  let pictures = blocks
+    .iter()
+    .map(|block| {
+      let (kind, description, image) = picture(block).ok_or("a picture block cut short")?;
+      Ok(Picture::from_image(kind, description, image)?)
+    })
+    .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
+
+  let comment = Comment::new()
+    .with_vendor(vendor)
+    .with_fields(&fields)
+    .with_pictures(&pictures)
+    .with_chapters(&chapters);
+
+  // What is written is what was read: the same fields, byte for byte, and
+  // nothing beside them.
+  let mut written = vec![0; comment.encoded_len()?];
+  comment.encode_into(&mut written)?;
+  let mut bytes = 8 + vendor.len();
+  for field in read {
+    let field = [&(field.len() as u32).to_le_bytes()[..], field.as_bytes()].concat();
+    assert!(written.windows(field.len()).any(|at| at == field));
+    bytes += field.len();
+  }
+  assert_eq!(written.len(), bytes);
+  Ok(())
+}
+```
+
+## Copying another file's packets
+
+A packet demuxed by libavformat is written with the time and the duration its `AVPacket` has, or as `Packet::without_duration` where that duration is zero, which is an `AVPacket`'s word for one not known. Of Ogg, MP4 and FLAC's own files that is all there is to do, but for what follows:
+
+- **An Ogg Vorbis file's short blocks after long ones** are timed late and short by libavformat's Ogg demuxer. Their ends are right, and the writer places them by those, and says so once a track (`Uncarried::VorbisPacketStarts`). There is nothing for the caller to do.
+- **An Ogg Vorbis file whose sound lies on one page** — up to a second of it, of FFmpeg's writer — is timed late whole. Its first packet, which gives no sample and belongs before zero, is stated at zero, and everything after it a first packet's duration late, but for the last packet's end, which is right. The packets tell such a file: the first is at zero, and the stream's are all of one `AVPacket.pos`. With `D` the first packet's duration, the caller writes every packet `D` earlier than it is stated, each lasting what it states, but the last, which lasts `D` more than it states: counted modulo 2³², as a duration below zero is stated 2³² too great. A last packet stated with no time is written `D` before the end the packet before it states, lasting `D`. Written as it comes, such a file is refused by name at a last packet of a duration below zero, has no time to write one at that states none, and is otherwise taken as sound that begins late, which the report says (`Uncarried::VorbisLateStart`).
+- **Matroska and WebM count milliseconds**, which state no sample. Of sound, the caller counts samples in their place: each packet begins where the one before it ended, which the codec's own rule answers of a packet that states no duration (`Timeline::place`, `Placed::end`), and lasts what it holds, the last less the samples its `AV_PKT_DATA_SKIP_SAMPLES` drops from its end. The count is held to the container's times:
+  - it begins at `-initial_padding` only where the container's own first time is that, within the container's rounding. A track that was cut, or starts late, begins at the container's time;
+  - a packet whose time is further from the count than that rounding comes after a gap, and is written at the container's time, where it is refused by name (`PacketRefusal::Gap`). The count run over the gap would move all the sound after it.
+
+  Of video, each frame is written at the tick nearest its time, with no duration.
+- **A range cut from a FLAC stream** is timed by the caller from zero, and keeps its frames as they are. Their numbers do not begin at zero, so it plays from its start in every reader, and libFLAC seeks in it elsewhere than asked or not at all: the report says so (`Uncarried::FlacNumberedFrom`).
 
 ## What it holds itself to
 
@@ -113,7 +269,7 @@ A page's CRC-32 (polynomial `0x04C11DB7`, not reflected) is folded by carry-less
 
 ## Tests
 
-The laws in `tests/` read what was written back through FFmpeg's Ogg demuxer and libavformat's API, opusfile, libvorbisfile, libFLAC, [symphonia] and the [`ogg`] crate, none of them a dependency of the library. Those that need FFmpeg look for `ffmpeg` and `ffprobe` on the `PATH`, or where `OGGOAT_FFMPEG` and `OGGOAT_FFPROBE` point, and one that finds no program, or a build without the encoder it needs, is skipped and says why. The libraries are read through four small programs, `ci/readers/`, which `ci/readers.sh` builds — opusfile's and libvorbisfile's against the libraries, libFLAC's against libFLAC 1.5.0 built from its release, libavformat's against the pinned FFmpeg's — and which `OGGOAT_OPUSFILE`, `OGGOAT_VORBISFILE`, `OGGOAT_FLAC` and `OGGOAT_AVFORMAT` point to; a law skips their reading, and says why, where they are not named. With `OGGOAT_READERS=required` a law that does not run, or skips a reader, fails: CI's `readers` lane sets it, over a pinned FFmpeg with every encoder the laws are about and the four readers built. opusfile and libvorbisfile read every file the laws write with an Opus or a Vorbis track — each its codec's first stream, the only one it opens — and hold it to the samples offered; libFLAC reads every FLAC track of a file the laws play, by its serial number, and checks the MD5 its STREAMINFO states. Two laws draw what they offer at random, packets and comments, and read all of it back; `OGGOAT_CASES` draws more. Which reader checks what, of which codec, is tabled at the head of `tests/readers.rs`.
+The laws in `tests/` read what was written back through FFmpeg's Ogg demuxer and libavformat's API, opusfile, libvorbisfile, libFLAC, [symphonia] and the [`ogg`] crate, none of them a dependency of the library. Those that need FFmpeg look for `ffmpeg` and `ffprobe` on the `PATH`, or where `OGGOAT_FFMPEG` and `OGGOAT_FFPROBE` point, and one that finds no program, or a build without the encoder it needs, is skipped and says why. The libraries are read through four small programs, `ci/readers/`, which `ci/readers.sh` builds — opusfile's and libvorbisfile's against the libraries, libFLAC's against libFLAC 1.5.0 built from its release, libavformat's against the pinned FFmpeg's — and which `OGGOAT_OPUSFILE`, `OGGOAT_VORBISFILE`, `OGGOAT_FLAC` and `OGGOAT_AVFORMAT` point to; a law skips their reading, and says why, where they are not named. With `OGGOAT_READERS=required` a law that does not run, or skips a reader, fails: CI's `readers` lane sets it, over a pinned FFmpeg with every encoder the laws are about and the four readers built. opusfile and libvorbisfile read every file the laws write with an Opus or a Vorbis track — each its codec's first stream, the only one it opens — and hold it to the samples offered; libFLAC reads every FLAC track of a file the laws play, by its serial number, and checks the MD5 its STREAMINFO states. A FLAC stream is sought in as well as played, and what each seek returns is held to what the stream plays from there. One law copies ordinary files — of seven encoders and five containers, with `tests/media/` the ones the pinned FFmpeg does not make — as libavformat demuxes them, and holds each copy's sound or pictures to the file's. Two laws draw what they offer at random, packets and comments, and read all of it back; `OGGOAT_CASES` draws more. Which reader checks what, of which codec, is tabled at the head of `tests/readers.rs`.
 
 #### License
 

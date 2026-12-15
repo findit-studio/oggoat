@@ -136,11 +136,67 @@
 //!   convert: unconverted, they disagree with the packets' samples and
 //!   are refused by name.
 //! - **The table in the order of the streams.** The streams' first pages
-//!   are written in the order of the table a muxer is opened with, which
-//!   is not reordered: a caller that muxes video with sound puts the
-//!   video track first ([`mux::Muxer::open`]).
+//!   are written in the order of the table a muxer is opened with, but a
+//!   Theora track's come first ([`mux`], on the order of the streams): a
+//!   caller that muxes other video with sound puts the video track first.
 //! - **A sink nothing else moves**, from [`io::Writer::open_seekable`] to
 //!   the end of [`io::Writer::finish`].
+//!
+//! # Copying the packets of another file
+//!
+//! A packet demuxed by libavformat is written with the time and the
+//! duration its `AVPacket` has, or as
+//! [`mapping::Packet::without_duration`] where that duration is zero,
+//! which is an `AVPacket`'s word for one not known. Of Ogg, MP4 and FLAC's
+//! own files that is all there is to do, but for what follows:
+//!
+//! - **An Ogg Vorbis file's short blocks after long ones** are timed late
+//!   and short by libavformat's Ogg demuxer. Their ends are right, and the
+//!   writer places them by those, and says so once a track
+//!   ([`mux::Uncarried::VorbisPacketStarts`]). There is nothing for the
+//!   caller to do.
+//! - **An Ogg Vorbis file whose sound lies on one page** — up to a second
+//!   of it, of FFmpeg's writer — is timed late whole. Its first packet,
+//!   which gives no sample and belongs before zero, is stated at zero, and
+//!   everything after it a first packet's duration late, but for the last
+//!   packet's end, which is right (`vorbis_packet`, `oggparsevorbis.c`
+//!   467–522 in FFmpeg 9.0.1). The packets tell such a file: the first is
+//!   at zero, and the stream's are all of one `AVPacket.pos`. With `D` the
+//!   first packet's duration, the caller writes every packet `D` earlier
+//!   than it is stated, each lasting what it states, but the last, which
+//!   lasts `D` more than it states: counted modulo 2³², as a duration
+//!   below zero is stated 2³² too great. A last packet stated with no time
+//!   is written `D` before the end the packet before it states, lasting
+//!   `D`. Written as it comes, such a file is refused by name at a last
+//!   packet of a duration below zero, has no time to write one at that
+//!   states none, and is otherwise taken as sound that begins late, which
+//!   the report says ([`mux::Uncarried::VorbisLateStart`]).
+//! - **Matroska and WebM count milliseconds**, which state no sample. Of
+//!   sound, the caller counts samples in their place: each packet begins
+//!   where the one before it ended, which the codec's own rule answers of
+//!   a packet that states no duration (a mapping's `Timeline::place`,
+//!   [`mapping::Placed::end`]), and lasts what it holds, the last less the
+//!   samples its `AV_PKT_DATA_SKIP_SAMPLES` drops from its end. The count
+//!   is held to the container's times:
+//!   - it begins at `-initial_padding` only where the container's own
+//!     first time is that, within the container's rounding. A track that
+//!     was cut, or starts late, begins at the container's time;
+//!   - a packet whose time is further from the count than that rounding
+//!     comes after a gap, and is written at the container's time, where it
+//!     is refused by name ([`mapping::PacketRefusal::Gap`]). The count run
+//!     over the gap would move all the sound after it.
+//!
+//!   Of video, each frame is written at the tick nearest its time, with no
+//!   duration.
+//! - **A range cut from a FLAC stream** is timed by the caller from zero,
+//!   and keeps its frames as they are. Their numbers do not begin at zero,
+//!   so it plays from its start in every reader, and libFLAC seeks in it
+//!   elsewhere than asked or not at all: the report says so
+//!   ([`mux::Uncarried::FlacNumberedFrom`]).
+//!
+//! A file's chapters and pictures are fields of its comment to
+//! libvorbisfile and opusfile, and are none to this crate
+//! ([`comment`]): the README works an example of passing them on.
 //!
 //! # Features
 //!
@@ -186,3 +242,8 @@ pub mod mapping;
 pub mod mux;
 pub mod page;
 pub mod picture;
+
+/// The README's examples, compiled and run as the crate's own are.
+#[cfg(all(doctest, feature = "std"))]
+#[doc = include_str!("../README.md")]
+struct Readme;
