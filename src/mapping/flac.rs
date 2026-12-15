@@ -37,6 +37,36 @@
 //! of a block past the greatest it states
 //! ([`PacketRefusal::FlacOtherStream`]).
 //!
+//! # One frame a packet
+//!
+//! A packet is one frame (RFC 9639, section 10.1), and the position counts
+//! one. libavformat's reader of FLAC's own files hands over more in one
+//! packet where its parser does not read a frame's header: it takes the
+//! frame for the end of the one before. So each frame whose number takes
+//! seven bytes ([below](self#the-number-a-frame-codes)) lies in the packet
+//! of the last frame of six, whose header and duration are that one
+//! frame's. Written so, the file would state that frame's samples alone,
+//! libFLAC would play them all, and FFmpeg none after the first frame's. A
+//! packet with a second frame in it is refused by name
+//! ([`PacketRefusal::FlacSecondFrame`]); it is not taken apart.
+//!
+//! A frame does not state its length, and what it codes may look like a
+//! header, so a second frame is known by all of these together: a sync
+//! code; behind it a whole header, its checksum right, of a frame of this
+//! stream; the number that follows the first frame's; and right before it
+//! the end of the first frame, by the checksum of sixteen bits that closes
+//! a frame. That checksum alone does not tell: it closes over two whole
+//! frames as it does over one. The sync code is looked for over the whole
+//! packet, sixty-four bytes at a time, and the rest is read only where one
+//! stands.
+//!
+//! What is left to chance: in coded bits that fall as they may, a good
+//! frame is taken for two at one byte in 2⁵⁷ at most — of two channels,
+//! and of a number of one byte; each further byte of the number makes it
+//! 256 times rarer. A second frame whose header is damaged, or whose
+//! number does not follow, is not found, and neither are other bytes
+//! behind a frame.
+//!
 //! # The number a frame codes
 //!
 //! A frame states where it begins a second time, in its own header: the
@@ -63,7 +93,8 @@
 //! 9.1.5). Such a frame is a frame, which libFLAC decodes; FFmpeg's reader
 //! takes no number of seven bytes, and gives the packet the duration of
 //! the last frame it read a header of, which is another's where the block
-//! size changes. It is refused by name ([`PacketRefusal::FlacNumberUnread`]).
+//! size changes — and decodes none of them. It is refused by name
+//! ([`PacketRefusal::FlacNumberUnread`]).
 //!
 //! What a number counts is read as libFLAC reads it: samples, where the
 //! frame's header says the block sizes vary or the STREAMINFO states two
@@ -457,6 +488,58 @@ impl Header {
       self.number * u64::from(info.block_sizes().1)
     }
   }
+
+  /// Where a second frame begins in `packet`, which this header opens, and
+  /// the sample it codes to begin at: the first place where the header of
+  /// a frame of the stream stands that codes the number after this one's,
+  /// and the bytes before it are a whole frame, its checksum closing it
+  /// ([the module](self#one-frame-a-packet)).
+  fn second_frame(&self, packet: &[u8], info: &StreamInfo) -> Option<(usize, u64)> {
+    let follows = self.first_sample(info) + u64::from(self.samples);
+    // The bytes the checksum of 16 bits has covered: no byte is summed
+    // twice, however many places pass for a header.
+    let (mut sum, mut summed) = (0, 0);
+    let mut from = 1;
+    while let Some(at) = next_sync(packet, from) {
+      from = at + 1;
+      let follows_on = Self::read(&packet[at..], info)
+        .is_some_and(|next| next.is_of(info) && next.first_sample(info) == follows);
+      if follows_on {
+        sum = crc16(sum, &packet[summed..at]);
+        summed = at;
+        if sum == 0 {
+          return Some((at, follows));
+        }
+      }
+    }
+    None
+  }
+}
+
+/// Where the next sync code of a frame begins in `bytes`, from `from` on:
+/// `0xFFF8` or `0xFFF9`.
+///
+/// Whole blocks are asked first whether they hold one at all, by byte
+/// operations alone, which the compiler makes wide: a frame holds none but
+/// its own in all but a few.
+fn next_sync(bytes: &[u8], from: usize) -> Option<usize> {
+  const BLOCK: usize = 64;
+  let is_sync = |first: u8, second: u8| (first == 0xFF) & (second & 0xFE == 0xF8);
+  let mut rest = bytes.get(from..)?;
+  while let Some(pairs) = rest.get(..=BLOCK) {
+    let held = pairs[..BLOCK]
+      .iter()
+      .zip(&pairs[1..])
+      .fold(0, |held, (&first, &second)| {
+        held | u8::from(is_sync(first, second))
+      });
+    if held != 0 {
+      break;
+    }
+    rest = &rest[BLOCK..];
+  }
+  let nth = rest.windows(2).position(|pair| is_sync(pair[0], pair[1]))?;
+  Some(bytes.len() - rest.len() + nth)
 }
 
 /// The sample rates a frame's header has a code for, from the code 1.
@@ -483,6 +566,22 @@ fn crc8(bytes: &[u8]) -> u8 {
     (0..8).fold(sum ^ byte, |sum, _| {
       if sum & 0x80 != 0 {
         sum << 1 ^ 0x07
+      } else {
+        sum << 1
+      }
+    })
+  })
+}
+
+/// The checksum a frame ends with, of the bytes before it, `sum` the one of
+/// those before `bytes`: sixteen bits, of the polynomial x¹⁶ + x¹⁵ + x² + 1,
+/// from zero. Over a whole frame, its own checksum the last two bytes, it is
+/// zero.
+fn crc16(sum: u16, bytes: &[u8]) -> u16 {
+  bytes.iter().fold(sum, |sum, &byte| {
+    (0..8).fold(sum ^ u16::from(byte) << 8, |sum, _| {
+      if sum & 0x8000 != 0 {
+        sum << 1 ^ 0x8005
       } else {
         sum << 1
       }
@@ -545,6 +644,9 @@ impl Timeline {
       return Err(PacketRefusal::FlacNumberUnread {
         coded: header.number,
       });
+    }
+    if let Some((at, coded)) = header.second_frame(packet.data(), &self.info) {
+      return Err(PacketRefusal::FlacSecondFrame { at, coded });
     }
     let samples = u64::from(header.samples);
     if let Some(stated) = packet.duration()
@@ -992,6 +1094,220 @@ pub(crate) mod tests {
         Err(PacketRefusal::FlacOtherStream)
       );
     }
+  }
+
+  /// A whole frame: the header `headed` makes and its subframe's, `behind`
+  /// of what the frame codes, and the checksum that closes it.
+  fn whole(header: Vec<u8>, behind: &[u8]) -> Vec<u8> {
+    let mut frame = [&header[..], behind].concat();
+    let sum = crc16(0, &frame);
+    frame.extend_from_slice(&sum.to_be_bytes());
+    frame
+  }
+
+  /// **The checksum that closes a frame is the format's**, over the first
+  /// frame RFC 9639 walks through (appendix D.1), in one part and in any
+  /// two; and it is zero over the frame with it, and over two such frames.
+  #[test]
+  fn the_checksum_that_closes_a_frame_is_the_formats() {
+    let frame = [
+      0xFF, 0xF8, 0x69, 0x18, 0x00, 0x00, 0xBF, 0x03, 0x58, 0xFD, 0x03, 0x12, 0x8B, 0xAA, 0x9A,
+    ];
+    for at in 0..=13 {
+      assert_eq!(crc16(crc16(0, &frame[..at]), &frame[at..13]), 0xAA9A);
+    }
+    assert_eq!(crc16(0, &frame), 0);
+    assert_eq!(crc16(0, &[frame, frame].concat()), 0);
+  }
+
+  /// **The next sync code is found wherever it stands**: in packets of
+  /// every length to three blocks of the scan, at every place, the last
+  /// two bytes among them; from its own place and from any before it, and
+  /// not from past it. One byte of it is none, nor are two that differ
+  /// from one in any bit but the last.
+  #[test]
+  fn the_next_sync_code_is_found_wherever_it_stands() {
+    let lens: &[usize] = if cfg!(miri) {
+      &[0, 1, 2, 65, 66]
+    } else {
+      &[0, 1, 2, 3, 63, 64, 65, 66, 127, 128, 129, 130, 194]
+    };
+    for &len in lens {
+      // Bytes that are half of one, whichever they stand beside.
+      for filler in [0x00, 0xF8, 0xFF] {
+        let mut packet = vec![filler; len];
+        for from in 0..=len + 1 {
+          assert_eq!(next_sync(&packet, from), None, "{filler:#x} {len} {from}");
+        }
+        for at in 0..len.saturating_sub(1) {
+          for second in [0xF8, 0xF9] {
+            packet[at..at + 2].copy_from_slice(&[0xFF, second]);
+            // Before a code of these, 0xFF and the filler may be one.
+            for from in [0, at.saturating_sub(64), at.saturating_sub(1), at] {
+              let first =
+                (from..=at).find(|&at| packet[at] == 0xFF && packet[at + 1] & 0xFE == 0xF8);
+              assert_eq!(
+                next_sync(&packet, from),
+                first,
+                "{filler:#x} {len} {at} {from}"
+              );
+            }
+            assert_eq!(next_sync(&packet, at + 1), None, "{filler:#x} {len} {at}");
+          }
+          packet[at..at + 2].fill(filler);
+        }
+      }
+    }
+    for bit in 0..16 {
+      let packet = (0xFFF8u16 ^ 1 << bit).to_be_bytes();
+      assert_eq!(next_sync(&packet, 0), (bit == 0).then_some(0), "bit {bit}");
+    }
+  }
+
+  /// **A packet of more than one frame is refused, by where the second
+  /// begins and the sample it codes**: of two frames and of seven, of a
+  /// first frame of any length, its second at each place of a block of
+  /// the scan; of streams whose numbers count frames and samples; of
+  /// numbers of each length, the second's the one longer among them, and
+  /// the one of seven bytes, behind which libavformat hands them over. The
+  /// timeline stays where it was, and takes the first frame alone. Where the
+  /// first frame's own number takes seven bytes, the packet is refused by
+  /// that, as the frame alone would be.
+  #[test]
+  fn a_packet_of_more_than_one_frame_is_refused_by_where_the_second_begins() {
+    let fixed = StreamInfo::from_extradata(&streaminfo(2, 44_100)).expect("a block");
+    let mut two_sizes = streaminfo(2, 44_100);
+    two_sizes[..2].copy_from_slice(&[0, 16]);
+    let two_sizes = StreamInfo::from_extradata(&two_sizes).expect("a block");
+    for (info, second_byte, per) in [(fixed, 0xF8, 4608), (fixed, 0xF9, 1), (two_sizes, 0xF8, 1)] {
+      let of =
+        |number: u64, behind: &[u8]| whole(headed([second_byte, 9, 0x18], 4608, number), behind);
+      let step = 4608 / per;
+      // The last number of one, of two … of six bytes, and the next.
+      for last in [
+        0u64,
+        0x7F,
+        0x7FF,
+        0xFFFF,
+        0x1F_FFFF,
+        0x3FF_FFFF,
+        0x7FFF_FFFF,
+      ] {
+        if per != 1 && last == 0x7FFF_FFFF {
+          // No frame of a stream of one size codes a number past it.
+          continue;
+        }
+        for behind in (0..130).step_by(if cfg!(miri) { 43 } else { 1 }) {
+          let first = of(last, &vec![0x55; behind]);
+          let (alone, _) = info
+            .timeline()
+            .place(&Packet::without_duration(&first, 0))
+            .expect("the first frame alone");
+          assert_eq!(alone.last, Some((4608, last * per + 4608)));
+          let next: Vec<u8> = (1..7)
+            .flat_map(|nth| of(last + nth * step, &[0x55; 9]))
+            .collect();
+          let one_more = of(last + step, &[]);
+          for joined in [&next, &one_more] {
+            assert_eq!(
+              info
+                .timeline()
+                .place(&Packet::without_duration(&[&first[..], joined].concat(), 0)),
+              Err(PacketRefusal::FlacSecondFrame {
+                at: first.len(),
+                coded: last * per + 4608,
+              }),
+              "{second_byte:#x} {last:#x} {behind}"
+            );
+          }
+        }
+      }
+      if per == 1 {
+        let coded = 1 << 31;
+        let long = [coded, coded + 4608].map(|number| of(number, &[0x55; 9]));
+        assert_eq!(
+          info
+            .timeline()
+            .place(&Packet::without_duration(&long.concat(), 0)),
+          Err(PacketRefusal::FlacNumberUnread { coded })
+        );
+      }
+    }
+  }
+
+  /// **A frame that codes what looks like a header is one frame**, and is
+  /// taken: where one of what a second frame is known by is wanting, and
+  /// everything else is there — its sync code, the checksum of its header,
+  /// a header of this stream, the number that follows, a subframe behind
+  /// it, or the end of a frame before it. With none wanting it is refused,
+  /// and so is a second frame behind any of these, by its own place.
+  #[test]
+  fn a_frame_that_codes_what_looks_like_a_header_is_one_frame() {
+    let info = StreamInfo::from_extradata(&streaminfo(2, 44_100)).expect("a block");
+    let first = whole(frame(4608, 7), &[0x55; 70]);
+    let next = frame(4608, 8);
+    let (sum, subframe) = (next.len() - 2, next.len() - 1);
+    let mut off = [next.clone(), next.clone(), next.clone()];
+    off[0][1] = 0xFA;
+    off[1][sum] ^= 1;
+    off[2][subframe] = 0x0E;
+    // Right in all but its sync code: the checksum is its own.
+    off[0][sum] = crc8(&off[0][..sum]);
+    let look_alikes = [
+      off.to_vec(),
+      vec![
+        // Another rate, other channels, another depth, a greater block.
+        headed([0xF8, 10, 0x18], 4608, 8),
+        headed([0xF8, 9, 0x08], 4608, 8),
+        headed([0xF8, 9, 0x1C], 4608, 8),
+        headed([0xF8, 9, 0x18], 4609, 8),
+        // The numbers beside the one that follows, and the same sample's
+        // number in a header that counts them the other way.
+        frame(4608, 6),
+        frame(4608, 7),
+        frame(4608, 9),
+        headed([0xF9, 9, 0x18], 4608, 8),
+        frame(4608, 8 * 4608),
+      ],
+    ]
+    .concat();
+    let fresh = info.timeline();
+    let place = |packet: &[u8]| {
+      fresh
+        .place(&Packet::without_duration(packet, 0))
+        .map(|(_, placed)| placed.end)
+    };
+    let refused = |at| {
+      Err(PacketRefusal::FlacSecondFrame {
+        at,
+        coded: 8 * 4608,
+      })
+    };
+    assert_eq!(
+      place(&whole([&first[..], &next].concat(), &[])),
+      refused(first.len())
+    );
+    let mut unclosed = first.clone();
+    unclosed[40] ^= 1;
+    for packet in look_alikes
+      .iter()
+      .map(|look_alike| [&first[..], look_alike].concat())
+      .chain([[&unclosed[..], &next].concat()])
+    {
+      let one = whole(packet, &[0x55; 33]);
+      assert_eq!(place(&one), Ok(4608), "{:02x?}", &one[first.len()..]);
+      assert_eq!(
+        place(&[&one[..], &next].concat()),
+        refused(one.len()),
+        "{:02x?}",
+        &one[first.len()..]
+      );
+    }
+    // Three headers that follow, none at a frame's end: the checksum of the
+    // bytes before each is carried on to the next.
+    let many = whole([&unclosed[..], &next, &next, &next].concat(), &[]);
+    assert_eq!(place(&many), Ok(4608));
+    assert_eq!(place(&[&many[..], &next].concat()), refused(many.len()));
   }
 
   /// **A frame of another stream than the STREAMINFO's is refused by

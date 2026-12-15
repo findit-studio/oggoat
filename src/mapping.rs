@@ -653,8 +653,9 @@ pub enum PacketRefusal {
   /// their own (RFC 9639, section 9.1.5) — past twelve hours at 48 kHz.
   /// libFLAC decodes it. FFmpeg's reader reads no number of seven bytes
   /// (`GET_UTF8`, `libavutil/common.h` in FFmpeg 9.0.1) and so no header
-  /// of the frame, and hands its packet over with the duration of the last
-  /// frame it read one of: another's, where the block size changes.
+  /// of the frame: it decodes no such frame, and hands its packet over with
+  /// the duration of the last frame it read a header of, another's where
+  /// the block size changes.
   ///
   /// The refusal leaves the timeline as it was. A recording that long is
   /// written of blocks of one size, whose frames number themselves and
@@ -664,6 +665,27 @@ pub enum PacketRefusal {
   )]
   FlacNumberUnread {
     /// The sample the frame begins at, by the number it codes.
+    coded: u64,
+  },
+  /// FLAC: the packet holds a second frame behind the first, and each
+  /// packet after the headers is one frame (RFC 9639, section 10.1).
+  /// libavformat's reader of FLAC's own files hands over such a packet
+  /// where its parser does not read the second frame's header: at the first
+  /// frame whose number takes seven bytes ([`Self::FlacNumberUnread`]),
+  /// with every frame after it. The packet states the first frame's
+  /// duration, and a reader would count and FFmpeg play that one alone.
+  ///
+  /// The refusal leaves the timeline as it was. The packet is not taken
+  /// apart: the bytes before [`at`](Self::FlacSecondFrame::at) are the
+  /// first frame, which is taken as a packet of its own (see
+  /// [`flac`](self::flac#one-frame-a-packet), on how the second is known).
+  #[error(
+    "the FLAC packet holds a second frame, from byte {at}, which codes that it begins at sample {coded}: a packet is one frame"
+  )]
+  FlacSecondFrame {
+    /// The byte of the packet the second frame begins at.
+    at: usize,
+    /// The sample it begins at, by the number it codes.
     coded: u64,
   },
   /// FLAC: the frame's header states another sample rate, channel count

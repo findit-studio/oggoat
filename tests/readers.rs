@@ -46,7 +46,7 @@ use oggoat::{
     EndRefusal, HeaderRefusal, Packet, PacketRefusal, Placed, flac, opus, theora, vorbis, vp8,
   },
   mux::{Codec, MuxOpenError, MuxRefusal, MuxReport, Muxer, Options, Sink, Track, Uncarried},
-  page::Serial,
+  page::{BODY_BYTES_MAX, GranulePosition, LogicalStream, Placement, Serial},
   picture::Picture,
 };
 use support::{
@@ -6227,6 +6227,141 @@ fn a_flac_stream_seeks_to_what_it_plays_or_its_numbers_are_reported() {
       // other samples, and one that fails.
       assert_eq!(came.contains(&Some(false)), first == 2, "{context}");
       assert_eq!(came.contains(&None), first != 0, "{context}");
+    }
+  }
+}
+
+/// **A packet libavformat joined of several FLAC frames is refused**
+/// (REVIEW-FINAL-5, 301): `tests/media/flake.flac` is the end of a stream
+/// Flake coded, of blocks it split as it pleased: three frames whose
+/// numbers take six bytes, and six whose numbers, from 2³¹ on, take
+/// seven. libavformat's demuxer reads no header of the six, and hands the
+/// file over in three packets, the last of them the third frame and the
+/// six after it, with the third's duration.
+///
+/// - Handed over as they come, the first two are taken, and the third is
+///   refused by name, where its second frame begins and at the sample that
+///   one codes ([`PacketRefusal::FlacSecondFrame`]).
+/// - Its first frame alone is taken in its place, and the next is refused
+///   as what it is ([`PacketRefusal::FlacNumberUnread`]). The file that
+///   ends there plays the same samples in FFmpeg as Flake's, which FFmpeg
+///   cuts at the same place, and in libFLAC.
+/// - The controls, the three packets laid on pages as they came, and the
+///   nine frames one to a packet, are what the refusals are for: of either
+///   FFmpeg plays the first three frames alone, for it decodes none whose
+///   number takes seven bytes, and libFLAC all nine.
+///
+/// Before this law the three were written with nothing said.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn a_packet_libavformat_joined_of_several_flac_frames_is_refused() {
+  let law = "a_packet_libavformat_joined_of_several_flac_frames_is_refused";
+  let Some(tools) = tools(law) else { return };
+  let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/media/flake.flac");
+  let dir = tempfile::tempdir().expect("a directory");
+  let path = dir.path().join("copy.ogg");
+  let demuxed = tools.probe(&file).demuxed(0);
+  let Codec::Flac(info) = codec(&demuxed.stream) else {
+    panic!("a FLAC stream");
+  };
+  // A range of a stream: of samples not counted, and timed from zero.
+  let info = info.with_total_samples(0, None).expect("no total");
+  let first = demuxed.packets[0].pts.expect("a time");
+  let mut packets: Vec<EncodedPacket> = demuxed
+    .packets
+    .into_iter()
+    .map(|packet| {
+      let pts = packet.pts.expect("a time") - first;
+      offered(packet.data, pts, packet.duration as u64, packet.key)
+    })
+    .collect();
+  let durations: Vec<u64> = packets.iter().map(|packet| packet.duration).collect();
+  assert_eq!(durations, [2048, 1024, 5120]);
+  assert_eq!(first + 8192, 1 << 31);
+  let joined = packets.pop().expect("a packet");
+
+  // Where the frames after it begin: each codes a first byte of 0xFE, and
+  // no two of the sync code and it stand elsewhere in these bytes.
+  let begins: Vec<usize> = (1..joined.data.len() - 4)
+    .filter(|&at| joined.data[at..at + 2] == [0xFF, 0xF9] && joined.data[at + 4] == 0xFE)
+    .collect();
+  assert_eq!(begins.len(), 6);
+  let third = &joined.data[..begins[0]];
+
+  let tracks = [Track::new(Serial::new(1), Codec::Flac(info))];
+  let mut writer = Writer::open(Vec::new(), &tracks, Options::default()).expect("a table");
+  let mut offer =
+    |data: &[u8], pts, duration| match writer.write(0, Packet::new(data, pts, duration)) {
+      Ok(()) => Ok(()),
+      Err(WriteError::Refused(MuxRefusal::Packet { refusal, .. })) => Err(refusal),
+      Err(error) => panic!("{error}"),
+    };
+  for packet in &packets {
+    assert_eq!(offer(&packet.data, packet.pts, packet.duration), Ok(()));
+  }
+  assert_eq!(
+    offer(&joined.data, joined.pts, joined.duration),
+    Err(PacketRefusal::FlacSecondFrame {
+      at: begins[0],
+      coded: 1 << 31
+    })
+  );
+  assert_eq!(offer(third, joined.pts, joined.duration), Ok(()));
+  let frame = |nth: usize, at: usize| {
+    let end = begins.get(nth + 1).copied().unwrap_or(joined.data.len());
+    &joined.data[at..end]
+  };
+  for (nth, &at) in begins.iter().enumerate() {
+    let refused = offer(frame(nth, at), 8192, 2048);
+    let Err(PacketRefusal::FlacNumberUnread { coded }) = refused else {
+      panic!("frame {nth}: {refused:?}");
+    };
+    assert!(coded >= 1 << 31, "frame {nth}: {coded}");
+  }
+  let (bytes, report) = writer.finish().expect("an end");
+  let coded = first as u64;
+  let numbered = Uncarried::FlacNumberedFrom { track: 0, coded };
+  assert_eq!(report.uncarried(), [numbered]);
+  std::fs::write(&path, &bytes).expect("the file");
+  libraries_play(&tools, &path, &[(Codec::Flac(info), [0, 2048, 8192])], law);
+  let ours = tools.raw(&path, false);
+  assert_eq!(ours.len(), 4 * 8192);
+  assert!(tools.raw(&file, false) == ours);
+
+  // The three laid as they came, and every frame in a packet of its own,
+  // behind the same headers: each on a page that states its end.
+  let read = read_back(&bytes);
+  let read = read[0].data();
+  let ends = [2048, 3072].into_iter().zip(&packets);
+  let ends: Vec<(&[u8], u64)> = ends.map(|(end, packet)| (&packet.data[..], end)).collect();
+  let behind = [2048, 3072, 8192].map(|end| [8192, 16_384].map(|from| from + end));
+  let mut behind: Vec<u64> = behind.concat();
+  behind.sort_unstable();
+  let frames = behind.into_iter().zip(&begins).enumerate();
+  let mut apart = [&ends[..], &[(third, 8192)]].concat();
+  apart.extend(frames.map(|(nth, (end, &at))| (frame(nth, at), end)));
+  for sound in [[&ends[..], &[(&joined.data, 8192)]].concat(), apart] {
+    let mut buffer = vec![0; BODY_BYTES_MAX];
+    let mut stream = LogicalStream::new(Serial::new(1), &mut buffer[..]).expect("a buffer");
+    let mut laid = Vec::new();
+    let headers = read[..2].iter().map(|&header| (header, 0));
+    for (data, position) in headers.chain(sound) {
+      let position = GranulePosition::new(position).expect("a position");
+      let mut pages = stream
+        .push(data, position, Placement::Alone)
+        .expect("a packet");
+      while let Some(page) = pages.next() {
+        laid.extend_from_slice(page.header());
+        laid.extend_from_slice(page.body());
+      }
+    }
+    let page = stream.finish().expect("an end");
+    laid.extend_from_slice(page.header());
+    laid.extend_from_slice(page.body());
+    std::fs::write(&path, laid).expect("the file");
+    assert!(tools.raw(&path, false) == ours);
+    if let Some(read) = tools.flac(&path, 1) {
+      assert_eq!((read["decoded"], read["errors"]), (3 * 8192, 0));
     }
   }
 }

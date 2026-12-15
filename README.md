@@ -237,6 +237,7 @@ A packet demuxed by libavformat is written with the time and the duration its `A
 
   Of video, each frame is written at the tick nearest its time, with no duration.
 - **A range cut from a FLAC stream** is timed by the caller from zero, and keeps its frames as they are. Their numbers do not begin at zero, so it plays from its start in every reader, and libFLAC seeks in it elsewhere than asked or not at all: the report says so (`Uncarried::FlacNumberedFrom`).
+- **A FLAC file past 2³¹ samples whose blocks vary in size** — twelve hours and more at 48 kHz, of Flake's writer; the reference encoder's and FFmpeg's blocks are of one size, whose frames number themselves and never reach it — is not handed over whole: libavformat's reader reads no frame's number of seven bytes, and hands every frame that codes one over in the packet of the last that does not. That packet is refused by name (`PacketRefusal::FlacSecondFrame`), and so is each such frame in a packet of its own (`PacketRefusal::FlacNumberUnread`), which FFmpeg does not decode. Everything before them is taken.
 
 ## What it holds itself to
 

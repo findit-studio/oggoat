@@ -197,6 +197,15 @@
 //!   so it plays from its start in every reader, and libFLAC seeks in it
 //!   elsewhere than asked or not at all: the report says so
 //!   ([`mux::Uncarried::FlacNumberedFrom`]).
+//! - **A FLAC file past 2³¹ samples whose blocks vary in size** — twelve
+//!   hours and more at 48 kHz, of Flake's writer — is not handed over
+//!   whole: libavformat's reader reads no frame's number of seven bytes,
+//!   and hands every frame that codes one over in the packet of the last
+//!   that does not. That packet is refused by name
+//!   ([`mapping::PacketRefusal::FlacSecondFrame`]), and so is each such
+//!   frame in a packet of its own
+//!   ([`mapping::PacketRefusal::FlacNumberUnread`]), which FFmpeg does not
+//!   decode. Everything before them is taken.
 //!
 //! A file's chapters and pictures are fields of its comment to
 //! libvorbisfile and opusfile, and are none to this crate
