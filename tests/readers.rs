@@ -2643,11 +2643,12 @@ fn vp8_reads_back_by_every_reader() {
 /// otherwise, and nowhere else**: every order of shown and invisible
 /// frames of up to six, a key frame first, each shown frame at the next
 /// tick for one, in pages of the default rules and in a page a packet,
-/// from zero, from a tick before it and from twenty after. Its invisible frames state the time of the frame shown after them for
-/// a tick, as libavcodec's libvpx wrapper states them; for no duration;
-/// for none stated, as libvpx itself; and a tick later, as a muxer that
-/// wants times to climb does. libavformat hands every shown frame back at
-/// its time for a tick, and the report names the invisible ones'
+/// from zero, from a tick before it and from twenty after. Its invisible
+/// frames state the time of the frame shown after them for a tick, as
+/// libavcodec's libvpx wrapper states them; for no duration; for none
+/// stated, as libvpx itself; and a tick later, as a muxer that wants
+/// times to climb does. libavformat hands every shown frame back at its
+/// time for a tick, and the report names the invisible ones'
 /// ([`Uncarried::InvisibleFrameTimes`]) exactly where it hands one back at
 /// another time, or for another duration, than it stated.
 ///
@@ -4036,12 +4037,12 @@ fn the_page_rules_change_the_pages_and_no_packet() {
 /// an encoder's delay from a last packet cut short, and FFmpeg's reads
 /// the first as the second, timing a last page forward from the page
 /// before and a first back from its own (`vorbis_packet`,
-/// `oggparsevorbis.c`), as it does FFmpeg's own file of the packets. Here a Vorbis stream's first page of
-/// packets is not its last, and the packet cut short has the last page to
-/// itself; Opus, whose reader times a first page back from its position
-/// even where it is the last, lies on one. FFmpeg reads every packet at
-/// the time and for the duration its encoder stated, and decodes every
-/// sample from the stream's zero to its end.
+/// `oggparsevorbis.c`), as it does FFmpeg's own file of the packets. Here
+/// a Vorbis stream's first page of packets is not its last, and the packet
+/// cut short has the last page to itself; Opus, whose reader times a first
+/// page back from its position even where it is the last, lies on one.
+/// FFmpeg reads every packet at the time and for the duration its encoder
+/// stated, and decodes every sample from the stream's zero to its end.
 #[test]
 #[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
 fn a_stream_with_no_page_duration_reads_at_the_encoders_times() {
@@ -5717,11 +5718,11 @@ fn what_a_sound_tracks_header_states_is_handed_back() {
 
 /// **What a video track's header states is handed back, or refused by
 /// name**: of libtheora's identification header, with pictures of other
-/// sizes and at other places in its frame, pixels of any shape, other rates, colour
-/// spaces, bitrates, revisions, pixel formats and key frame shifts, and
-/// of VP8 headers of other sizes and shapes, libavformat hands over the
-/// picture's size, the shape as its two terms, the clock and every
-/// frame's times ([`is_handed_back`]).
+/// sizes and at other places in its frame, pixels of any shape, other
+/// rates, colour spaces, bitrates, revisions, pixel formats and key frame
+/// shifts, and of VP8 headers of other sizes and shapes, libavformat hands
+/// over the picture's size, the shape as its two terms, the clock and
+/// every frame's times ([`is_handed_back`]).
 ///
 /// A header whose format does not allow it, or whose size FFmpeg does not
 /// take, is refused: a Theora picture that does not end in its frame's
@@ -6232,8 +6233,7 @@ fn a_picture_of_a_track_opusfile_does_not_open_is_not_judged_by_it() {
 /// and the duration, counted from the pages. Of one frame fewer the block
 /// states the total, 2³⁶ − 16, and nothing is reported.
 ///
-/// Before this law the last frame was refused, and the recording ended
-/// with it.
+/// Before this law the total was written as not known with nothing said.
 #[test]
 #[cfg_attr(miri, ignore = "runs the reader programs")]
 fn a_recording_of_more_samples_than_a_streaminfo_counts_is_reported() {

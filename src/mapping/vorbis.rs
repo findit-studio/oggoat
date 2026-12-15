@@ -35,13 +35,13 @@
 //!   is the long one, the block its window names in the bit after its
 //!   mode (4.3.1) — as FFmpeg's parser counts it
 //!   (`av_vorbis_parse_frame_flags`, `libavcodec/vorbis_parser.c` 216–265
-//!   in FFmpeg 9.0.1), which is the duration those encoders state. FFmpeg's reader reads it ending where
-//!   it ends, and lasting that long — but that it takes the short block
-//!   to lie before a packet of the short — and a first packet that lasts
-//!   otherwise, stated so, is reported by name
+//!   in FFmpeg 9.0.1), which is the duration those encoders state.
+//!   FFmpeg's reader reads it ending where it ends, and lasting that long
+//!   — but that it takes the short block to lie before a packet of the
+//!   short — and a first packet that lasts otherwise, stated so, is
+//!   reported by name
 //!   ([`Uncarried::VorbisFirstDuration`](crate::mux::Uncarried::VorbisFirstDuration)):
-//!   a decoder makes no sample of
-//!   it, and the stream plays as stated;
+//!   a decoder makes no sample of it, and the stream plays as stated;
 //! - a **later** packet begins where the one before it ended
 //!   ([`PacketRefusal::Gap`], [`PacketRefusal::Overlap`]) and lasts its
 //!   samples. One that states a duration states them, or, the stream's

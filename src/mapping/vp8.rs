@@ -972,9 +972,10 @@ mod tests {
   }
 
   /// **What the field cannot state is refused by name**: a packet of no
-  /// frame's tag — of two bytes, or of a version past 3 — a stream opening on a frame that is not a key frame, a frame that
-  /// ends before the stream's zero or past 32 bits, and a shown frame
-  /// that ends before the frame shown before it, or where it did.
+  /// frame's tag — of two bytes, or of a version past 3 — a stream opening
+  /// on a frame that is not a key frame, a frame that ends before the
+  /// stream's zero or past 32 bits, and a shown frame that ends before the
+  /// frame shown before it, or where it did.
   #[test]
   fn what_the_field_cannot_state_is_refused() {
     let fresh = timeline();
