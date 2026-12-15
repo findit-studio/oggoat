@@ -345,7 +345,8 @@ impl Header {
   /// most — RFC 9639 gives a sample's number a seventh, past 31 bits, and
   /// FFmpeg's reader takes none (`GET_UTF8`, `libavutil/common.h` in
   /// FFmpeg 9.0.1) — and the checksum of the header's own bytes, which
-  /// ends it.
+  /// ends it. The first subframe behind it is of a type that is not
+  /// reserved, which FFmpeg's reader takes no header without.
   fn read(packet: &[u8]) -> Option<Self> {
     let [0xFF, blocking @ (0xF8 | 0xF9), sizes, layout, coded @ ..] = packet else {
       return None;
@@ -398,7 +399,11 @@ impl Header {
     };
     let covered = packet.len() - rest.len();
     let sum = take(&mut rest, 1)?;
-    (u32::from(crc8(&packet[..covered])) == sum).then_some(Self {
+    // The first subframe's header: a bit of zero, and six of its type — a
+    // constant, the samples, a fixed predictor of an order to four, or a
+    // linear one — and one of the bits it wastes.
+    let subframe = matches!(take(&mut rest, 1)? >> 1, 0 | 1 | 8..=12 | 32..=63);
+    (u32::from(crc8(&packet[..covered])) == sum && subframe).then_some(Self {
       samples,
       number,
       varies: blocking & 1 != 0,
@@ -604,7 +609,8 @@ pub(crate) mod tests {
       _ => {}
     }
     frame.push(crc8(&frame));
-    frame.push(0xA5);
+    // A subframe of the samples themselves.
+    frame.push(2);
     frame
   }
 
@@ -716,7 +722,8 @@ pub(crate) mod tests {
   /// channels, its bit depth, and whether the block sizes vary.
   #[test]
   fn a_frames_header_is_read_field_by_field() {
-    let read = |packet: &[u8]| Header::read(packet).expect("a frame");
+    // A subframe of the samples themselves behind each.
+    let read = |packet: &[u8]| Header::read(&[packet, &[2]].concat()).expect("a frame");
     // The four frames RFC 9639 walks through, header checksums and all
     // (appendix D.1.4, D.2.7, D.2.8 and D.3.4): blocks of 1, 16, 3 and 24
     // samples, each stated in a byte after the frame's number.
@@ -824,7 +831,8 @@ pub(crate) mod tests {
   /// with its reserved bit set, a reserved block size, sample rate,
   /// channel assignment or bit depth, a coded number that is not one — or
   /// is one of seven bytes, which FFmpeg's reader does not take — a
-  /// header cut short at any byte, and one whose checksum is another's.
+  /// header cut short at any byte, one whose checksum is another's, and
+  /// one before a subframe of a reserved type.
   #[test]
   fn a_packet_that_is_not_a_frame_is_refused() {
     let timeline = StreamInfo::from_extradata(&streaminfo(2, 44_100))
@@ -874,14 +882,24 @@ pub(crate) mod tests {
       0xFF, 0xF9, 0x7D, 0x18, 0xE1, 0x80, 0x80, 0x12, 0x33, 0xAC, 0x44,
     ];
     wide.push(crc8(&wide));
-    for header in [&good[..good.len() - 1], &wide] {
+    wide.push(2);
+    for header in [&good, &wide] {
       assert!(Header::read(header).is_some());
       for len in 0..header.len() {
         assert_eq!(Header::read(&header[..len]), None, "{len} bytes");
       }
-      let mut off = header.to_vec();
-      *off.last_mut().expect("a checksum") ^= 0x10;
+      let (sum, subframe) = (header.len() - 2, header.len() - 1);
+      let mut off = header.clone();
+      off[sum] ^= 0x10;
       assert_eq!(Header::read(&off), None);
+      // Every type a subframe has: of each, the bit of no waste and of
+      // some.
+      for byte in 0..=255u8 {
+        let mut other = header.clone();
+        other[subframe] = byte;
+        let taken = matches!(byte, 0..=3 | 16..=25 | 64..=127);
+        assert_eq!(Header::read(&other).is_some(), taken, "{byte}");
+      }
     }
     assert!(Header::read(&spoiled(1, 0xF9)).is_some());
   }

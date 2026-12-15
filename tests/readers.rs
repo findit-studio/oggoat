@@ -2642,8 +2642,8 @@ fn vp8_reads_back_by_every_reader() {
 /// **An invisible frame's times are reported where they are read
 /// otherwise, and nowhere else**: every order of shown and invisible
 /// frames of up to six, a key frame first, each shown frame at the next
-/// tick for one, in pages of the default rules and in a page a packet.
-/// Its invisible frames state the time of the frame shown after them for
+/// tick for one, in pages of the default rules and in a page a packet,
+/// from zero, from a tick before it and from twenty after. Its invisible frames state the time of the frame shown after them for
 /// a tick, as libavcodec's libvpx wrapper states them; for no duration;
 /// for none stated, as libvpx itself; and a tick later, as a muxer that
 /// wants times to climb does. libavformat hands every shown frame back at
@@ -2665,55 +2665,61 @@ fn an_invisible_frames_times_are_reported_where_they_are_read_otherwise() {
   let header = vp8::Header::new(160, 120, (25, 1)).expect("a header");
   let tracks = [Track::new(Serial::new(1), Codec::Vp8(header))];
   let (mut kept, mut lost) = (0, 0);
-  for frames in 1..=6u32 {
-    for pattern in 0..1u32 << frames {
-      let hidden = |nth: u32| pattern >> nth & 1 == 1;
-      for (later, duration) in [(0, Some(1)), (0, None), (0, Some(0)), (1, Some(1))] {
-        for options in [Options::default(), Options::new().with_page_bytes(1)] {
-          let order: String = (0..frames)
-            .map(|nth| if hidden(nth) { 'h' } else { 'S' })
-            .collect();
-          let context = format!("{order}, +{later} for {duration:?}");
-          let mut writer = Writer::open(Vec::new(), &tracks, options).expect("a table");
-          let mut offered = Vec::new();
-          let mut shown = 0;
-          for nth in 0..frames {
-            let frame = synth::vp8_frame(nth == 0, !hidden(nth), u64::from(nth), 40);
-            let (pts, duration) = match hidden(nth) {
-              false => (shown, Some(1)),
-              // The stream's first frame states where it begins.
-              true if nth == 0 => (shown, duration),
-              true => (shown + later, duration),
-            };
-            let packet = match duration {
-              Some(duration) => Packet::new(&frame, pts, duration),
-              None => Packet::without_duration(&frame, pts),
-            };
-            writer
-              .write(0, packet)
-              .unwrap_or_else(|error| panic!("{context}: frame {nth}: {error}"));
-            offered.push((hidden(nth), pts, duration));
-            shown += i64::from(!hidden(nth));
-          }
-          let (bytes, report) = writer.finish().expect("an end");
-          std::fs::write(&path, bytes).expect("the file");
-          let Some(read) = tools.avformat_packets(&path) else {
-            return;
+  let orders = (1..=6u32).flat_map(|frames| (0..1u32 << frames).map(move |order| (frames, order)));
+  for (start, (frames, pattern)) in [0, -1, 20]
+    .into_iter()
+    .flat_map(|start| orders.clone().map(move |order| (start, order)))
+  {
+    let hidden = |nth: u32| pattern >> nth & 1 == 1;
+    // No position states an invisible frame before zero.
+    if start < 0 && hidden(0) {
+      continue;
+    }
+    for (later, duration) in [(0, Some(1)), (0, None), (0, Some(0)), (1, Some(1))] {
+      for options in [Options::default(), Options::new().with_page_bytes(1)] {
+        let order: String = (0..frames)
+          .map(|nth| if hidden(nth) { 'h' } else { 'S' })
+          .collect();
+        let context = format!("{order} from {start}, +{later} for {duration:?}");
+        let mut writer = Writer::open(Vec::new(), &tracks, options).expect("a table");
+        let mut offered = Vec::new();
+        let mut shown = start;
+        for nth in 0..frames {
+          let frame = synth::vp8_frame(nth == 0, !hidden(nth), u64::from(nth), 40);
+          let (pts, duration) = match hidden(nth) {
+            false => (shown, Some(1)),
+            // The stream's first frame states where it begins.
+            true if nth == 0 => (shown, duration),
+            true => (shown + later, duration),
           };
-          let packets = &read.streams[0].packets;
-          assert_eq!(packets.len(), offered.len(), "{context}");
-          let mut differs = false;
-          for (read, (hidden, pts, duration)) in packets.iter().zip(offered) {
-            let same =
-              read.pts == pts && duration.is_none_or(|duration| read.duration == duration as i64);
-            assert!(hidden || same, "{context}: {read:?}");
-            differs |= !same;
-          }
-          let entry = [Uncarried::InvisibleFrameTimes { track: 0 }];
-          let expected = if differs { &entry[..] } else { &[] };
-          assert_eq!(report.uncarried(), expected, "{context}: {packets:?}");
-          *if differs { &mut lost } else { &mut kept } += 1;
+          let packet = match duration {
+            Some(duration) => Packet::new(&frame, pts, duration),
+            None => Packet::without_duration(&frame, pts),
+          };
+          writer
+            .write(0, packet)
+            .unwrap_or_else(|error| panic!("{context}: frame {nth}: {error}"));
+          offered.push((hidden(nth), pts, duration));
+          shown += i64::from(!hidden(nth));
         }
+        let (bytes, report) = writer.finish().expect("an end");
+        std::fs::write(&path, bytes).expect("the file");
+        let Some(read) = tools.avformat_packets(&path) else {
+          return;
+        };
+        let packets = &read.streams[0].packets;
+        assert_eq!(packets.len(), offered.len(), "{context}");
+        let mut differs = false;
+        for (read, (hidden, pts, duration)) in packets.iter().zip(offered) {
+          let same =
+            read.pts == pts && duration.is_none_or(|duration| read.duration == duration as i64);
+          assert!(hidden || same, "{context}: {read:?}");
+          differs |= !same;
+        }
+        let entry = [Uncarried::InvisibleFrameTimes { track: 0 }];
+        let expected = if differs { &entry[..] } else { &[] };
+        assert_eq!(report.uncarried(), expected, "{context}: {packets:?}");
+        *if differs { &mut lost } else { &mut kept } += 1;
       }
     }
   }
@@ -6271,6 +6277,307 @@ fn a_recording_of_more_samples_than_a_streaminfo_counts_is_reported() {
     }
     if let Some(read) = tools.flac_comment(&path, 1) {
       assert_eq!(read.map(|read| read.total), Ok(total));
+    }
+  }
+}
+
+/// What libavformat hands over of the file `bytes` of one track, written
+/// to `path`: each packet's time, its duration and whether it is a key
+/// frame.
+fn times_read(tools: &Tools, path: &Path, bytes: &[u8]) -> Option<Vec<(i64, i64, bool)>> {
+  std::fs::write(path, bytes).expect("the file");
+  let read = tools.avformat_packets(path)?;
+  let packets = read.streams[0].packets.iter();
+  Some(
+    packets
+      .map(|read| (read.pts, read.duration, read.key))
+      .collect(),
+  )
+}
+
+/// The times, durations and key flags of `packets`, as offered.
+fn times_offered(packets: &[EncodedPacket]) -> Vec<(i64, i64, bool)> {
+  packets
+    .iter()
+    .map(|packet| (packet.pts, packet.duration as i64, packet.key))
+    .collect()
+}
+
+/// Offers `packets` as a track of `codec`, and answers the last's refusal:
+/// those before it are taken.
+fn refuses_last(codec: Codec<'_>, packets: &[EncodedPacket]) -> PacketRefusal {
+  let tracks = [Track::new(Serial::new(1), codec)];
+  let mut writer = Writer::open(Vec::new(), &tracks, Options::default()).expect("a table");
+  let (last, before) = packets.split_last().expect("a packet");
+  let mut offer = |packet: &EncodedPacket| {
+    writer.write(0, Packet::new(&packet.data, packet.pts, packet.duration))
+  };
+  for packet in before {
+    offer(packet).expect("a packet");
+  }
+  match offer(last) {
+    Err(WriteError::Refused(MuxRefusal::Packet { track: 0, refusal })) => refusal,
+    taken => panic!("the last packet: {taken:?}"),
+  }
+}
+
+/// **A stream whose first packet passes a page begins where it was
+/// offered**: an Opus stream, and a Vorbis one, of two packets and of
+/// three, from zero and from later, its first packet of as many bytes as a
+/// page holds and of more. libavformat learns where a sound stream begins
+/// from the first page a packet ends on, and not from the stream's last:
+/// where the packets all end on one, that one leaves before the last
+/// ([`Muxer::finish`]).
+///
+/// Before this law that page was the last where the first packet had begun
+/// on one before it: libavformat read the Opus stream from zero, and the
+/// Vorbis one's second packet with no time.
+#[test]
+#[cfg_attr(miri, ignore = "runs the reader programs")]
+fn a_stream_whose_first_packet_passes_a_page_begins_where_it_was_offered() {
+  let law = "a_stream_whose_first_packet_passes_a_page_begins_where_it_was_offered";
+  let Some(tools) = tools(law) else { return };
+  let dir = tempfile::tempdir().expect("a directory");
+  let path = dir.path().join("first.ogg");
+  let head = synth::opus_head(2, 0);
+  let opus = Codec::Opus(opus::Head::parse(&head).expect("a head"));
+  // One frame of silence, and padding behind it, its count of bytes in
+  // steps of 254 (RFC 6716, section 3.2.5).
+  let silence = |len: usize| {
+    let (full, rest) = ((len - 5) / 255, (len - 5) % 255);
+    let mut data = vec![0xFB, 0x41];
+    data.resize(2 + full, 255);
+    data.extend([rest as u8, 0xFF, 0xFE]);
+    data.resize(len, 0);
+    data
+  };
+  let identification = synth::vorbis_identification(2, 44_100);
+  let setup = synth::vorbis_setup(0);
+  let headers = vorbis::Headers::new(&identification, &setup).expect("headers");
+  for len in [400, 65_024, 65_025, 65_219, 200_000] {
+    for start in [0, 1000] {
+      for packets in 2..=3 {
+        let context = format!("{packets} packets from {start}, the first of {len} bytes");
+        let first = [silence(len), vec![0xF8, 0xFF, 0xFE], vec![0xF8, 0xFF, 0xFE]];
+        let sound: Vec<EncodedPacket> = (start..)
+          .step_by(960)
+          .zip(first)
+          .take(packets)
+          .map(|(pts, data)| offered(data, pts, 960, true))
+          .collect();
+        let report = is_handed_back(&tools, &path, &context, (opus, 1), &sound);
+        assert_eq!(report.uncarried(), [], "{context}");
+        let block = |long, seed, len| synth::vorbis_packet(false, long, seed, len);
+        let sound = [
+          offered(block(false, 1, len), start - 128, 128, true),
+          offered(block(true, 2, 433), start, 576, true),
+          offered(
+            synth::vorbis_packet(true, true, 3, 433),
+            start + 576,
+            1024,
+            true,
+          ),
+        ];
+        let sound = &sound[..packets];
+        let (bytes, report) = written(Codec::Vorbis(headers), 1, sound);
+        assert_eq!(report.uncarried(), [], "{context}");
+        if let Some(read) = times_read(&tools, &path, &bytes) {
+          assert_eq!(read, times_offered(sound), "{context}");
+        }
+      }
+    }
+  }
+}
+
+/// **A Vorbis block follows the one its window names, or is refused by
+/// name**: the encoder's packets, of both blocks, are handed back at their
+/// times, and play as many samples by libvorbisfile. A long block whose
+/// window names another than the packet before it is refused
+/// ([`PacketRefusal::VorbisBlockBefore`]): where the packets between two
+/// were dropped, and where the window's bit is another. The file the last
+/// would make is made here, and libavformat reads the packet as other
+/// samples than it holds.
+///
+/// Before this law both were written with nothing said.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn a_vorbis_block_follows_the_one_its_window_names_or_is_refused() {
+  let law = "a_vorbis_block_follows_the_one_its_window_names_or_is_refused";
+  let Some(tools) = tools(law) else { return };
+  if !tools.encodes(law, &["libvorbis"]) {
+    return;
+  }
+  let clicks = tools.encode(&[CLICKS], &["-c:a", "libvorbis"]);
+  let path = clicks.dir.path().join("blocks.ogg");
+  let headers = vorbis::Headers::from_extradata(&clicks.streams[0].extradata).expect("headers");
+  let codec = Codec::Vorbis(headers);
+  let block = |packet: &EncodedPacket| headers.block_size(&packet.data).expect("audio");
+  let (short, long) = (256, 2048);
+  // A long block after a short one, and the last long one before it.
+  let packets = &clicks.packets;
+  let after = (2..packets.len())
+    .rfind(|&nth| block(&packets[nth]) == long && block(&packets[nth - 1]) == short)
+    .expect("a long block after a short one");
+  let before = (0..after)
+    .rfind(|&nth| block(&packets[nth]) == long)
+    .expect("a long block before it");
+  is_handed_back(&tools, &path, "the encoder's", (codec, 1), packets);
+
+  let mut dropped = packets[..=before].to_vec();
+  dropped.push(EncodedPacket {
+    pts: packets[before + 1].pts,
+    duration: 1024,
+    ..packets[after].clone()
+  });
+  let refused = |named, previous| PacketRefusal::VorbisBlockBefore { named, previous };
+  assert_eq!(refuses_last(codec, &dropped), refused(short, long));
+
+  // The bit after the packet's type and its mode, of two.
+  let mut changed = packets[..=after].to_vec();
+  changed[after].data[0] ^= 4;
+  assert_eq!(refuses_last(codec, &changed), refused(long, short));
+  let (bytes, _) = written(codec, 1, packets);
+  let bytes = rewritten(&bytes, &packets[after].data, &changed[after].data);
+  if let Some(read) = times_read(&tools, &path, &bytes) {
+    let samples = packets[after].duration as i64;
+    assert_eq!((read[after].1, samples), (1024, 576));
+  }
+}
+
+/// **A packet no decoder takes for a frame is refused by name**, where
+/// libavformat would read it otherwise than offered: a FLAC frame whose
+/// first subframe is of a reserved type ([`PacketRefusal::FlacNotAFrame`]),
+/// and a VP8 packet of fewer bytes than a frame's tag, or of a version the
+/// format does not have ([`PacketRefusal::Vp8NotAFrame`]). The frames
+/// beside them are handed back. The files the FLAC frame and the VP8
+/// version would make are made here: libavformat reads the one for no
+/// time at all, and the other by the key flag of the frame before it.
+///
+/// Before this law all were written with nothing said.
+#[test]
+#[cfg_attr(miri, ignore = "runs the reader programs")]
+fn a_packet_no_decoder_takes_for_a_frame_is_refused() {
+  let law = "a_packet_no_decoder_takes_for_a_frame_is_refused";
+  let Some(tools) = tools(law) else { return };
+  let dir = tempfile::tempdir().expect("a directory");
+  let path = dir.path().join("frames.ogg");
+  let block = synth::flac_streaminfo(2, 44_100, 16);
+  let flac = Codec::Flac(flac::StreamInfo::from_extradata(&block).expect("a block"));
+  // A last block shorter than those before it.
+  let frames: Vec<EncodedPacket> = [4096u32, 1000]
+    .into_iter()
+    .enumerate()
+    .map(|(nth, samples)| {
+      let data = synth::flac_silence(samples, nth as u64, 2, 16);
+      offered(data, nth as i64 * 4096, u64::from(samples), true)
+    })
+    .collect();
+  let vp8 = Codec::Vp8(vp8::Header::new(160, 120, (25, 1)).expect("a header"));
+  let pictures: Vec<EncodedPacket> = (0..3)
+    .map(|nth| {
+      offered(
+        synth::vp8_frame(nth == 0, true, nth, 50),
+        nth as i64,
+        1,
+        nth == 0,
+      )
+    })
+    .collect();
+  // The subframe's type, behind the header's six bytes, and the version,
+  // behind the tag's first bit.
+  let cases = [
+    (flac, &frames, 6, 4, PacketRefusal::FlacNotAFrame),
+    (vp8, &pictures, 0, 8, PacketRefusal::Vp8NotAFrame),
+  ];
+  for (codec, packets, at, bit, refusal) in cases {
+    let context = format!("{refusal:?}");
+    let (bytes, report) = written(codec, 1, packets);
+    assert_eq!(report.uncarried(), [], "{context}");
+    let read = times_read(&tools, &path, &bytes);
+    assert_eq!(
+      read.unwrap_or(times_offered(packets)),
+      times_offered(packets),
+      "{context}"
+    );
+    let mut changed = packets[..2].to_vec();
+    changed[1].data[at] ^= bit;
+    assert_eq!(refuses_last(codec, &changed), refusal);
+    let bytes = rewritten(&bytes, &packets[1].data, &changed[1].data);
+    if let Some(read) = times_read(&tools, &path, &bytes) {
+      assert_ne!(read, times_offered(packets), "{context}");
+    }
+  }
+  for len in 0..3 {
+    let mut short = pictures[..2].to_vec();
+    short[1].data.truncate(len);
+    assert_eq!(refuses_last(vp8, &short), PacketRefusal::Vp8NotAFrame);
+  }
+}
+
+/// **A VP8 frame after a gap right after a run of three invisible frames
+/// or more is refused** ([`PacketRefusal::Vp8GapAfterRun`]): after a run of
+/// two it is handed back at its time, with every frame before it, and
+/// after a longer run it is in step, and not after a gap. The file it would
+/// make is made here, of the one in step: libavformat reads the run's third
+/// frame, and those after it, at the time of the frame after the gap.
+///
+/// Before this law it was written with nothing said.
+#[test]
+#[cfg_attr(miri, ignore = "runs the reader programs")]
+fn a_vp8_frame_after_a_gap_and_a_long_run_is_refused() {
+  let law = "a_vp8_frame_after_a_gap_and_a_long_run_is_refused";
+  let Some(tools) = tools(law) else { return };
+  let dir = tempfile::tempdir().expect("a directory");
+  let path = dir.path().join("run.ogg");
+  let codec = Codec::Vp8(vp8::Header::new(160, 120, (25, 1)).expect("a header"));
+  for run in 1..=6i64 {
+    // Three frames shown, the run, and a frame shown `gap` ticks after
+    // it, and one more.
+    let frames = |gap: i64| -> Vec<EncodedPacket> {
+      let shown = (0..3).map(|at| (at, true));
+      let hidden = (0..run).map(|_| (3, false));
+      let after = [(3 + gap, true), (4 + gap, true)];
+      let times = shown.chain(hidden).chain(after).enumerate();
+      times
+        .map(|(nth, (pts, shown))| {
+          let data = synth::vp8_frame(nth == 0, shown, nth as u64, 50);
+          offered(data, pts, 1, nth == 0)
+        })
+        .collect()
+    };
+    for gap in [0, 1, 5] {
+      let packets = frames(gap);
+      if gap > 0 && run > 2 {
+        assert_eq!(
+          refuses_last(codec, &packets[..packets.len() - 1]),
+          PacketRefusal::Vp8GapAfterRun {
+            pts: 3 + gap,
+            bridge: 3
+          }
+        );
+        continue;
+      }
+      let (bytes, report) = written(codec, 1, &packets);
+      assert_eq!(report.uncarried(), [], "a run of {run}, +{gap}");
+      if let Some(read) = times_read(&tools, &path, &bytes) {
+        assert_eq!(read, times_offered(&packets), "a run of {run}, +{gap}");
+      }
+    }
+    if run > 2 {
+      let (mut bytes, _) = written(codec, 1, &frames(0));
+      // The pages from the one the frame after the run ends on.
+      for page in support::pages(&bytes.clone()) {
+        if page.granule >> 32 > 3 && page.granule >> 30 & 3 == 3 {
+          let later = page.granule + (5 << 32);
+          bytes[page.at + 6..page.at + 14].copy_from_slice(&later.to_le_bytes());
+        }
+      }
+      if let Some(read) = times_read(&tools, &path, &resealed(bytes)) {
+        let times: Vec<i64> = read.iter().map(|read| read.0).collect();
+        let late = std::iter::repeat_n(8, run as usize - 2);
+        let expected = [0, 1, 2, 3, 3].into_iter().chain(late).chain([8, 9]);
+        assert_eq!(times, expected.collect::<Vec<_>>(), "a run of {run}");
+      }
     }
   }
 }

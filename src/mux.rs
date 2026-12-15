@@ -1030,12 +1030,13 @@ impl Timeline {
   /// FFmpeg's reader times the packets of a last page one after another
   /// from the page before, and those of any other page back from its
   /// position. Video's always do — a frame after a gap is timed so — and
-  /// Vorbis's and Opus's where the page held is the stream's first page
-  /// of data, from which the reader learns where the stream begins.
-  const fn ends_apart(&self, first_page_held: bool) -> bool {
+  /// Vorbis's and Opus's where no page that states a position has left
+  /// before the page held, from which the reader then learns where the
+  /// stream begins.
+  const fn ends_apart(&self, begun: bool) -> bool {
     match self {
       Self::Theora(_) | Self::Vp8(_) => true,
-      Self::Vorbis(_) | Self::Opus(_) => first_page_held,
+      Self::Vorbis(_) | Self::Opus(_) => !begun,
       Self::Flac(_) => false,
     }
   }
@@ -1079,8 +1080,9 @@ struct Stream {
   previous_start: Option<i64>,
   /// Where the last packet ended, or `None` before any.
   end: Option<i64>,
-  /// The pages the track had handed out when its header pages had left.
-  data_from: u64,
+  /// Whether a page that a packet ends on, behind the header pages, has
+  /// left: a reader has where the stream begins from it.
+  begun: bool,
   /// Whether the track ended with a packet cut short, which ends it.
   cut: bool,
   /// Whether the report says that an invisible frame is read at other
@@ -1148,8 +1150,7 @@ impl Stream {
   /// of no segments where its last packet leaves apart, or the last page
   /// alone.
   fn last_pages(&self) -> u64 {
-    let first_page_held = self.pages.counts().pages == self.data_from;
-    if self.end.is_some() && self.pages.holds() && self.timeline.ends_apart(first_page_held) {
+    if self.end.is_some() && self.pages.holds() && self.timeline.ends_apart(self.begun) {
       // And the page held before the packets the last ends on one page
       // with, where it leaves apart from them.
       if self.timeline.ends_unended() && self.pages.leaves_before_last() {
@@ -1455,7 +1456,7 @@ impl Muxer {
         chain_start: 0,
         previous_start: None,
         end: None,
-        data_from: 0,
+        begun: false,
         cut: false,
         times_reported: false,
         hidden: [false; 2],
@@ -1877,11 +1878,12 @@ impl Muxer {
   /// or more before the time of a page handed out before it
   /// ([`Uncarried::PagesLate`]).
   fn timed(&mut self, track: usize) {
-    let stream = &self.streams[track];
+    let stream = &mut self.streams[track];
     // A track of no packet has no time, and is reported so.
     let (Some(position), Some(_)) = (stream.pages.handed_position(), stream.end) else {
       return;
     };
+    stream.begun = true;
     // Exactly: of clocks that no nanosecond divides, a page a third of
     // one short of a span is not late.
     let time = stream.rate.instant(stream.timeline.ticks_through(position));
@@ -1983,7 +1985,6 @@ impl Muxer {
             // The track's header pages have left: a data page no packet
             // ends on states no position.
             stream.pages.set_unended_position(None);
-            stream.data_from = stream.pages.counts().pages;
           }
           cursor.nth += 1;
           cursor.packet = usize::from(cursor.rest);

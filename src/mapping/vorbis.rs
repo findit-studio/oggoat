@@ -33,10 +33,9 @@
 //!   states no duration, it lasts a quarter of its own block and of the
 //!   block taken to lie before it — the first mode's, or, where its own
 //!   is the long one, the block its window names in the bit after its
-//!   mode (4.3.1) — as FFmpeg's parser counts it in a stream of two
-//!   modes or more (`av_vorbis_parse_frame_flags`,
-//!   `libavcodec/vorbis_parser.c` 216–265 in FFmpeg 9.0.1), which is the
-//!   duration those encoders state. FFmpeg's reader reads it ending where
+//!   mode (4.3.1) — as FFmpeg's parser counts it
+//!   (`av_vorbis_parse_frame_flags`, `libavcodec/vorbis_parser.c` 216–265
+//!   in FFmpeg 9.0.1), which is the duration those encoders state. FFmpeg's reader reads it ending where
 //!   it ends, and lasting that long — but that it takes the short block
 //!   to lie before a packet of the short — and a first packet that lasts
 //!   otherwise, stated so, is reported by name
@@ -50,6 +49,12 @@
 //!   position says where ([`PacketRefusal::AfterCut`] of a packet after
 //!   it). More ticks than samples are refused by name
 //!   ([`PacketRefusal::DurationDisagrees`]).
+//!
+//! A long block's window also says whether the block before it was long,
+//! and FFmpeg's parser counts its samples by that, where libvorbis counts
+//! them by the packet before it: one that names another block than that
+//! packet's — a packet was lost between the two, or they were never one
+//! stream's — is refused by name ([`PacketRefusal::VorbisBlockBefore`]).
 //!
 //! A packet that is not an audio packet of the stream's modes — empty,
 //! its first bit a header's, its mode one the setup header does not have
@@ -479,43 +484,60 @@ impl Blocks {
     }
     // Six bits at most, so the mode lies within the first byte.
     let bits = ilog(self.modes.count as u32 - 1);
-    let mode = (first >> 1) & ((1u8 << bits) - 1);
-    if mode >= self.modes.count {
+    if (first >> 1) & ((1u8 << bits) - 1) >= self.modes.count {
       return None;
     }
-    Some(self.size(self.modes.long >> mode & 1 == 1))
+    Some(self.size(self.mode(first).0))
   }
 
-  /// The size of the block FFmpeg's reader takes to lie before a
-  /// stream's first packet: of a packet of the long block, the one its
-  /// window names; of the short, the short, where the reader's parser is
-  /// reset for the stream's first page (`av_vorbis_parse_reset`,
-  /// `libavcodec/vorbis_parser.c` 274–278 in FFmpeg 9.0.1) — not the
-  /// first mode's, which the parser an encoder counts with starts from.
-  #[cfg(any(feature = "alloc", test))]
-  const fn read_before_first(&self, first: u8) -> u16 {
+  /// Whether a packet of the first byte `first` is of the long block, and
+  /// the bits its mode takes.
+  const fn mode(&self, first: u8) -> (bool, u32) {
     let bits = ilog(self.modes.count as u32 - 1);
     let mode = (first >> 1) & ((1u8 << bits) - 1);
-    if self.modes.long >> mode & 1 == 1 {
-      self.before_first(first)
-    } else {
-      self.size(false)
+    (self.modes.long >> mode & 1 == 1, bits)
+  }
+
+  /// The size of the block FFmpeg's reader takes to lie before a packet
+  /// where no packet of its page does: of a packet of the long block, the
+  /// one its window names, in the bit after its mode (4.3.1) — in a stream
+  /// of one mode, whose mode takes no bit, the bit after that one; of the
+  /// short, the short, where the reader's parser is reset for a page
+  /// (`av_vorbis_parse_reset` and `av_vorbis_parse_frame_flags`,
+  /// `libavcodec/vorbis_parser.c` 216–278 in FFmpeg 9.0.1).
+  const fn read_before(&self, first: u8) -> u16 {
+    match self.mode(first) {
+      (true, bits) => {
+        let bits = if bits == 0 { 1 } else { bits };
+        self.size(first >> (bits + 1) & 1 == 1)
+      }
+      (false, _) => self.size(false),
     }
   }
 
   /// The size of the block taken to lie before a stream's first packet,
   /// which has none before it, by the packet's first byte: the first
-  /// mode's — or, of a packet of the long block, the one its window says
-  /// came before it, in the bit after its mode (4.3.1).
+  /// mode's, which the parser an encoder counts with starts from — or, of
+  /// a packet of the long block, the one its window names.
   const fn before_first(&self, first: u8) -> u16 {
-    let bits = ilog(self.modes.count as u32 - 1);
-    let mode = (first >> 1) & ((1u8 << bits) - 1);
-    if self.modes.long >> mode & 1 == 1 {
-      // Six bits of mode at most: the bit after them is the byte's last.
-      self.size(first >> (bits + 1) & 1 == 1)
+    if self.mode(first).0 {
+      self.read_before(first)
     } else {
       self.size(self.modes.long & 1 == 1)
     }
+  }
+
+  /// The size of the block a packet of the long block says came before
+  /// it, where that is not `previous`: by its window, or as FFmpeg's
+  /// reader reads it ([`Self::read_before`]).
+  fn names_another(&self, first: u8, previous: u16) -> Option<u16> {
+    let (true, bits) = self.mode(first) else {
+      return None;
+    };
+    let named = self.size(first >> (bits + 1) & 1 == 1);
+    [named, self.read_before(first)]
+      .into_iter()
+      .find(|&size| size != previous)
   }
 }
 
@@ -551,7 +573,7 @@ impl Timeline {
     else {
       return false;
     };
-    let read = (self.blocks.read_before_first(*first) / 4 + block / 4) as i64;
+    let read = (self.blocks.read_before(*first) / 4 + block / 4) as i64;
     placed.end - placed.start != read
   }
 
@@ -574,6 +596,10 @@ impl Timeline {
         (packet.duration().unwrap_or(counted), None)
       }
       Some((last, previous)) => {
+        // Of the block, the packet has a first byte.
+        if let Some(named) = self.blocks.names_another(packet.data()[0], previous) {
+          return Err(PacketRefusal::VorbisBlockBefore { named, previous });
+        }
         let samples = u64::from(previous / 4 + block / 4);
         let duration = match packet.duration() {
           None => samples,
@@ -1125,9 +1151,12 @@ pub(crate) mod tests {
       .timeline()
   }
 
-  /// A packet of the short block, and one of the long.
+  /// A packet of the short block, and one of the long, whose window says a
+  /// short block came before it, and one whose window says a long one did:
+  /// the bit after its mode.
   const SHORT: &[u8] = &[0b00, 0xAA];
   const LONG: &[u8] = &[0b10, 0xAA];
+  const LONG_AFTER_LONG: &[u8] = &[0b110, 0xAA];
 
   /// **A packet's position is the samples through its end**: a quarter
   /// of its block and of the block before it past the position before
@@ -1141,7 +1170,7 @@ pub(crate) mod tests {
     let packets: [(&[u8], u64); 7] = [
       (SHORT, 0),
       (LONG, 576),
-      (LONG, 1024),
+      (LONG_AFTER_LONG, 1024),
       (SHORT, 576),
       (SHORT, 128),
       (SHORT, 128),
@@ -1190,7 +1219,6 @@ pub(crate) mod tests {
   /// first mode's block — lasts 576, and is read lasting 128.
   #[test]
   fn a_first_packet_ffmpeg_reads_otherwise_is_told_apart() {
-    const LONG_AFTER_LONG: &[u8] = &[0b110, 0xAA];
     let otherwise = |timeline: Timeline, packet: Packet<'_>| {
       let (_, placed) = timeline.place(&packet).expect("a first packet");
       timeline.reads_first_otherwise(&packet, &placed)
@@ -1236,9 +1264,6 @@ pub(crate) mod tests {
   /// for no time, and it would be timed back as a short block after none.
   #[test]
   fn the_first_packet_ends_where_its_times_say() {
-    // A packet of the long block whose window says a long block came
-    // before it: the bit after its mode.
-    const LONG_AFTER_LONG: &[u8] = &[0b110, 0xAA];
     for (first, second) in [
       (Packet::new(LONG, -576, 576), 0),
       (Packet::new(LONG, 0, 0), 0),
@@ -1253,8 +1278,9 @@ pub(crate) mod tests {
       let (timeline, placed) = timeline().place(&first).expect("the first");
       assert_eq!(placed.position.get(), second as u64);
       let block = if first.data()[0] & 0b10 != 0 { 512 } else { 64 };
+      let long = if block == 512 { LONG_AFTER_LONG } else { LONG };
       let (_, placed) = timeline
-        .place(&Packet::without_duration(LONG, second))
+        .place(&Packet::without_duration(long, second))
         .expect("the second");
       assert_eq!(placed.position.get(), second as u64 + block + 512);
       let short = timeline.place(&Packet::without_duration(SHORT, second));
@@ -1290,6 +1316,50 @@ pub(crate) mod tests {
         duration: 128
       })
     );
+  }
+
+  /// **A long block that names another block before it than the packet
+  /// before it is of is refused by name**, whatever times it states, and
+  /// the one that names it is taken. A short block names none. Where the
+  /// two blocks are of one size, either name is that size; and of a stream
+  /// of one mode, whose mode takes no bit, the block is named by the next
+  /// bit, and FFmpeg's reader reads it in the one after: both are held.
+  #[test]
+  fn a_long_block_that_names_another_before_it_is_refused() {
+    let after = |first: &[u8], second: &[u8], timeline: Timeline| {
+      let (timeline, placed) = timeline
+        .place(&Packet::new(first, 5000, 10))
+        .expect("the first");
+      timeline
+        .place(&Packet::without_duration(second, placed.end))
+        .map(|(_, second)| second.end - placed.end)
+    };
+    let refused = |named, previous| Err(PacketRefusal::VorbisBlockBefore { named, previous });
+    assert_eq!(after(SHORT, LONG, timeline()), Ok(576));
+    assert_eq!(
+      after(SHORT, LONG_AFTER_LONG, timeline()),
+      refused(2048, 256)
+    );
+    assert_eq!(after(LONG, LONG_AFTER_LONG, timeline()), Ok(1024));
+    assert_eq!(after(LONG, LONG, timeline()), refused(256, 2048));
+    assert_eq!(after(LONG, &[0b100, 0xAA], timeline()), Ok(576));
+    let of = |sizes: u8, modes: &[bool]| {
+      let mut identification = identification(2, 48_000);
+      identification[28] = sizes;
+      Headers::new(&identification, &setup(modes))
+        .expect("headers")
+        .timeline()
+    };
+    for long in [LONG, LONG_AFTER_LONG] {
+      assert_eq!(after(LONG, long, of(0x88, &[false, true])), Ok(128));
+    }
+    for (bits, taken) in [
+      (0b110, Ok(1024)),
+      (0b100, refused(256, 2048)),
+      (0b010, refused(256, 2048)),
+    ] {
+      assert_eq!(after(&[0b110], &[bits], of(0xB8, &[true])), taken);
+    }
   }
 
   /// **Times the samples contradict are refused by name**: a packet that

@@ -64,8 +64,8 @@
 //! frame shown, whatever it states, and the frame shown after it is held
 //! to the frame shown before it and to nothing an invisible frame said.
 //!
-//! What the field cannot state is refused by name: an empty packet
-//! ([`PacketRefusal::Vp8Empty`]), a stream that opens on a frame that is
+//! What the field cannot state is refused by name: a packet that is no
+//! frame ([`PacketRefusal::Vp8NotAFrame`]), a stream that opens on a frame that is
 //! not a key frame ([`PacketRefusal::StartsOnInterFrame`]), a frame past
 //! the 32 bits the frames are counted in
 //! ([`PacketRefusal::Vp8FrameCount`]) or the 27 the distance is
@@ -110,14 +110,17 @@
 //! second frame or later, before it or on it
 //! ([`PacketRefusal::Vp8KeyInRun`]). A frame after a gap right after a
 //! frame shown that ends on a run's page cannot have the frame before it
-//! begin its page ([`PacketRefusal::Vp8GapAfterRun`]): a frame shown at
-//! the tick after that one, which begins its page, takes the gap. And a
+//! begin its page, and a frame after a gap right after a run of three
+//! invisible frames or more has the third and those after it read at its
+//! own time, past the gap (both [`PacketRefusal::Vp8GapAfterRun`]): a
+//! frame shown at the tick after the last shown, and one a tick later,
+//! take the gap. And a
 //! track that ends on a run's second frame or later ends its last page of
 //! frames on it: the run from its second frame leaves on a page of its
 //! own, so that no frame shown is read late. The reader reads the first
-//! frame of that page where the frame shown before the run ends, or at
-//! one tick where the track shows no frame, and every one after it a tick
-//! late, which is reported
+//! frame of that page where the frame shown before the run ends, or where
+//! that is zero a tick late, and every one after it a tick late, which is
+//! reported
 //! ([`Uncarried::InvisibleFrameTimes`](crate::mux::Uncarried::InvisibleFrameTimes)).
 //!
 //! One more frame cannot be read at its time: a frame shown after a gap,
@@ -132,7 +135,7 @@
 //! step at, after the frame shown before it, and leaves the timeline as
 //! it was: every frame after the gap is refused the same until a frame is
 //! written there. VP8 has no frame of no bytes
-//! ([`PacketRefusal::Vp8Empty`]) to repeat the one before, as Theora's
+//! ([`PacketRefusal::Vp8NotAFrame`]) to repeat the one before, as Theora's
 //! does: the encoder makes the frame at that tick, before the frame after
 //! the gap. Where that frame is itself one a gap cannot follow — right
 //! after a page read as zero, or after a run's second invisible frame or
@@ -289,18 +292,22 @@ impl Timeline {
 
   /// Whether FFmpeg's reader reads the last frame, an invisible one, a
   /// tick late where the track ends on it or on a later frame of its run:
-  /// the run's third or later, or its second where no frame was shown
-  /// before it (see [the page](self#the-page)).
+  /// the run's third or later, or its second where the run begins at zero
+  /// (see [the page](self#the-page)).
   #[cfg(feature = "alloc")]
   pub(crate) const fn reads_late(&self) -> bool {
-    self.run > if self.shown.is_some() { 2 } else { 1 }
+    self.run > if self.through == 0 { 1 } else { 2 }
   }
 
   /// Where `packet` lies, and the timeline after it.
   pub fn place(&self, packet: &Packet<'_>) -> Result<(Self, Placed), PacketRefusal> {
-    let &[first, ..] = packet.data() else {
-      return Err(PacketRefusal::Vp8Empty);
+    // The low bit, three of the version, one that says the frame is shown.
+    let &[first, _, _, ..] = packet.data() else {
+      return Err(PacketRefusal::Vp8NotAFrame);
     };
+    if first >> 1 & 7 > 3 {
+      return Err(PacketRefusal::Vp8NotAFrame);
+    }
     let key = first & 1 == 0;
     let shown = first & 0x10 != 0;
     if self.last.is_none() && !key {
@@ -408,6 +415,11 @@ impl Timeline {
     // The frame at the tick after the last shown is counted one past it,
     // in step: no gap.
     let bridge = i64::from(self.through);
+    // The reader would read the third invisible frame of a run, and those
+    // after it, where the frame after the gap is presented.
+    if gap && self.run > 2 {
+      return Err(PacketRefusal::Vp8GapAfterRun { pts, bridge });
+    }
     let placement = frame_placement(before, key, gap, pts, bridge, packet.data().len())?;
     let joins = before.is_some_and(|before| before.unended);
     Ok((
@@ -421,9 +433,10 @@ impl Timeline {
             // position, as it does the stream's first. No page ends
             // before a frame that ends on the page of the one before it,
             // and none is read so: that one is a run's, of a count and of
-            // frames past zero. A frame after a gap after it begins its
-            // page among the invisible frames of the run, whose times are
-            // not read, or is refused (`Vp8GapAfterRun`).
+            // frames past zero. A frame after a gap after a run of two
+            // ends on the page of the second, and after a longer one is
+            // refused, as after the frame shown after either
+            // (`Vp8GapAfterRun`).
             first: self.last.is_none_or(|(last, _)| reads_zero(last)),
             gap,
             key,
@@ -898,7 +911,7 @@ mod tests {
         assert_eq!(placed.placement, Placement::WithPrevious);
         assert_eq!(
           bridges,
-          if zero(2) {
+          if zero(2) || run > 2 {
             [Some(at), Some(at + 1)]
           } else {
             [None; 2]
@@ -927,11 +940,19 @@ mod tests {
             Ok(Placement::WithPrevious)
           );
         }
-        // A frame after a gap right after the run ends on the page of
-        // the run's last, which begins it, or of the frames before it in
-        // the run: their times are not read.
+        // A frame after a gap right after a run of two ends on the page
+        // of the second, which is read where the last frame shown ends.
+        // The third of a longer run would be read past the gap.
         let gap = timeline.place(&Packet::new(INTER, at + 5, 1));
-        if zero(2) {
+        if run > 2 {
+          assert_eq!(
+            gap,
+            Err(PacketRefusal::Vp8GapAfterRun {
+              pts: at + 5,
+              bridge: at
+            })
+          );
+        } else if zero(2) {
           assert_eq!(
             gap,
             Err(PacketRefusal::GapAfterFirstFrame {
@@ -949,17 +970,20 @@ mod tests {
     }
   }
 
-  /// **What the field cannot state is refused by name**: an empty packet,
-  /// a stream opening on a frame that is not a key frame, a frame that
+  /// **What the field cannot state is refused by name**: a packet of no
+  /// frame's tag — of two bytes, or of a version past 3 — a stream opening on a frame that is not a key frame, a frame that
   /// ends before the stream's zero or past 32 bits, and a shown frame
   /// that ends before the frame shown before it, or where it did.
   #[test]
   fn what_the_field_cannot_state_is_refused() {
     let fresh = timeline();
-    assert_eq!(
-      fresh.place(&Packet::new(&[], 0, 1)),
-      Err(PacketRefusal::Vp8Empty)
-    );
+    for packet in [&[][..], &[0x10, 0], &[0x18, 0, 0], &[0x1E, 0, 0]] {
+      assert_eq!(
+        fresh.place(&Packet::new(packet, 0, 1)),
+        Err(PacketRefusal::Vp8NotAFrame)
+      );
+    }
+    assert!(fresh.place(&Packet::new(&[0x16, 0, 0], 0, 1)).is_ok());
     assert_eq!(
       fresh.place(&Packet::new(INTER, 0, 1)),
       Err(PacketRefusal::StartsOnInterFrame)

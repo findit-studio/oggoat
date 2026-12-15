@@ -324,7 +324,7 @@ fn a_stream_opens_with_every_tracks_first_page() {
   write(
     &mut muxer,
     2,
-    &synth::vorbis_packet(true, 3, 40),
+    &synth::vorbis_packet(true, true, 3, 40),
     0,
     1024,
     &mut out,
@@ -419,7 +419,7 @@ fn a_comment_past_a_page_is_continued_across_pages() {
     // A packet of data after the headers: a file of none is refused.
     let (data, pts, duration) = match kind {
       Kind::Opus => (synth::opus_packet(1, 40), -i64::from(PRE_SKIP), 960),
-      Kind::Vorbis => (synth::vorbis_packet(true, 3, 40), 0, 1024),
+      Kind::Vorbis => (synth::vorbis_packet(true, true, 3, 40), 0, 1024),
       Kind::Flac => (synth::flac_frame(4096, 0, 5, 40), 0, 4096),
       Kind::Theora => (synth::theora_frame(true, 2, 40), 0, 1),
       Kind::Vp8 => (synth::vp8_frame(true, true, 4, 40), 0, 1),
@@ -2375,7 +2375,7 @@ fn the_end_comes_in_the_order_of_the_last_packets() {
     write(
       &mut muxer,
       2,
-      &synth::vorbis_packet(true, 8, 20),
+      &synth::vorbis_packet(true, true, 8, 20),
       index * 1024,
       1024,
       &mut out,
@@ -2735,7 +2735,7 @@ fn the_adapter_writes_the_muxers_pages_and_nothing_else() {
     .map(|index| synth::vp8_frame(index % 12 == 0, true, index, 700))
     .collect();
   let audio: Vec<Vec<u8>> = (0..audio)
-    .map(|index| synth::vorbis_packet(true, 100 + index, 90))
+    .map(|index| synth::vorbis_packet(true, true, 100 + index, 90))
     .collect();
 
   let mut by_hand = Vec::new();
@@ -2865,7 +2865,7 @@ fn a_sink_that_fails_ends_the_output_there() {
   };
 
   // In a packet's pages.
-  let big = synth::vorbis_packet(false, 1, 3 * BODY_BYTES_MAX);
+  let big = synth::vorbis_packet(false, false, 1, 3 * BODY_BYTES_MAX);
   let mut writer =
     Writer::open(sink(headers + 70_000), &tracks, Options::default()).expect("a table");
   writer
@@ -2966,7 +2966,13 @@ fn the_end_flushes_the_sink_and_a_flush_that_fails_is_its_error() {
   let packets: Vec<(Vec<u8>, i64, u64)> = [(-128, 128), (0, 128), (128, 128)]
     .into_iter()
     .enumerate()
-    .map(|(seed, (pts, duration))| (synth::vorbis_packet(false, seed as u64, 40), pts, duration))
+    .map(|(seed, (pts, duration))| {
+      (
+        synth::vorbis_packet(false, false, seed as u64, 40),
+        pts,
+        duration,
+      )
+    })
     .collect();
   fn begun<W: std::io::Write>(
     sink: W,
@@ -3185,9 +3191,13 @@ impl Model {
         if first {
           self.next = -(duration as i64);
         }
-        self.long = long;
+        let after_long = core::mem::replace(&mut self.long, long);
         let position = (self.next + duration as i64) as u64;
-        (synth::vorbis_packet(long, seed, len), duration, position)
+        (
+          synth::vorbis_packet(after_long, long, seed, len),
+          duration,
+          position,
+        )
       }
       Kind::Flac => {
         // RFC 9639, section 9.1.1: the block size the frame's header
@@ -4137,8 +4147,8 @@ fn a_packet_cut_to_no_sample_is_reported() {
         ),
         // Short blocks of 256 samples: a packet's 128.
         _ => (
-          (synth::vorbis_packet(false, 1, 40), -128),
-          synth::vorbis_packet(false, 2, 40),
+          (synth::vorbis_packet(false, false, 1, 40), -128),
+          synth::vorbis_packet(false, false, 2, 40),
           128,
         ),
       };

@@ -629,13 +629,14 @@ pub enum PacketRefusal {
   /// FLAC: the packet does not open with a frame's header that every
   /// reader takes — its sync code, `0xFFF8` or `0xFFF9`, a block size, a
   /// sample rate, a channel assignment and a bit depth that are not
-  /// reserved, its coded number, and the header's own checksum (RFC 9639,
-  /// section 9.1): each packet after the headers is one frame (section
-  /// 10.1). The packet of no bytes FFmpeg's encoder ends with, which
+  /// reserved, its coded number, the header's own checksum, and behind it
+  /// a subframe of a type that is not reserved (RFC 9639, sections 9.1 and
+  /// 9.2.1): each packet after the headers is one frame (section 10.1). The packet of no bytes FFmpeg's encoder ends with, which
   /// carries its last STREAMINFO beside it, is refused so: a stream that
   /// is not seekable has no place to put it. So is a frame whose number is
-  /// coded in seven bytes, a sample's past 31 bits: FFmpeg's reader reads
-  /// no header of one, and so no duration.
+  /// coded in seven bytes, a sample's past 31 bits. FFmpeg's reader reads
+  /// no header of either, and so no duration (`frame_header_is_valid`,
+  /// `libavcodec/flac_parser.c` in FFmpeg 9.0.1).
   #[error("the FLAC packet does not open with a frame's header every reader takes")]
   FlacNotAFrame,
   /// FLAC: the frame's header states another sample rate, channel count
@@ -714,7 +715,7 @@ pub enum PacketRefusal {
   /// one lies after the same gap and is refused the same, until a frame
   /// is written at `bridge`, in step with the one before: of Theora, a
   /// packet of no bytes, which repeats the frame before it; of VP8, which
-  /// has no frame of no bytes ([`PacketRefusal::Vp8Empty`]), a frame its
+  /// has no frame of no bytes ([`PacketRefusal::Vp8NotAFrame`]), a frame its
   /// encoder makes there. This frame is then taken after it — or, of VP8,
   /// where the frame at `bridge` is itself one a gap cannot follow, the
   /// frame shown right after a page read as zero
@@ -820,6 +821,17 @@ pub enum PacketRefusal {
     /// The samples the STREAMINFO states.
     total: u64,
   },
+  /// Vorbis: a packet of the long block whose window names another block
+  /// before it than the packet before it is of (the Vorbis I
+  /// specification, 4.3.1). FFmpeg's reader counts the packet's samples by
+  /// the block named, and libvorbis by the packet before it.
+  #[error("a long Vorbis block after one of {previous} samples names one of {named} before it")]
+  VorbisBlockBefore {
+    /// The size of the block the packet names, in samples.
+    named: u16,
+    /// The size of the block before it.
+    previous: u16,
+  },
   /// Vorbis: a short block right after a long one whose end is the
   /// stream's zero. FFmpeg's reader reads a page's first packet against
   /// the block before it unless the page before states zero, when it
@@ -876,13 +888,16 @@ pub enum PacketRefusal {
   /// so it does not begin its page; and FFmpeg's reader reads a gap only
   /// into a frame whose page begins with the frame before it, or with
   /// invisible frames before that one (see [`vp8`](self::vp8#the-page)).
+  /// Or one right after a run of three invisible frames or more: the
+  /// reader would read the third and those after it at this frame's time,
+  /// past the gap.
   ///
   /// The refusal leaves the timeline as it was, so every frame after this
   /// one is refused the same, until a frame its encoder makes is written
   /// at `bridge`, in step with the one before, which begins its page.
   /// This frame is then taken after it.
   #[error(
-    "a VP8 frame at {pts} ticks after a gap, right after a frame shown after a run of invisible frames: FFmpeg's reader would time one of them wrong; a frame at {bridge} ticks, in step with the one before, is to be written first"
+    "a VP8 frame at {pts} ticks after a gap, right after a run of invisible frames or the frame shown after one: FFmpeg's reader would time one of them wrong; a frame at {bridge} ticks, in step with the one before, is to be written first"
   )]
   Vp8GapAfterRun {
     /// The frame's presentation time.
@@ -891,10 +906,12 @@ pub enum PacketRefusal {
     /// in step with.
     bridge: i64,
   },
-  /// VP8: the packet is empty: its first byte says whether it is a key
-  /// frame and whether it is shown.
-  #[error("the VP8 packet is empty")]
-  Vp8Empty,
+  /// VP8: the packet does not open with a frame's tag: three bytes, of a
+  /// version of the format from 0 to 3 (RFC 6386, section 9.1). FFmpeg's
+  /// reader takes another packet for a key frame where the one before it
+  /// was one (`parse`, `libavcodec/vp8_parser.c` 24–43 in FFmpeg 9.0.1).
+  #[error("the VP8 packet does not open with a frame's tag")]
+  Vp8NotAFrame,
   /// VP8: the frame ends past the 32 bits the position counts frames in.
   #[error("a VP8 frame ends at {end} ticks, past the position's 32 bits")]
   Vp8FrameCount {

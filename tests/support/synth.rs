@@ -136,13 +136,14 @@ pub fn xiph_laced(packets: [&[u8]; 3]) -> Vec<u8> {
   out
 }
 
-/// A Vorbis audio packet of the long block or the short: its first bit
-/// clear, and the next the mode, of the two [`vorbis_setup`] states. The
-/// bit after the mode, which says of a long block whether the block
-/// before it was long, is clear (the Vorbis I specification, 4.3.1).
-pub fn vorbis_packet(long: bool, seed: u64, len: usize) -> Vec<u8> {
+/// A Vorbis audio packet of the long block or the short, `long`, after one
+/// of the long block or the short, `after_long`: its first bit clear, the
+/// next the mode, of the two [`vorbis_setup`] states, and the one after
+/// it, which says of a long block whether the block before it was long
+/// (the Vorbis I specification, 4.3.1).
+pub fn vorbis_packet(after_long: bool, long: bool, seed: u64, len: usize) -> Vec<u8> {
   let mut packet = super::noise(len.max(1), seed);
-  packet[0] = packet[0] & !7 | u8::from(long) << 1;
+  packet[0] = packet[0] & !7 | u8::from(long) << 1 | u8::from(after_long) << 2;
   packet
 }
 
@@ -198,7 +199,7 @@ pub fn flac_silent_block(samples: u32, first: u64, channels: u8, bits: u8) -> Ve
 
 fn flac_silent(blocking: u8, samples: u32, number: u64, channels: u8, bits: u8) -> Vec<u8> {
   let mut frame = flac_coded(blocking, samples, number, 0, 0);
-  frame.truncate(frame.len() - 1);
+  frame.truncate(frame.len() - 2);
   frame[3] = (channels - 1) << 4;
   frame.push(flac_crc8(&frame));
   // A constant subframe: a byte of zero, and one sample.
@@ -248,6 +249,8 @@ fn flac_coded(blocking: u8, samples: u32, number: u64, seed: u64, len: usize) ->
     _ => {}
   }
   frame.push(flac_crc8(&frame));
+  // A subframe of the samples themselves, by its type.
+  frame.push(2);
   let header = frame.len();
   frame.extend_from_slice(&super::noise(len.saturating_sub(header), seed));
   frame
@@ -325,7 +328,7 @@ pub fn theora_frame(key: bool, seed: u64, len: usize) -> Vec<u8> {
 /// 9.1).
 pub fn vp8_frame(key: bool, shown: bool, seed: u64, len: usize) -> Vec<u8> {
   let mut packet = super::noise(len.max(3), seed);
-  packet[0] = packet[0] & !0x11 | u8::from(!key) | u8::from(shown) << 4;
+  packet[0] = packet[0] & !0x19 | u8::from(!key) | u8::from(shown) << 4;
   packet
 }
 
