@@ -429,9 +429,10 @@ fn a_report_that_fills_its_room_is_written_with_no_allocation() {
 /// writes half its frames, the second all of its, the first the rest, so
 /// that each track's pages lie late in turn; each track ends short of its
 /// block, which is restated. Nothing is asked of the allocator from the
-/// header pages to the patches. The room `Muxer::open` reserves holds one
-/// entry more a track: the one of a stream of more samples than a block
-/// counts, which a law of `tests/readers.rs` writes.
+/// header pages to the patches. The room `Muxer::open` reserves holds
+/// three entries a track, two more than over a sink that does not seek, by
+/// the bytes it asks for: the third is of a stream of more samples than a
+/// block counts, which a law of `tests/readers.rs` writes.
 #[test]
 fn flac_tracks_restated_over_a_sink_that_seeks_fill_their_room_with_no_allocation() {
   let block = synth::flac_streaminfo(2, 96_000, 24);
@@ -440,10 +441,14 @@ fn flac_tracks_restated_over_a_sink_that_seeks_fill_their_room_with_no_allocatio
     .with_total_samples(48 * 4096, Some([0x51; 16]))
     .expect("a total");
   let tracks = [1, 2].map(|serial| Track::new(Serial::new(serial), Codec::Flac(handed)));
-  let options = Options::new()
-    .with_page_duration(std::time::Duration::from_millis(20))
-    .with_sink(Sink::Seekable);
-  let mut muxer = Muxer::open(&tracks, options).expect("a table");
+  let options = Options::new().with_page_duration(std::time::Duration::from_millis(20));
+  let (_, late_alone) = watch(|| Muxer::open(&tracks, options).expect("a table"));
+  let options = options.with_sink(Sink::Seekable);
+  let (mut muxer, all_three) = watch(|| Muxer::open(&tracks, options).expect("a table"));
+  assert_eq!(
+    all_three.bytes - late_alone.bytes,
+    tracks.len() * 2 * size_of::<Uncarried>()
+  );
   assert_eq!(muxer.report().uncarried(), []);
   let frames: Vec<Vec<u8>> = (0..24)
     .map(|number| synth::flac_frame(4096, number, 5, 40))

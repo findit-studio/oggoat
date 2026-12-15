@@ -1115,6 +1115,32 @@ pub(crate) mod tests {
     }
   }
 
+  /// **The block of a stream that has ended states the samples written,
+  /// and the MD5 of them or none**: the block handed over, of exactly its
+  /// samples; of others, or where it stated none, the samples and no MD5;
+  /// and of more than 36 bits count, neither, whatever it stated.
+  #[cfg(feature = "alloc")]
+  #[test]
+  fn the_block_of_a_stream_that_ended_states_the_samples_written() {
+    let unstated = StreamInfo::from_extradata(&streaminfo(2, 44_100)).expect("a block");
+    let md5 = [0x51; 16];
+    let of = |total, md5| unstated.with_total_samples(total, md5).expect("36 bits");
+    let most = (1 << 36) - 1;
+    for handed in [of(0, None), of(0, Some(md5)), of(9261, Some(md5))] {
+      for (written, ended) in [
+        (0, of(0, None)),
+        (9260, of(9260, None)),
+        (most, of(most, None)),
+        (most + 1, of(0, None)),
+        (most + 1 + 9261, of(0, None)),
+      ] {
+        assert_eq!(handed.ended_at(written), ended, "{handed:?} {written}");
+      }
+    }
+    assert_eq!(of(9261, Some(md5)).ended_at(9261), of(9261, Some(md5)));
+    assert_eq!(of(0, Some(md5)).ended_at(9261), of(9261, None));
+  }
+
   /// **A block restated states the total given, and the MD5 given or
   /// none**: of a block of a total and an MD5, restated with another
   /// total and no MD5, the MD5 is zeroed in the same step — RFC 9639's

@@ -6230,8 +6230,10 @@ fn a_picture_of_a_track_opusfile_does_not_open_is_not_judged_by_it() {
 /// bits the block counts them in. Every frame is taken, the total is
 /// written as not known, and the count is reported
 /// ([`Uncarried::FlacTotalUnstated`]); libavformat hands over every packet
-/// and the duration, counted from the pages. Of one frame fewer the block
-/// states the total, 2³⁶ − 16, and nothing is reported.
+/// and the duration, counted from the pages. Of a block handed over with a
+/// total and an MD5, neither is left in the file, and both are reported
+/// ([`Uncarried::FlacRestated`]). Of one frame fewer the block states the
+/// total, 2³⁶ − 16, and nothing is reported.
 ///
 /// Before this law the total was written as not known with nothing said.
 #[test]
@@ -6245,9 +6247,16 @@ fn a_recording_of_more_samples_than_a_streaminfo_counts_is_reported() {
   let path = dir.path().join("long.ogg");
   let mut block = synth::flac_streaminfo(1, 48_000, 16);
   block[..4].fill(0xFF);
-  let info = flac::StreamInfo::from_extradata(&block).expect("a block");
-  let tracks = [Track::new(Serial::new(1), Codec::Flac(info))];
-  for frames in [FRAMES - 1, FRAMES] {
+  let unstated = flac::StreamInfo::from_extradata(&block).expect("a block");
+  let stating = unstated
+    .with_total_samples(SAMPLES, Some([0x51; 16]))
+    .expect("a total");
+  for (frames, info) in [
+    (FRAMES - 1, unstated),
+    (FRAMES, unstated),
+    (FRAMES, stating),
+  ] {
+    let tracks = [Track::new(Serial::new(1), Codec::Flac(info))];
     let sink = Cursor::new(Vec::new());
     let mut writer = Writer::open_seekable(sink, &tracks, Options::default()).expect("a table");
     for nth in 0..frames {
@@ -6258,14 +6267,24 @@ fn a_recording_of_more_samples_than_a_streaminfo_counts_is_reported() {
     let (sink, report) = writer.finish().expect("an end");
     std::fs::write(&path, sink.into_inner()).expect("the file");
     let samples = frames * SAMPLES;
-    let stated = samples < 1 << 36;
-    let reported = [Uncarried::FlacTotalUnstated { track: 0, samples }];
+    let counted = samples < 1 << 36;
+    let restated = Uncarried::FlacRestated {
+      track: 0,
+      stated: SAMPLES,
+      written: samples,
+    };
+    let uncounted = Uncarried::FlacTotalUnstated { track: 0, samples };
+    let reported = [restated, uncounted];
     assert_eq!(
       report.uncarried(),
-      if stated { &[][..] } else { &reported },
+      match (counted, info == stating) {
+        (true, _) => &[][..],
+        (false, false) => &reported[1..],
+        (false, true) => &reported,
+      },
       "{frames}"
     );
-    let total = if stated { samples as i64 } else { 0 };
+    let total = if counted { samples as i64 } else { 0 };
     if let Some(read) = tools.avformat_packets(&path) {
       let stream = &read.streams[0];
       assert_eq!(stream.packets.len() as u64, frames);
@@ -6273,7 +6292,7 @@ fn a_recording_of_more_samples_than_a_streaminfo_counts_is_reported() {
       let last = stream.packets.last().expect("a packet");
       assert_eq!(last.pts + last.duration, samples as i64);
       let read = flac::StreamInfo::from_extradata(&stream.extradata).expect("a block");
-      assert_eq!(read.total_samples() as i64, total);
+      assert_eq!((read.total_samples() as i64, read.md5()), (total, [0; 16]));
     }
     if let Some(read) = tools.flac_comment(&path, 1) {
       assert_eq!(read.map(|read| read.total), Ok(total));
