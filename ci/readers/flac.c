@@ -3,11 +3,22 @@
  * (`FLAC__stream_decoder_set_ogg_serial_number`), with the MD5 check on
  * (`FLAC__stream_decoder_set_md5_checking`), and decodes it to the end.
  * Prints one `name value` line each: what its STREAMINFO states — the
- * samples, the channels, the rate, and whether it states an MD5 — the
+ * samples, the channels, the rate, the bits of a sample, the least and
+ * the most samples of a block and bytes of a frame, and whether it
+ * states an MD5 — the
  * samples decoded, the errors met, whether the decoder came to the
  * stream's end, and whether the MD5 of the samples decoded is the one
  * stated (`FLAC__stream_decoder_finish`), as it is where the block states
  * none; or, where it refuses the file, the status it refused it with.
+ *
+ * With `comment` after the serial number, prints instead the stream's
+ * MD5 and its comment, a line each, the strings in hexadecimal, `-` of
+ * none:
+ *
+ *   md5 <bytes>
+ *   vendor <string>
+ *   field <string>
+ *
  * The reader laws run it (`tests/support/cli.rs`); `ci/readers.sh`
  * builds it against libFLAC 1.5.0, built from its release. */
 #include <FLAC/stream_decoder.h>
@@ -15,8 +26,10 @@
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 struct read {
+  int comment;
   unsigned long long decoded;
   unsigned errors;
 };
@@ -31,14 +44,33 @@ static FLAC__StreamDecoderWriteStatus wrote(const FLAC__StreamDecoder *decoder,
   return FLAC__STREAM_DECODER_WRITE_STATUS_CONTINUE;
 }
 
+static void line(const char *name, const FLAC__byte *bytes, size_t length) {
+  printf("%s %s", name, length == 0 ? "-" : "");
+  for (size_t at = 0; at < length; at++) {
+    printf("%02x", bytes[at]);
+  }
+  putchar('\n');
+}
+
 static void metadata(const FLAC__StreamDecoder *decoder, const FLAC__StreamMetadata *block,
                      void *data) {
   (void)decoder;
-  (void)data;
+  int comment = ((struct read *)data)->comment;
+  if (comment && block->type == FLAC__METADATA_TYPE_VORBIS_COMMENT) {
+    const FLAC__StreamMetadata_VorbisComment *tags = &block->data.vorbis_comment;
+    line("vendor", tags->vendor_string.entry, tags->vendor_string.length);
+    for (FLAC__uint32 nth = 0; nth < tags->num_comments; nth++) {
+      line("field", tags->comments[nth].entry, tags->comments[nth].length);
+    }
+  }
   if (block->type != FLAC__METADATA_TYPE_STREAMINFO) {
     return;
   }
   const FLAC__StreamMetadata_StreamInfo *info = &block->data.stream_info;
+  if (comment) {
+    line("md5", info->md5sum, 16);
+    return;
+  }
   int md5 = 0;
   for (int at = 0; at < 16; at++) {
     md5 |= info->md5sum[at] != 0;
@@ -46,6 +78,11 @@ static void metadata(const FLAC__StreamDecoder *decoder, const FLAC__StreamMetad
   printf("total %llu\n", (unsigned long long)info->total_samples);
   printf("channels %u\n", info->channels);
   printf("rate %u\n", info->sample_rate);
+  printf("bits %u\n", info->bits_per_sample);
+  printf("min_block %u\n", info->min_blocksize);
+  printf("max_block %u\n", info->max_blocksize);
+  printf("min_frame %u\n", info->min_framesize);
+  printf("max_frame %u\n", info->max_framesize);
   printf("md5_stated %d\n", md5);
 }
 
@@ -57,8 +94,9 @@ static void failed(const FLAC__StreamDecoder *decoder, FLAC__StreamDecoderErrorS
 }
 
 int main(int argc, char **argv) {
-  if (argc != 2 && argc != 3) {
-    fprintf(stderr, "usage: %s <file> [serial]\n", argv[0]);
+  int comment = argc == 4 && strcmp(argv[3], "comment") == 0;
+  if (argc != 2 && argc != 3 && !comment) {
+    fprintf(stderr, "usage: %s <file> [serial [comment]]\n", argv[0]);
     return 2;
   }
   FLAC__StreamDecoder *decoder = FLAC__stream_decoder_new();
@@ -67,7 +105,7 @@ int main(int argc, char **argv) {
     return 1;
   }
   FLAC__stream_decoder_set_md5_checking(decoder, true);
-  if (argc == 3) {
+  if (argc >= 3) {
     /* A serial number is the 32 bits of a page's header, which libogg
      * holds in an `int`: read as the unsigned number it is, and handed on
      * as libogg's `int` of those bits, the same where `long` is 32 bits
@@ -86,11 +124,20 @@ int main(int argc, char **argv) {
     long bits = serial <= 0x7FFFFFFFul ? (long)serial : -(long)(0xFFFFFFFFul - serial) - 1;
     FLAC__stream_decoder_set_ogg_serial_number(decoder, bits);
   }
-  struct read read = {0, 0};
+  if (comment) {
+    FLAC__stream_decoder_set_metadata_respond(decoder, FLAC__METADATA_TYPE_VORBIS_COMMENT);
+  }
+  struct read read = {comment, 0, 0};
   FLAC__StreamDecoderInitStatus status =
       FLAC__stream_decoder_init_ogg_file(decoder, argv[1], wrote, metadata, failed, &read);
   if (status != FLAC__STREAM_DECODER_INIT_STATUS_OK) {
     printf("refused %d\n", (int)status);
+    FLAC__stream_decoder_delete(decoder);
+    return 0;
+  }
+  if (comment) {
+    FLAC__stream_decoder_process_until_end_of_metadata(decoder);
+    FLAC__stream_decoder_finish(decoder);
     FLAC__stream_decoder_delete(decoder);
     return 0;
   }

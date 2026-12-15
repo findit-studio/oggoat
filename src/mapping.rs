@@ -33,9 +33,9 @@
 //! the caller's word:
 //!
 //! - **how many samples an audio packet holds** — an Opus packet's first
-//!   bytes ([`opus::packet_samples`]), a FLAC frame's header
-//!   ([`flac::frame_samples`]), a Vorbis packet's mode and the block
-//!   sizes of the setup header ([`vorbis::Headers::block_size`]). A
+//!   bytes ([`opus::packet_samples`]), a FLAC frame's header, a Vorbis
+//!   packet's mode and the block sizes of the setup header
+//!   ([`vorbis::Headers::block_size`]). A
 //!   stated duration is held to them ([`PacketRefusal::DurationDisagrees`]),
 //!   and a packet that states none ([`Packet::without_duration`]) lasts
 //!   what it holds: a position is never made of a duration the caller did
@@ -268,32 +268,16 @@ impl Instant {
   }
 }
 
-/// The most a term of a time base FFmpeg keeps: 2³¹ − 1, its signed
-/// 32-bit terms' greatest.
-const TIME_BASE_TERM_MAX: u32 = i32::MAX as u32;
-
-/// `numerator / denominator` in lowest terms, both other than zero.
-const fn reduced(numerator: u32, denominator: u32) -> (u32, u32) {
-  let (mut a, mut b) = (numerator, denominator);
-  while b != 0 {
-    (a, b) = (b, a % b);
-  }
-  (numerator / a, denominator / a)
-}
-
-/// A frame rate FFmpeg's reader keeps as stated: its terms reduced, both
-/// within [`TIME_BASE_TERM_MAX`], and those terms; refused by name where
-/// they are not ([`HeaderRefusal::FrameRateUnrepresentable`]). Both terms
-/// are other than zero.
-const fn representable(numerator: u32, denominator: u32) -> Result<(u32, u32), HeaderRefusal> {
-  let (n, d) = reduced(numerator, denominator);
-  if n > TIME_BASE_TERM_MAX || d > TIME_BASE_TERM_MAX {
-    return Err(HeaderRefusal::FrameRateUnrepresentable {
+/// Holds a frame rate to the terms FFmpeg's reader keeps
+/// ([`HeaderRefusal::FrameRateTooLarge`]).
+const fn frame_rate(numerator: u32, denominator: u32) -> Result<(), HeaderRefusal> {
+  if numerator > i32::MAX as u32 || denominator > i32::MAX as u32 {
+    return Err(HeaderRefusal::FrameRateTooLarge {
       numerator,
       denominator,
     });
   }
-  Ok((n, d))
+  Ok(())
 }
 
 /// Where a mapping's rule puts a packet.
@@ -333,43 +317,38 @@ pub enum HeaderRefusal {
     /// The bytes its own fields need.
     needed: usize,
   },
-  /// Opus: the header is longer than its fields, at a version of 0 or 1.
-  /// RFC 7845 leaves room after the fields to a later minor version
-  /// alone (section 5.1): the mapping table is omitted under family 0,
-  /// and a reader of version 1 may treat more as invalid — opusfile
-  /// does.
-  #[error("an OpusHead of version {version} is {bytes} bytes, and its fields {fields}")]
+  /// Opus: the header is longer than its fields. RFC 7845 leaves room
+  /// after them to a later version alone (section 5.1): the mapping table
+  /// is omitted under family 0, and a reader of version 1 may treat more
+  /// as invalid — opusfile does.
+  #[error("an OpusHead is {bytes} bytes, and its fields {fields}")]
   OpusHeadTooLong {
-    /// The version byte.
-    version: u8,
     /// The extradata's bytes.
     bytes: usize,
     /// The bytes its fields take: 19, and the mapping table's where the
     /// family has one.
     fields: usize,
   },
-  /// Opus: the header does not complete on the stream's first page,
-  /// where it stands alone (RFC 7845, section 3): a page's 255 lacing
-  /// values end a packet of 65 024 bytes at most (RFC 3533, section 6).
-  #[error(
-    "an OpusHead of {bytes} bytes does not complete on the first page, which ends one of {most} at most"
-  )]
-  OpusHeadPastFirstPage {
-    /// The extradata's bytes.
-    bytes: usize,
-    /// The most a page ends a packet of:
-    /// [`SINGLE_PAGE_PACKET_BYTES_MAX`](crate::page::SINGLE_PAGE_PACKET_BYTES_MAX).
-    most: usize,
-  },
   /// Opus: the extradata does not open with `OpusHead`.
   #[error("the Opus extradata does not open with `OpusHead`")]
   OpusHeadSignature,
-  /// Opus: the header's version is not one a reader of version 1 takes:
-  /// its high four bits are not zero (RFC 7845, section 5.1, field 2).
-  #[error("OpusHead version {version} is not compatible with version 1")]
+  /// Opus: the header's version is past 1, the one RFC 7845 defines
+  /// (section 5.1, field 2). A reader takes a later version of the same
+  /// high four bits for a version 1 of more bytes, which states nothing
+  /// this crate could hold its streams to; no encoder makes one.
+  #[error("an OpusHead of version {version}, where there is none past 1")]
   OpusHeadVersion {
     /// The version byte.
     version: u8,
+  },
+  /// Opus: the header's channel mapping family is not 0, 1, 2 or 255, the
+  /// four FFmpeg's decoder decodes (see
+  /// [`opus`](self::opus#the-channel-mapping-families)). What its table
+  /// holds is the family's own, and is not read.
+  #[error("an OpusHead of mapping family {family}: 0, 1, 2 and 255 are written")]
+  OpusFamily {
+    /// The mapping family.
+    family: u8,
   },
   /// Opus: no channel; more than two under mapping family 0, more than
   /// eight under family 1, or under family 2 a count other than (1 + n)²
@@ -386,7 +365,10 @@ pub enum HeaderRefusal {
   /// Vorbis: the first packet is not an identification header — 30 bytes
   /// opening `\x01vorbis`, version 0, a channel, a sample rate, two block
   /// sizes from 64 to 8192 samples, the first no greater than the second,
-  /// its framing bit set (the Vorbis I specification, 4.2.2).
+  /// its framing bit set (the Vorbis I specification, 4.2.2) — or not one
+  /// FFmpeg's reader opens the stream of: a sample rate past 2³¹ − 1,
+  /// which it reads as none, or bits set beside the framing bit
+  /// (`vorbis_parse_header`, `oggparsevorbis.c` in FFmpeg 9.0.1).
   #[error("the Vorbis identification header is not one a reader opens")]
   VorbisIdentification,
   /// Vorbis: the third packet does not open `\x05vorbis`, or does not
@@ -398,7 +380,10 @@ pub enum HeaderRefusal {
   #[error("the Vorbis setup header does not read through to its modes")]
   VorbisSetup,
   /// FLAC: the extradata is not a STREAMINFO block of 34 bytes, bare or
-  /// behind `fLaC` and its block header, or states no sample rate.
+  /// behind `fLaC` and its block header, or states no sample rate, blocks
+  /// of fewer than 16 samples at most, or samples of fewer than 4 bits:
+  /// FFmpeg's reader opens no stream of one
+  /// (`ff_flac_parse_streaminfo`, `libavcodec/flac.c` in FFmpeg 9.0.1).
   #[error("the FLAC extradata is not a STREAMINFO block")]
   FlacStreamInfo,
   /// FLAC: the comment is past the 24 bits a metadata block's length has.
@@ -414,21 +399,18 @@ pub enum HeaderRefusal {
     /// The samples restated.
     total: u64,
   },
-  /// Theora or VP8: a frame rate whose terms, reduced, are not both
-  /// within 2³¹ − 1. FFmpeg keeps a stream's time base in signed 32-bit
-  /// terms, reduced (`avpriv_set_pts_info`): it would read another clock
-  /// than the one stated — of VP8 the nearest it holds, of Theora one of
-  /// 25 frames a second (`theora_header`, `oggparsetheora.c` 94–101 in
-  /// FFmpeg 9.0.1) — and the frames at other times. A rate that reduces
-  /// within them is kept: of VP8 as stated, of Theora written reduced
-  /// where its terms are past them
-  /// ([`Uncarried::TheoraFrameRateReduced`]).
-  ///
-  /// [`Uncarried::TheoraFrameRateReduced`]: crate::mux::Uncarried::TheoraFrameRateReduced
+  /// Theora or VP8: a frame rate of a term past 2³¹ − 1. FFmpeg's reader
+  /// keeps a stream's clock in signed 32-bit terms
+  /// (`avpriv_set_pts_info`): it would read another clock than the one
+  /// stated — of Theora one of 25 frames a second (`theora_header`,
+  /// `oggparsetheora.c` 94–101 in FFmpeg 9.0.1), of VP8, where the terms
+  /// do not reduce within them, the nearest it holds — and the frames at
+  /// other times. A rate that reduces within them is the caller's to
+  /// reduce.
   #[error(
-    "a frame rate of {numerator}/{denominator}, which reduces to no terms within 2^31 - 1: FFmpeg's reader keeps a time base in signed 32-bit terms"
+    "a frame rate of {numerator}/{denominator}: FFmpeg's reader keeps its terms in signed 32 bits"
   )]
-  FrameRateUnrepresentable {
+  FrameRateTooLarge {
     /// The frames.
     numerator: u32,
     /// The seconds they take.
@@ -618,16 +600,48 @@ pub enum PacketRefusal {
   /// 4.3.1).
   #[error("the Vorbis packet is not an audio packet of the stream's modes")]
   VorbisNotAudio,
-  /// FLAC: the packet does not open with a frame's header — its sync
-  /// code, `0xFFF8` or `0xFFF9`, a block size, a sample rate, a channel
-  /// assignment and a bit depth that are not reserved, its coded number,
-  /// and the header's own checksum (RFC 9639, section 9.1): each packet
-  /// after the headers is one frame (section 10.1). The packet of no
-  /// bytes FFmpeg's encoder ends with, which carries its last STREAMINFO
-  /// beside it, is refused so: a stream that is not seekable has no place
-  /// to put it.
-  #[error("the FLAC packet does not open with a frame's header")]
+  /// FLAC: the packet does not open with a frame's header that every
+  /// reader takes — its sync code, `0xFFF8` or `0xFFF9`, a block size, a
+  /// sample rate, a channel assignment and a bit depth that are not
+  /// reserved, its coded number, and the header's own checksum (RFC 9639,
+  /// section 9.1): each packet after the headers is one frame (section
+  /// 10.1). The packet of no bytes FFmpeg's encoder ends with, which
+  /// carries its last STREAMINFO beside it, is refused so: a stream that
+  /// is not seekable has no place to put it. So is a frame whose number is
+  /// coded in seven bytes, a sample's past 31 bits: FFmpeg's reader reads
+  /// no header of one, and so no duration.
+  #[error("the FLAC packet does not open with a frame's header every reader takes")]
   FlacNotAFrame,
+  /// FLAC: the frame's header states another sample rate, channel count
+  /// or bit depth than the stream's STREAMINFO, or a block past the
+  /// greatest it states (RFC 9639, section 8.2): the frame is another
+  /// stream's. FFmpeg's decoder decodes no frame of another depth or of a
+  /// larger block.
+  #[error(
+    "the FLAC frame states another sample rate, channel count or bit depth than the stream's STREAMINFO, or a block past its greatest"
+  )]
+  FlacOtherStream,
+  /// FLAC: the frame's own header states that it begins at another sample
+  /// than the one the frame before it ended at, by the number each codes
+  /// (RFC 9639, section 9.1.5): a frame was left out, written twice or
+  /// moved, or the one before it was a short one in a stream of blocks of
+  /// one size, which only the last is. libFLAC puts silence where the
+  /// number jumps, and reads other samples than the pages state (see
+  /// [`flac`](self::flac#the-number-a-frame-codes)).
+  ///
+  /// The refusal leaves the timeline as it was. The frames of another
+  /// encoding — one spliced on, or one edited — are numbered in their
+  /// headers by their encoder: they are encoded again, or restated with
+  /// numbers that follow, or written as a stream of their own.
+  #[error(
+    "a FLAC frame's header states that it begins at sample {coded}, after one that ended at {expected}: libFLAC would put silence between them"
+  )]
+  FlacNumber {
+    /// The sample the frame before it ended at, by the number it coded.
+    expected: u64,
+    /// The sample this one begins at, by the number it codes.
+    coded: u64,
+  },
   /// Theora: the packet's first bit says it is a header.
   #[error("the Theora packet is a header, not a frame")]
   TheoraNotAFrame,
@@ -1096,30 +1110,20 @@ mod tests {
     out
   }
 
-  /// **A frame rate is held to the terms FFmpeg keeps, reduced**: 25/1,
-  /// 2³¹ − 1 over 1, 4 294 967 295 over itself (1/1), 4 294 967 294 over
-  /// 2 and 3 000 000 000 over 100 000 000 reduce within 2³¹ − 1, and are
-  /// kept; 2³¹ over 1, 1 over 3 000 000 001 and 3 000 000 001 over
-  /// 100 000 001 do not, and are refused by name.
+  /// **A frame rate is held to the terms FFmpeg keeps**: 2³¹ − 1 over
+  /// itself is taken, and a term one past it is refused by name on either
+  /// side, whatever the two reduce to.
   #[test]
   fn a_frame_rate_is_held_to_the_terms_ffmpeg_keeps() {
-    for ((numerator, denominator), kept) in [
-      ((25, 1), Some((25, 1))),
-      ((i32::MAX as u32, 1), Some((i32::MAX as u32, 1))),
-      ((u32::MAX, u32::MAX), Some((1, 1))),
-      ((u32::MAX - 1, 2), Some((i32::MAX as u32, 1))),
-      ((3_000_000_000, 100_000_000), Some((30, 1))),
-      ((1 << 31, 1), None),
-      ((1, 3_000_000_001), None),
-      ((3_000_000_001, 100_000_001), None),
-    ] {
+    let most = i32::MAX as u32;
+    assert_eq!(frame_rate(most, most), Ok(()));
+    for (numerator, denominator) in [(most + 1, 1), (1, most + 1), (u32::MAX, u32::MAX)] {
       assert_eq!(
-        representable(numerator, denominator),
-        kept.ok_or(HeaderRefusal::FrameRateUnrepresentable {
+        frame_rate(numerator, denominator),
+        Err(HeaderRefusal::FrameRateTooLarge {
           numerator,
           denominator
-        }),
-        "{numerator}/{denominator}"
+        })
       );
     }
   }

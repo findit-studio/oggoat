@@ -174,6 +174,10 @@ fn drain(mut pages: Pages<'_, '_>, taken: &mut u64) {
   }
 }
 
+/// The number of the first FLAC frame of a [`Feed`]: the first that takes
+/// two bytes, as those of the rounds after it do.
+const FIRST_FRAME: u64 = 0x80;
+
 /// The packets a track of each mapping takes, `rounds` of them, one of
 /// each round past a page: their bytes are made before the law watches.
 struct Feed {
@@ -196,7 +200,7 @@ impl Feed {
         packet
       },
       // A frame past two pages: its whole pages are not copied.
-      flac: synth::flac_frame(4096, 0, 3, 2 * BODY_BYTES_MAX + 4000),
+      flac: synth::flac_frame(4096, FIRST_FRAME, 3, 2 * BODY_BYTES_MAX + 4000),
       theora: [
         synth::theora_frame(true, 4, 9000),
         synth::theora_frame(false, 5, 700),
@@ -208,9 +212,21 @@ impl Feed {
     }
   }
 
+  /// The FLAC frame of round `round`: the one frame, its number written
+  /// over in place, and its header's checksum.
+  fn frame(&mut self, round: i64) -> &[u8] {
+    let number = FIRST_FRAME + round as u64;
+    assert!((0x80..0x800).contains(&number), "a number of two bytes");
+    self.flac[4] = 0xC0 | (number >> 6) as u8;
+    self.flac[5] = 0x80 | (number & 0x3F) as u8;
+    self.flac[6] = synth::flac_crc8(&self.flac[..6]);
+    &self.flac
+  }
+
   /// Writes round `round` of every track's packets.
-  fn write(&self, muxer: &mut Muxer, round: i64, taken: &mut u64) {
+  fn write(&mut self, muxer: &mut Muxer, round: i64, taken: &mut u64) {
     let key = usize::from(round % 30 != 0);
+    self.frame(round);
     let packets = [
       Packet::new(&self.opus, round * 960, 960),
       Packet::new(&self.vorbis, round * 1024, 1024),
@@ -262,7 +278,7 @@ fn a_muxers_memory_is_asked_for_once_at_open() {
 fn writing_allocates_nothing() {
   let material = Material::new();
   let tracks = material.tracks();
-  let feed = Feed::new();
+  let mut feed = Feed::new();
   let mut muxer = Muxer::open(&tracks, Options::default()).expect("a table");
   let mut taken = 0u64;
 
@@ -271,7 +287,7 @@ fn writing_allocates_nothing() {
   assert_eq!((headers.allocations, headers.reallocations), (0, 0));
   assert!(headers.held < -6000, "{headers:?}");
 
-  let rounds = 2000;
+  let rounds = 1900;
   let ((), written) = watch(|| {
     for round in 0..rounds {
       feed.write(&mut muxer, round, &mut taken);
@@ -371,10 +387,7 @@ fn a_report_that_fills_its_room_is_written_with_no_allocation() {
   let mut muxer = Muxer::open(&tracks, options).expect("a table");
   assert_eq!(
     muxer.report().uncarried(),
-    [Uncarried::NotFirstOfCodec {
-      track: 1,
-      reader: oggoat::mux::Reader::Opusfile
-    }]
+    [Uncarried::NotFirstOfCodec { track: 1 }]
   );
   let packet = [0xF8, 0xFF, 0xFE];
   let mut taken = 0u64;
@@ -405,10 +418,7 @@ fn a_report_that_fills_its_room_is_written_with_no_allocation() {
   assert_eq!(
     muxer.report().uncarried(),
     [
-      Uncarried::NotFirstOfCodec {
-        track: 1,
-        reader: oggoat::mux::Reader::Opusfile
-      },
+      Uncarried::NotFirstOfCodec { track: 1 },
       Uncarried::PagesLate { track: 1 },
       Uncarried::PagesLate { track: 0 },
       Uncarried::CutToNoSample { track: 0 },
@@ -422,10 +432,10 @@ fn a_report_that_fills_its_room_is_written_with_no_allocation() {
 /// of an MD5 and more samples than written, in pages of 20 ms. The first
 /// writes half its frames, the second all of its, the first the rest, so
 /// that each track's pages lie late in turn; each track ends short of its
-/// block, its MD5 dropped. The four entries fill the room `Muxer::open`
-/// reserves exactly — one a track for its pages late, and one for its MD5
-/// dropped — and nothing is asked of the allocator from the header pages
-/// to the patches, each track's first page restated.
+/// block, which is restated. Nothing is asked of the allocator from the
+/// header pages to the patches. The room `Muxer::open` reserves holds one
+/// entry more a track: the one of a stream of more samples than a block
+/// counts, which a law of `tests/readers.rs` writes.
 #[test]
 fn flac_tracks_restated_over_a_sink_that_seeks_fill_their_room_with_no_allocation() {
   let block = synth::flac_streaminfo(2, 96_000, 24);
@@ -472,13 +482,18 @@ fn flac_tracks_restated_over_a_sink_that_seeks_fill_their_room_with_no_allocatio
   });
   assert_eq!((written.allocations, written.reallocations), (0, 0));
   assert_eq!(patches, [(0, 79), (79, 79)]);
+  let restated = |track| Uncarried::FlacRestated {
+    track,
+    stated: 48 * 4096,
+    written: 24 * 4096,
+  };
   assert_eq!(
     muxer.report().uncarried(),
     [
       Uncarried::PagesLate { track: 1 },
       Uncarried::PagesLate { track: 0 },
-      Uncarried::FlacMd5Dropped { track: 0 },
-      Uncarried::FlacMd5Dropped { track: 1 },
+      restated(0),
+      restated(1),
     ]
   );
 }
@@ -629,6 +644,7 @@ fn the_adapter_adds_no_allocation() {
   use oggoat::io::Writer;
 
   /// A sink that counts.
+  #[derive(Debug)]
   struct Count(u64);
   impl std::io::Write for Count {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -642,7 +658,7 @@ fn the_adapter_adds_no_allocation() {
   }
   let material = Material::new();
   let tracks = material.tracks();
-  let feed = Feed::new();
+  let mut feed = Feed::new();
   let (writer, opened) = watch(|| Writer::open(Count(0), &tracks, Options::default()));
   let mut writer = writer.expect("a table");
   assert_eq!(
@@ -656,11 +672,11 @@ fn the_adapter_adds_no_allocation() {
         .write(0, Packet::new(&feed.opus, round * 960, 960))
         .expect("a packet");
       writer
-        .write(2, Packet::new(&feed.flac, round * 4096, 4096))
+        .write(2, Packet::new(feed.frame(round), round * 4096, 4096))
         .expect("a frame");
     }
     let written = writer.written();
-    let sink = writer.finish().expect("an end");
+    let (sink, _) = writer.finish().expect("an end");
     assert!(sink.0 > written);
     sink
   });
@@ -668,108 +684,21 @@ fn the_adapter_adds_no_allocation() {
   assert!(sink.0 > rounds as u64 * 2 * BODY_BYTES_MAX as u64);
 }
 
-/// **A finish refused after its last page hands its report back with no
-/// allocation**: a sink that seeks and writes at its end wherever it is
-/// sent — as a file opened to append does — takes a FLAC track's pages,
-/// and the patch's first byte at its end, where `finish` refuses the
-/// rest by name (`WriteError::Moved`). From the first frame to the error
-/// nothing is asked of the allocator: the report the error hands back
-/// (`SinkError::report`) is the muxer's own, moved, its entry in the room
-/// reserved at open.
-#[cfg(feature = "std")]
-#[test]
-fn a_report_handed_back_with_an_error_asks_for_no_memory() {
-  use std::io::{Seek, SeekFrom, Write};
-
-  use oggoat::io::{WriteError, Writer};
-
-  /// A sink that seeks, and writes at its end: it counts.
-  #[derive(Debug)]
-  struct Appends {
-    len: u64,
-    at: u64,
-  }
-  impl Write for Appends {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-      self.len += bytes.len() as u64;
-      self.at = self.len;
-      Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-      Ok(())
-    }
-  }
-  impl Seek for Appends {
-    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
-      self.at = match to {
-        SeekFrom::Start(at) => at,
-        SeekFrom::Current(by) => self.at.checked_add_signed(by).expect("a place"),
-        SeekFrom::End(by) => self.len.checked_add_signed(by).expect("a place"),
-      };
-      Ok(self.at)
-    }
-  }
-  let block = synth::flac_streaminfo(2, 96_000, 24);
-  let handed = flac::StreamInfo::from_extradata(&block)
-    .expect("STREAMINFO")
-    .with_total_samples(48 * 4096, Some([0x51; 16]))
-    .expect("a total");
-  let tracks = [Track::new(Serial::new(1), Codec::Flac(handed))];
-  let frames: Vec<Vec<u8>> = (0..4)
-    .map(|number| synth::flac_frame(4096, number, 5, 40))
-    .collect();
-  let sink = Appends { len: 0, at: 0 };
-  let mut writer = Writer::open_seekable(sink, &tracks, Options::new()).expect("a table");
-  let (error, asked) = watch(|| {
-    for (number, frame) in frames.iter().enumerate() {
-      writer
-        .write(0, Packet::new(frame, number as i64 * 4096, 4096))
-        .expect("a frame");
-    }
-    writer.finish_into_sink().expect_err("a sink that appends")
-  });
-  assert_eq!((asked.allocations, asked.reallocations), (0, 0));
-  let end = error.sink().len - 1;
-  assert!(
-    matches!(error.error(), WriteError::Moved { expected: 1, found } if *found == end + 1),
-    "{error}"
-  );
-  assert_eq!(
-    error.report().map(MuxReport::uncarried),
-    Some(&[Uncarried::FlacMd5Dropped { track: 0 }][..])
-  );
-}
-
-/// **A finish that fails after its last page — at a patch, at the seek
-/// back, at the flush — hands its report back, or none, with no
-/// allocation** (REVIEW-8, 66; REVIEW-9, 69 and 70): FLAC tracks over a
-/// sink that seeks and keeps its bytes in the room it was made with
+/// **A finish that fails, at whatever call of its sink, asks for no
+/// memory** ([`oggoat::io::FinishError`]): two FLAC tracks over a sink
+/// that seeks and keeps its bytes in the room it was made with
 /// ([`support::sink::Faulty`]), each track's block of more samples than
-/// are written and an MD5, so that a patch is owed and the MD5 dropped.
-/// Of one track: a sink that fails the patch's first byte, its other 78
-/// before it takes one, a part of them, the seek back to the stream's end,
-/// or the flush; one that takes none of the 78, or 25 of them and then
-/// none, and says so (`Ok(0)`); and one that writes at its end and fails
-/// the flush. Of two tracks: a sink that fails the second patch's first
-/// byte, its other 78 before it takes one, a part of them, or the seek
-/// back. And through a buffered sink, of one track or two, one that takes
-/// a part of the last patch's 78 as it writes them out. From the first
-/// frame to the error nothing is asked of the allocator, and each error
-/// is [`WriteError::Io`] — [`WriteError::Moved`] of the sink that writes
-/// at its end — with the report of a good end where the sink took the
-/// whole stream, and none where it took a part of a patch.
-///
-/// Before this law a writer that asked for memory where the error was
-/// `Io`, where two patches were owed, or where a write took no byte and
-/// said so, passed every law.
+/// are written, so that each owes a patch and reports its block restated.
+/// Every call the finish makes is refused in turn, and over a sink that
+/// writes at its end the first patch is found there. From the first frame
+/// to the error nothing is asked of the allocator: the report handed back
+/// is the muxer's own, moved, its entries in the room reserved at open.
 #[cfg(feature = "std")]
 #[test]
-fn a_report_handed_back_with_any_error_after_the_last_page_asks_for_no_memory() {
-  use std::io::{BufWriter, Seek, Write};
-
-  use oggoat::io::{SinkError, WriteError, Writer};
-  use support::sink::{Fault, Faulty};
+#[cfg_attr(miri, ignore = "writes a stream a dozen times")]
+fn a_finish_that_fails_asks_for_no_memory() {
+  use oggoat::io::{FinishError, WriteError, Writer};
+  use support::sink::Faulty;
 
   const ROOM: usize = 1 << 16;
   let block = synth::flac_streaminfo(2, 96_000, 24);
@@ -777,21 +706,15 @@ fn a_report_handed_back_with_any_error_after_the_last_page_asks_for_no_memory() 
     .expect("STREAMINFO")
     .with_total_samples(48 * 4096, Some([0x51; 16]))
     .expect("a total");
-  let tracks = [
-    Track::new(Serial::new(1), Codec::Flac(handed)),
-    Track::new(Serial::new(2), Codec::Flac(handed)),
-  ];
+  let tracks = [1, 2].map(|serial| Track::new(Serial::new(serial), Codec::Flac(handed)));
   let frames: Vec<Vec<u8>> = (0..4)
     .map(|number| synth::flac_frame(4096, number, 5, 40))
     .collect();
-  // The writer opened, then its frames and its finish watched.
-  let finished = |count: usize, sink: Faulty| finish(&tracks[..count], &frames, sink);
-  fn finish<W: Write + Seek>(
-    tracks: &[Track<'_>],
-    frames: &[Vec<u8>],
-    sink: W,
-  ) -> (Result<(W, MuxReport), SinkError<W>>, Asked) {
-    let mut writer = Writer::open_seekable(sink, tracks, Options::new()).expect("a table");
+  // The calls made before the finish, and what the frames and the finish
+  // answer and ask.
+  type Finished = (usize, Result<(Faulty, MuxReport), FinishError<Faulty>>);
+  let finished = |sink: Faulty| -> (Finished, Asked) {
+    let mut writer = Writer::open_seekable(sink, &tracks, Options::new()).expect("a table");
     watch(|| {
       for (number, frame) in frames.iter().enumerate() {
         for track in 0..tracks.len() {
@@ -800,71 +723,30 @@ fn a_report_handed_back_with_any_error_after_the_last_page_asks_for_no_memory() 
             .expect("a frame");
         }
       }
-      writer.finish_into_sink()
+      (writer.get_ref().calls().len(), writer.finish())
     })
-  }
-  let inside = |write, takes| Fault::Inside { write, takes };
-  let stalls = |write| Fault::Stalls { write };
-  let goods = [1, 2].map(|count| {
-    let (ended, _) = finished(count, Faulty::new(ROOM, Fault::Never));
-    ended.expect("an end").1
-  });
-  // The tracks, the sink, whether the error is `Moved`, and whether the
-  // stream is whole.
-  for (count, sink, moved, whole) in [
-    (1, Faulty::new(ROOM, inside(0, 0)), false, true),
-    (1, Faulty::new(ROOM, inside(1, 0)), false, true),
-    (1, Faulty::new(ROOM, inside(1, 25)), false, false),
-    (1, Faulty::new(ROOM, stalls(1)), false, true),
-    (1, Faulty::new(ROOM, stalls(2)).trickling(25), false, false),
-    (1, Faulty::new(ROOM, Fault::SeekEnd), false, true),
-    (1, Faulty::new(ROOM, Fault::Flush), false, true),
-    (1, Faulty::appending(ROOM, Fault::Flush), true, true),
-    (2, Faulty::new(ROOM, inside(2, 0)), false, true),
-    (2, Faulty::new(ROOM, inside(3, 0)), false, true),
-    (2, Faulty::new(ROOM, inside(3, 25)), false, false),
-    (2, Faulty::new(ROOM, Fault::SeekEnd), false, true),
-  ] {
-    let fault = format!("{count} {sink:?}");
-    let (ended, asked) = finished(count, sink);
+  };
+  let ((before, good), asked) = finished(Faulty::new(ROOM));
+  let (good, report) = good.expect("an end");
+  assert_eq!((asked.allocations, asked.reallocations), (0, 0));
+  assert_eq!(report.uncarried().len(), 2);
+  // Two pages, a patch of three calls for each track, the seek back, the
+  // flush: each refused.
+  assert!(good.calls().len() >= before + 10, "{:?}", good.calls());
+  for nth in before..good.calls().len() {
+    let ((_, ended), asked) = finished(Faulty::new(ROOM).failing_at(nth));
     let error = ended.expect_err("a sink that fails");
     assert_eq!(
       (asked.allocations, asked.reallocations),
       (0, 0),
-      "{fault}: {error}"
+      "call {nth}: {error}"
     );
-    match error.error() {
-      WriteError::Moved { expected: 1, found } => {
-        assert!(moved, "{fault}");
-        assert_eq!(*found, error.sink().bytes().len() as u64, "{fault}");
-      }
-      WriteError::Io(_) => assert!(!moved, "{fault}"),
-      other => panic!("{fault}: {other}"),
-    }
-    assert_eq!(
-      error.report(),
-      whole.then_some(&goods[count - 1]),
-      "{fault}"
-    );
+    assert!(matches!(error.error, WriteError::Io(_)), "{error}");
+    assert_eq!(error.report, report, "call {nth}");
   }
-  // Through a buffered sink, made before the watch: the last patch's rest
-  // taken in part as it is written out.
-  for (count, write) in [(1, 1), (2, 3)] {
-    let (ended, asked) = finish(
-      &tracks[..count],
-      &frames,
-      BufWriter::new(Faulty::new(ROOM, inside(write, 25))),
-    );
-    let error = ended.expect_err("a sink that fails");
-    assert_eq!(
-      (asked.allocations, asked.reallocations),
-      (0, 0),
-      "{count}: {error}"
-    );
-    assert!(
-      matches!(error.error(), WriteError::Io(_)),
-      "{count}: {error}"
-    );
-    assert_eq!(error.report(), None, "{count}");
-  }
+  let ((_, ended), asked) = finished(Faulty::new(ROOM).appending());
+  let error = ended.expect_err("a sink that appends");
+  assert_eq!((asked.allocations, asked.reallocations), (0, 0));
+  assert!(matches!(error.error, WriteError::Moved { .. }), "{error}");
+  assert_eq!(error.report, report);
 }

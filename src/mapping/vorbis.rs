@@ -106,11 +106,14 @@ impl<'a> Headers<'a> {
   pub fn new(identification: &'a [u8], setup: &'a [u8]) -> Result<Self, HeaderRefusal> {
     let opens = identification.len() == IDENTIFICATION_BYTES
       && &identification[..7] == b"\x01vorbis"
-      // The version, the channels, the sample rate, and the framing bit.
+      // The version, the channels, the sample rate, within the signed 32
+      // bits FFmpeg's reader reads it in, and the framing bit, which it
+      // reads as the byte.
       && identification[7..11] == [0; 4]
       && identification[11] != 0
       && identification[12..16] != [0; 4]
-      && identification[29] & 1 == 1;
+      && identification[15] >> 7 == 0
+      && identification[29] == 1;
     // The block sizes, each a power of two from 64 to 8192, the short no
     // greater than the long.
     let (short, long) = match identification.get(28) {
@@ -900,7 +903,11 @@ pub(crate) mod tests {
       (6, b'z'),
       (7, 1),
       (11, 0),
+      // A sample rate past 31 bits; the framing bit clear, and set beside
+      // another.
+      (15, 0x80),
       (29, 0),
+      (29, 3),
       // Blocks of 32 samples, of 16 384, and a short one above the long.
       (28, 0xB5),
       (28, 0xE8),
@@ -912,6 +919,7 @@ pub(crate) mod tests {
         "{at} {byte:#x}"
       );
     }
+    assert_eq!(spoil(15, 0x7F), Ok(()));
     // The least and the greatest block, and the two equal.
     for sizes in [0x66, 0xDD, 0xD6, 0x88] {
       assert_eq!(spoil(28, sizes), Ok(()), "{sizes:#x}");

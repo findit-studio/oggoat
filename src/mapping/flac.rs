@@ -20,19 +20,40 @@
 //! # The position
 //!
 //! The samples through a packet's end, at the stream's sample rate, each
-//! packet one frame. A frame's header states the samples of its block
-//! ([`frame_samples`]), and the [`Timeline`] counts by them: a position
-//! is the one before it and the block size, whatever duration the caller
-//! states, or none. A stated duration is held to the block size — a
-//! frame is never cut short, an encoder codes its last block short — and
-//! each frame is presented where the one before it ended
+//! packet one frame. A frame's header states the samples of its block,
+//! and the [`Timeline`] counts by them: a position is the one before it
+//! and the block size, whatever duration the caller states, or none. A
+//! stated duration is held to the block size — a frame is never cut
+//! short, an encoder codes its last block short — and each frame is
+//! presented where the one before it ended
 //! ([`PacketRefusal::DurationDisagrees`], [`PacketRefusal::Gap`],
 //! [`PacketRefusal::Overlap`]).
 //!
 //! A packet that does not open with a frame's header is refused by name
 //! ([`PacketRefusal::FlacNotAFrame`]) — the packet of no bytes FFmpeg's
 //! encoder ends with among them, which carries a STREAMINFO to rewrite
-//! and no frame.
+//! and no frame — and so is a frame of another stream than the
+//! STREAMINFO's: of another sample rate, channel count or bit depth, or
+//! of a block past the greatest it states
+//! ([`PacketRefusal::FlacOtherStream`]).
+//!
+//! # The number a frame codes
+//!
+//! A frame states where it begins a second time, in its own header: the
+//! number of its first sample, where the blocks are of sizes of their own,
+//! or its own number, where they are all of one size but the last (RFC
+//! 9639, section 9.1.5). libFLAC reads it, whatever the pages state, and
+//! puts silence where a number jumps. So each frame after the first is
+//! held to begin, by its number, where the one before it ended by its own
+//! ([`PacketRefusal::FlacNumber`]): a frame left out, one written twice,
+//! one out of its order, or one after a short block of a stream of one
+//! block size is refused. The numbers of the first frame may begin
+//! anywhere: a range cut from a stream is read whole by every reader, from
+//! zero.
+//!
+//! What a number counts is read as libFLAC reads it: samples, where the
+//! frame's header says the block sizes vary or the STREAMINFO states two
+//! of them; or else blocks of the size the STREAMINFO states.
 //!
 //! A STREAMINFO block states the samples the stream holds, or zero where
 //! they are not known ([`StreamInfo::total_samples`]): FFmpeg's encoder
@@ -62,11 +83,14 @@
 //! ([`Sink::Seekable`]): the stream's first page states no total and no
 //! MD5 until the track ends, and is then written again of the block as
 //! handed over, where the stream holds the samples it states, or of the
-//! samples written and no MD5 — reported, where the block stated one
-//! ([`Uncarried::FlacMd5Dropped`]). Such a stream is held to no total.
+//! samples written and no MD5 — reported, where the block stated either
+//! ([`Uncarried::FlacRestated`]) — and of no total past the 36 bits the
+//! block counts in, reported too ([`Uncarried::FlacTotalUnstated`]). Such
+//! a stream is held to no total.
 //!
 //! [`Uncarried::FlacMd5WithoutTotal`]: crate::mux::Uncarried::FlacMd5WithoutTotal
-//! [`Uncarried::FlacMd5Dropped`]: crate::mux::Uncarried::FlacMd5Dropped
+//! [`Uncarried::FlacRestated`]: crate::mux::Uncarried::FlacRestated
+//! [`Uncarried::FlacTotalUnstated`]: crate::mux::Uncarried::FlacTotalUnstated
 //! [`Sink::Seekable`]: crate::mux::Sink::Seekable
 //!
 //! A stream begins at zero: a first frame presented elsewhere is refused
@@ -114,8 +138,10 @@ pub struct StreamInfo {
 impl StreamInfo {
   /// The STREAMINFO block an encoder handed over: its 34 bytes bare, as
   /// FFmpeg's encoder hands them, or behind `fLaC` and the block's
-  /// header, as Matroska stores them. Refused by name where it is neither
-  /// or states no sample rate.
+  /// header, as Matroska stores them. Refused by name where it is
+  /// neither, or one no FLAC stream has and FFmpeg's reader opens none of:
+  /// of no sample rate, of blocks of fewer than 16 samples at most, or of
+  /// samples of fewer than 4 bits.
   ///
   /// Matroska keeps the stream's other metadata blocks behind it — a seek
   /// table, a picture, an application's — and they are not written: the
@@ -133,10 +159,22 @@ impl StreamInfo {
       .and_then(|block| block.try_into().ok())
       .ok_or(HeaderRefusal::FlacStreamInfo)?;
     let info = Self { block, unwritten };
-    if info.sample_rate() == 0 {
+    if info.sample_rate() == 0 || info.block_sizes().1 < 16 || info.bits() < 4 {
       return Err(HeaderRefusal::FlacStreamInfo);
     }
     Ok(info)
+  }
+
+  /// The least and the most samples of a block, the stream's last block
+  /// left out of the least.
+  const fn block_sizes(&self) -> (u16, u16) {
+    let [a, b, c, d, ..] = self.block;
+    (u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d]))
+  }
+
+  /// The bits of a sample: five bits, less one.
+  const fn bits(&self) -> u8 {
+    ((self.block[12] & 1) << 4 | self.block[13] >> 4) + 1
   }
 
   /// The bytes of the metadata blocks the extradata held after the
@@ -276,114 +314,159 @@ impl StreamInfo {
   /// The timeline of the stream this block opens.
   pub const fn timeline(&self) -> Timeline {
     Timeline {
+      info: *self,
       last: None,
-      total: self.total_samples(),
     }
   }
 }
 
-/// The samples of each channel a frame holds — its block size — as its
-/// header states it (RFC 9639, section 9.1), or `None` of a packet that
-/// does not open with a frame's header.
-///
-/// The header is held to the sync code `0xFFF8` or `0xFFF9`; a block
-/// size, a sample rate, a channel assignment and a bit depth that are not
-/// reserved, and the reserved bit clear; a coded number of one to seven
-/// bytes; and the checksum of the header's own bytes, which ends it. RFC
-/// 9639 holds it to more, which is not held here: a frame number of six
-/// bytes at most where the blocks are of a fixed size (section 9.1.5), and
-/// no block of 65 536 samples (section 9.1.6).
-pub const fn frame_samples(packet: &[u8]) -> Option<u32> {
-  let [0xFF, 0xF8 | 0xF9, sizes, layout, rest @ ..] = packet else {
-    return None;
-  };
-  let (block, rate) = (*sizes >> 4, *sizes & 0x0F);
-  // A block size of zero, a sample rate of fifteen, the channel
-  // assignments from eleven, a bit depth of three, and the last bit.
-  if block == 0 || rate == 0x0F || *layout >> 4 > 10 || *layout >> 1 & 7 == 3 || *layout & 1 != 0 {
-    return None;
-  }
-  // The coded number: the frame's, or its first sample's, as UTF-8 codes
-  // a character, extended to seven bytes.
-  let [first, ..] = rest else {
-    return None;
-  };
-  let coded = match first.leading_ones() {
-    0 => 1,
-    ones @ 2..=7 => ones as usize,
-    _ => return None,
-  };
-  let mut at = 1;
-  while at < coded {
-    if at >= rest.len() || rest[at] >> 6 != 0b10 {
+/// What a frame's header states (RFC 9639, section 9.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Header {
+  /// The samples of each channel the frame holds: its block size.
+  samples: u32,
+  /// The number the frame codes, of its first sample or of itself.
+  number: u64,
+  /// Whether the header says that the stream's block sizes vary.
+  varies: bool,
+  channels: u8,
+  /// `None`, of either, where the header leaves it to the STREAMINFO.
+  rate: Option<u32>,
+  bits: Option<u8>,
+}
+
+impl Header {
+  /// The header `packet` opens with, or `None` where it opens with none
+  /// that every reader takes.
+  ///
+  /// It is held to the sync code `0xFFF8` or `0xFFF9`; a block size, a
+  /// sample rate, a channel assignment and a bit depth that are not
+  /// reserved, and the reserved bit clear; a coded number of six bytes at
+  /// most — RFC 9639 gives a sample's number a seventh, past 31 bits, and
+  /// FFmpeg's reader takes none (`GET_UTF8`, `libavutil/common.h` in
+  /// FFmpeg 9.0.1) — and the checksum of the header's own bytes, which
+  /// ends it.
+  fn read(packet: &[u8]) -> Option<Self> {
+    let [0xFF, blocking @ (0xF8 | 0xF9), sizes, layout, coded @ ..] = packet else {
+      return None;
+    };
+    let channels = match layout >> 4 {
+      independent @ 0..=7 => independent + 1,
+      // Left and side, side and right, middle and side.
+      8..=10 => 2,
+      _ => return None,
+    };
+    let bits = match layout >> 1 & 7 {
+      0 => None,
+      3 => return None,
+      code => Some([8, 12, 0, 16, 20, 24, 32][usize::from(code) - 1]),
+    };
+    if layout & 1 != 0 {
       return None;
     }
-    at += 1;
-  }
-  // A block size too uncommon for the four bits, less one, in a byte or
-  // in two.
-  let samples = match block {
-    1 => 192,
-    2..=5 => 576 << (block - 2),
-    6 => {
-      if at >= rest.len() {
+    // The number, as UTF-8 codes a character, extended to six bytes.
+    let (&first, mut rest) = coded.split_first()?;
+    let more = match first.leading_ones() {
+      0 => 0,
+      ones @ 2..=6 => ones - 1,
+      _ => return None,
+    };
+    let mut number = u64::from(first) & (0x7F >> more);
+    for _ in 0..more {
+      let byte = take(&mut rest, 1)?;
+      if byte >> 6 != 0b10 {
         return None;
       }
-      at += 1;
-      rest[at - 1] as u32 + 1
+      number = number << 6 | u64::from(byte & 0x3F);
     }
-    7 => {
-      if at + 1 >= rest.len() {
-        return None;
-      }
-      at += 2;
-      ((rest[at - 2] as u32) << 8 | rest[at - 1] as u32) + 1
-    }
-    _ => 256 << (block - 8),
-  };
-  // A sample rate too uncommon for the four bits: in a byte, or in two.
-  at += match rate {
-    12 => 1,
-    13 | 14 => 2,
-    _ => 0,
-  };
-  // The checksum of every byte before it: eight bits, of the polynomial
-  // x⁸ + x² + x + 1, from zero.
-  if at >= rest.len() {
-    return None;
+    // A block size too uncommon for the four bits, less one, in a byte or
+    // in two; then a sample rate too uncommon, in a byte or in two.
+    let samples = match sizes >> 4 {
+      0 => return None,
+      1 => 192,
+      code @ 2..=5 => 576 << (code - 2),
+      code @ 6..=7 => take(&mut rest, code - 5)? + 1,
+      code => 256 << (code - 8),
+    };
+    let rate = match sizes & 0x0F {
+      0 => None,
+      12 => Some(take(&mut rest, 1)? * 1000),
+      13 => Some(take(&mut rest, 2)?),
+      14 => Some(take(&mut rest, 2)? * 10),
+      15 => return None,
+      code => Some(RATES[usize::from(code) - 1]),
+    };
+    let covered = packet.len() - rest.len();
+    let sum = take(&mut rest, 1)?;
+    (u32::from(crc8(&packet[..covered])) == sum).then_some(Self {
+      samples,
+      number,
+      varies: blocking & 1 != 0,
+      channels,
+      rate,
+      bits,
+    })
   }
-  let (mut sum, mut index) = (0u8, 0);
-  while index < 4 + at {
-    sum ^= packet[index];
-    let mut bit = 0;
-    while bit < 8 {
-      sum = if sum & 0x80 != 0 {
+
+  /// Whether the frame is one of the stream `info` states.
+  fn is_of(&self, info: &StreamInfo) -> bool {
+    self.samples <= u32::from(info.block_sizes().1)
+      && self.channels == info.channels()
+      && self.rate.is_none_or(|rate| rate == info.sample_rate())
+      && self.bits.is_none_or(|bits| bits == info.bits())
+  }
+
+  /// The number of the frame's first sample, by the number it codes, as
+  /// libFLAC reads it (`read_frame_header_`, `stream_decoder.c` in
+  /// libFLAC 1.5.0).
+  fn first_sample(&self, info: &StreamInfo) -> u64 {
+    let (least, most) = info.block_sizes();
+    if self.varies || least != most {
+      self.number
+    } else {
+      self.number * u64::from(most)
+    }
+  }
+}
+
+/// The sample rates a frame's header has a code for, from the code 1.
+const RATES: [u32; 11] = [
+  88_200, 176_400, 192_000, 8_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 96_000,
+];
+
+/// The next `bytes` bytes of `rest`, most significant first, `rest` moved
+/// past them.
+fn take(rest: &mut &[u8], bytes: u8) -> Option<u32> {
+  let (taken, after) = rest.split_at_checked(usize::from(bytes))?;
+  *rest = after;
+  Some(
+    taken
+      .iter()
+      .fold(0, |value, &byte| value << 8 | u32::from(byte)),
+  )
+}
+
+/// The checksum a frame's header ends with, of the bytes before it: eight
+/// bits, of the polynomial x⁸ + x² + x + 1, from zero.
+fn crc8(bytes: &[u8]) -> u8 {
+  bytes.iter().fold(0, |sum, &byte| {
+    (0..8).fold(sum ^ byte, |sum, _| {
+      if sum & 0x80 != 0 {
         sum << 1 ^ 0x07
       } else {
         sum << 1
-      };
-      bit += 1;
-    }
-    index += 1;
-  }
-  if sum != rest[at] {
-    return None;
-  }
-  Some(samples)
-}
-
-/// Whether a packet opens with a frame's header ([`frame_samples`]).
-pub const fn is_frame(packet: &[u8]) -> bool {
-  frame_samples(packet).is_some()
+      }
+    })
+  })
 }
 
 /// The position rule: see [the module](self).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timeline {
-  /// Where the last packet ended, in ticks.
-  last: Option<i64>,
-  /// The samples the stream's STREAMINFO states, or zero.
-  total: u64,
+  /// The block of the stream: what its frames are held to.
+  info: StreamInfo,
+  /// Where the last packet ended: in ticks, and by the number it coded.
+  last: Option<(i64, u64)>,
 }
 
 impl Timeline {
@@ -400,28 +483,36 @@ impl Timeline {
   pub const fn end(&self) -> Result<(), EndRefusal> {
     // A stream begins at zero, so its last end is its samples.
     let written = match self.last {
-      Some(last) => last as u64,
+      Some((last, _)) => last as u64,
       None => 0,
     };
-    if self.total != 0 && written != self.total {
-      return Err(EndRefusal::FlacShortOfTotal {
-        written,
-        total: self.total,
-      });
+    let total = self.info.total_samples();
+    if total != 0 && written != total {
+      return Err(EndRefusal::FlacShortOfTotal { written, total });
     }
     Ok(())
   }
 
   /// Where `packet` lies, and the timeline after it.
   pub fn place(&self, packet: &Packet<'_>) -> Result<(Self, Placed), PacketRefusal> {
-    let samples = u64::from(frame_samples(packet.data()).ok_or(PacketRefusal::FlacNotAFrame)?);
+    let header = Header::read(packet.data()).ok_or(PacketRefusal::FlacNotAFrame)?;
+    if !header.is_of(&self.info) {
+      return Err(PacketRefusal::FlacOtherStream);
+    }
+    let samples = u64::from(header.samples);
     if let Some(stated) = packet.duration()
       && stated != samples
     {
       return Err(PacketRefusal::DurationDisagrees { stated, samples });
     }
+    let coded = header.first_sample(&self.info);
     match self.last {
-      Some(last) => follows(last, packet.pts())?,
+      Some((last, expected)) => {
+        follows(last, packet.pts())?;
+        if coded != expected {
+          return Err(PacketRefusal::FlacNumber { expected, coded });
+        }
+      }
       // FFmpeg's reader times a FLAC stream's first frame at zero, and
       // the frames after it on its page one after the other from there,
       // whatever the page states: a stream that begins elsewhere is read
@@ -437,16 +528,14 @@ impl Timeline {
     };
     let end = end_of(packet.pts(), samples).ok_or(unrepresentable)?;
     let position = position_of(end, 0).ok_or(unrepresentable)?;
-    if self.total != 0 && end as u64 > self.total {
-      return Err(PacketRefusal::FlacPastTotal {
-        end,
-        total: self.total,
-      });
+    let total = self.info.total_samples();
+    if total != 0 && end as u64 > total {
+      return Err(PacketRefusal::FlacPastTotal { end, total });
     }
     Ok((
       Self {
-        last: Some(end),
-        total: self.total,
+        info: self.info,
+        last: Some((end, coded + samples)),
       },
       Placed {
         position,
@@ -465,10 +554,11 @@ pub(crate) mod tests {
 
   use super::*;
 
-  /// A STREAMINFO block of `channels` channels at `rate` Hz, 16 bits.
+  /// A STREAMINFO block of `channels` channels at `rate` Hz, 16 bits, in
+  /// blocks of 4608 samples.
   pub(crate) fn streaminfo(channels: u8, rate: u32) -> [u8; STREAMINFO_BYTES] {
     let mut block = [0; STREAMINFO_BYTES];
-    block[..4].copy_from_slice(&[0x10, 0x00, 0x10, 0x00]);
+    block[..4].copy_from_slice(&[0x12, 0x00, 0x12, 0x00]);
     block[10] = (rate >> 12) as u8;
     block[11] = (rate >> 4) as u8;
     block[12] = ((rate & 0xF) as u8) << 4 | (channels - 1) << 1;
@@ -476,25 +566,17 @@ pub(crate) mod tests {
     block
   }
 
-  /// The checksum a frame's header ends with, of `bytes`: bit by bit, as
-  /// RFC 9639 defines it (section 9.1.8).
-  pub(crate) fn crc8(bytes: &[u8]) -> u8 {
-    bytes.iter().fold(0, |sum, &byte| {
-      (0..8).fold(sum ^ byte, |sum, _| {
-        if sum & 0x80 != 0 {
-          sum << 1 ^ 0x07
-        } else {
-          sum << 1
-        }
-      })
-    })
-  }
-
   /// A frame's header, and a byte after it: a block of `samples` samples,
   /// stated in the four bits where they have a code and after the coded
   /// number where they have none, the frame's number `number`, two
-  /// channels of 16 bits at 44.1 kHz.
+  /// channels of 16 bits at 44.1 kHz, the blocks of one size.
   pub(crate) fn frame(samples: u32, number: u64) -> Vec<u8> {
+    headed([0xF8, 9, 0x18], samples, number)
+  }
+
+  /// A frame's header, and a byte after it, of the second byte, the
+  /// sample rate's code, and the fourth byte given.
+  fn headed([blocking, rate, layout]: [u8; 3], samples: u32, number: u64) -> Vec<u8> {
     let code = match samples {
       192 => 1,
       576 | 1152 | 2304 | 4608 => 2 + (samples / 576).trailing_zeros() as u8,
@@ -502,7 +584,7 @@ pub(crate) mod tests {
       1..=255 => 6,
       _ => 7,
     };
-    let mut frame = vec![0xFF, 0xF8, code << 4 | 9, 0x18];
+    let mut frame = vec![0xFF, blocking, code << 4 | rate, layout];
     // The number, as UTF-8 extended to 36 bits codes it.
     match number {
       0..0x80 => frame.push(number as u8),
@@ -557,7 +639,8 @@ pub(crate) mod tests {
 
   /// **Extradata that is no STREAMINFO block is refused by name**: of
   /// another length, bare; cut short behind its signature; or of no
-  /// sample rate.
+  /// sample rate, of blocks of 15 samples at most, or of samples of 3
+  /// bits, where 16 and 4 are taken.
   #[test]
   fn extradata_that_is_no_streaminfo_block_is_refused() {
     let block = streaminfo(2, 44_100);
@@ -577,6 +660,13 @@ pub(crate) mod tests {
       StreamInfo::from_extradata(&streaminfo(2, 0)),
       Err(HeaderRefusal::FlacStreamInfo)
     );
+    for (most, bits, taken) in [(16, 4, true), (15, 4, false), (16, 3, false)] {
+      let mut block = streaminfo(2, 44_100);
+      block[..4].copy_from_slice(&[0, 0, 0, most]);
+      block[12] &= 0xFE;
+      block[13] = (bits - 1) << 4;
+      assert_eq!(StreamInfo::from_extradata(&block).is_ok(), taken);
+    }
   }
 
   /// **The first packet is the mapping's 51 bytes**: the signature, the
@@ -612,24 +702,45 @@ pub(crate) mod tests {
     );
   }
 
-  /// **A frame's header states its block size**: by each of the fifteen
-  /// codes its four bits have, and in the byte or the two after the coded
-  /// number, whatever bytes that number takes (RFC 9639, section 9.1.1).
+  /// **A frame's header is read field by field**: its block size by each
+  /// of the codes its four bits have, and in the byte or the two after
+  /// the coded number (RFC 9639, section 9.1.1), whatever bytes that
+  /// number takes; its number, through the 31 bits of six bytes; its
+  /// sample rate by each code, and in the bytes after the block size; its
+  /// channels, its bit depth, and whether the block sizes vary.
   #[test]
-  fn a_frames_header_states_its_block_size() {
+  fn a_frames_header_is_read_field_by_field() {
+    let read = |packet: &[u8]| Header::read(packet).expect("a frame");
     // The four frames RFC 9639 walks through, header checksums and all
     // (appendix D.1.4, D.2.7, D.2.8 and D.3.4): blocks of 1, 16, 3 and 24
     // samples, each stated in a byte after the frame's number.
-    for (header, samples) in [
-      ([0xFF, 0xF8, 0x69, 0x18, 0x00, 0x00, 0xBF], 1),
-      ([0xFF, 0xF8, 0x69, 0x98, 0x00, 0x0F, 0x99], 16),
-      ([0xFF, 0xF8, 0x69, 0x18, 0x01, 0x02, 0xA4], 3),
-      ([0xFF, 0xF8, 0x68, 0x02, 0x00, 0x17, 0xE9], 24),
+    for (header, samples, number, channels, rate, bits) in [
+      ([0xFF, 0xF8, 0x69, 0x18, 0, 0x00, 0xBF], 1, 0, 2, 44_100, 16),
+      (
+        [0xFF, 0xF8, 0x69, 0x98, 0, 0x0F, 0x99],
+        16,
+        0,
+        2,
+        44_100,
+        16,
+      ),
+      ([0xFF, 0xF8, 0x69, 0x18, 1, 0x02, 0xA4], 3, 1, 2, 44_100, 16),
+      ([0xFF, 0xF8, 0x68, 0x02, 0, 0x17, 0xE9], 24, 0, 1, 32_000, 8),
     ] {
-      assert_eq!(frame_samples(&header), Some(samples), "{header:02x?}");
-      assert_eq!(crc8(&header[..6]), header[6]);
+      assert_eq!(
+        read(&header),
+        Header {
+          samples,
+          number,
+          varies: false,
+          channels,
+          rate: Some(rate),
+          bits: Some(bits),
+        },
+        "{header:02x?}"
+      );
     }
-    // The codes, in their order.
+    // The codes of the block sizes, in their order.
     let coded = [
       192, 576, 1152, 2304, 4608, 0, 0, 256, 512, 1024, 2048, 4096, 8192, 16_384, 32_768,
     ];
@@ -637,7 +748,7 @@ pub(crate) mod tests {
       if samples != 0 {
         let frame = frame(samples, 3);
         assert_eq!(frame[2] >> 4, code);
-        assert_eq!(frame_samples(&frame), Some(samples), "code {code}");
+        assert_eq!(read(&frame).samples, samples, "code {code}");
       }
     }
     // An uncommon size, in one byte and in two, at each end of each.
@@ -652,11 +763,11 @@ pub(crate) mod tests {
         0x1F_FFFF,
         0x3FF_FFFF,
         0x7FFF_FFFF,
-        0xF_FFFF_FFFF,
       ] {
+        let header = read(&frame(samples, number));
         assert_eq!(
-          frame_samples(&frame(samples, number)),
-          Some(samples),
+          (header.samples, header.number),
+          (samples, number),
           "{samples} {number:#x}"
         );
       }
@@ -664,20 +775,49 @@ pub(crate) mod tests {
     assert_eq!(frame(1, 0)[2] >> 4, 6);
     assert_eq!(frame(256, 0)[2] >> 4, 8);
     assert_eq!(frame(257, 0)[2] >> 4, 7);
-    // A sample rate after the block size, in a byte and in two: the
-    // header's checksum lies past it.
-    for (rate, bytes) in [(12u8, 1usize), (13, 2), (14, 2)] {
-      let mut header = vec![0xFF, 0xF9, 0x60 | rate, 0x18, 0x00, 99];
-      header.extend_from_slice(&[0x12, 0x34][..bytes]);
+    // The sample rates' codes, and the three that state one after the
+    // block size: in thousands in a byte, as it is and in tens in two.
+    for (code, rate) in (1..).zip(RATES) {
+      assert_eq!(read(&headed([0xF8, code, 0x18], 256, 0)).rate, Some(rate));
+    }
+    assert_eq!(read(&headed([0xF8, 0, 0x18], 256, 0)).rate, None);
+    for (code, bytes, rate) in [
+      (12u8, &[0x12][..], 18_000),
+      (13, &[0x12, 0x34], 0x1234),
+      (14, &[0x12, 0x34], 46_600),
+    ] {
+      let mut header = vec![0xFF, 0xF9, 0x60 | code, 0x18, 0x00, 99];
+      header.extend_from_slice(bytes);
       header.push(crc8(&header));
-      assert_eq!(frame_samples(&header), Some(100), "rate {rate}");
+      let read = read(&header);
+      assert_eq!((read.samples, read.rate), (100, Some(rate)), "code {code}");
+      assert!(read.varies);
+    }
+    // The channel assignments and the bit depths.
+    for code in 0..=10 {
+      let channels = if code < 8 { code + 1 } else { 2 };
+      let frame = headed([0xF8, 9, code << 4 | 8], 256, 0);
+      assert_eq!(read(&frame).channels, channels, "assignment {code}");
+    }
+    for (code, bits) in [
+      (0, None),
+      (1, Some(8)),
+      (2, Some(12)),
+      (4, Some(16)),
+      (5, Some(20)),
+      (6, Some(24)),
+      (7, Some(32)),
+    ] {
+      let frame = headed([0xF8, 9, 0x10 | code << 1], 256, 0);
+      assert_eq!(read(&frame).bits, bits, "depth {code}");
     }
   }
 
   /// **A packet that is not a frame is refused by name**: one of no
   /// bytes, as FFmpeg's encoder ends with, a metadata block, a sync code
   /// with its reserved bit set, a reserved block size, sample rate,
-  /// channel assignment or bit depth, a coded number that is not one, a
+  /// channel assignment or bit depth, a coded number that is not one — or
+  /// is one of seven bytes, which FFmpeg's reader does not take — a
   /// header cut short at any byte, and one whose checksum is another's.
   #[test]
   fn a_packet_that_is_not_a_frame_is_refused() {
@@ -685,7 +825,7 @@ pub(crate) mod tests {
       .expect("a block")
       .timeline();
     let good = frame(4096, 0);
-    assert!(is_frame(&good));
+    assert!(Header::read(&good).is_some());
     let spoiled = |at: usize, byte: u8| {
       let mut frame = good.clone();
       frame[at] = byte;
@@ -712,6 +852,8 @@ pub(crate) mod tests {
       spoiled(4, 0xFF),
       // Two bytes of a number, the second no continuation.
       spoiled(4, 0xC2),
+      // A first sample's number of seven bytes.
+      headed([0xF9, 9, 0x18], 4096, 1 << 31),
     ];
     for packet in &packets {
       assert_eq!(
@@ -719,7 +861,6 @@ pub(crate) mod tests {
         Err(PacketRefusal::FlacNotAFrame),
         "{packet:02x?}"
       );
-      assert!(!is_frame(packet));
     }
     // Every header cut short, of each layout; and each with a checksum
     // one bit off.
@@ -727,17 +868,123 @@ pub(crate) mod tests {
       0xFF, 0xF9, 0x7D, 0x18, 0xE1, 0x80, 0x80, 0x12, 0x33, 0xAC, 0x44,
     ];
     wide.push(crc8(&wide));
-    assert_eq!(frame_samples(&wide), Some(0x1234));
     for header in [&good[..good.len() - 1], &wide] {
-      assert!(is_frame(header));
+      assert!(Header::read(header).is_some());
       for len in 0..header.len() {
-        assert_eq!(frame_samples(&header[..len]), None, "{len} bytes");
+        assert_eq!(Header::read(&header[..len]), None, "{len} bytes");
       }
       let mut off = header.to_vec();
       *off.last_mut().expect("a checksum") ^= 0x10;
-      assert_eq!(frame_samples(&off), None);
+      assert_eq!(Header::read(&off), None);
     }
-    assert!(is_frame(&spoiled(1, 0xF9)));
+    assert!(Header::read(&spoiled(1, 0xF9)).is_some());
+  }
+
+  /// **A frame of another stream than the STREAMINFO's is refused by
+  /// name**: of another sample rate, channel count or bit depth, or of a
+  /// block a sample past the greatest the block states. A frame that
+  /// leaves its rate and its depth to the block is taken, and so is one
+  /// of two channels coded as their difference.
+  #[test]
+  fn a_frame_of_another_stream_is_refused() {
+    let fresh = StreamInfo::from_extradata(&streaminfo(2, 44_100))
+      .expect("a block")
+      .timeline();
+    let placed = |frame: &[u8]| {
+      fresh
+        .place(&Packet::without_duration(frame, 0))
+        .map(|(_, placed)| placed.end)
+    };
+    for (fields, samples, taken) in [
+      ([0xF8, 9, 0x18], 4608, true),
+      ([0xF8, 0, 0x10], 4608, true),
+      ([0xF8, 9, 0xA8], 4608, true),
+      ([0xF8, 10, 0x18], 4608, false),
+      ([0xF8, 9, 0x08], 4608, false),
+      ([0xF8, 9, 0x1C], 4608, false),
+      ([0xF8, 9, 0x18], 4609, false),
+    ] {
+      assert_eq!(
+        placed(&headed(fields, samples, 0)),
+        if taken {
+          Ok(i64::from(samples))
+        } else {
+          Err(PacketRefusal::FlacOtherStream)
+        },
+        "{fields:02x?} {samples}"
+      );
+    }
+  }
+
+  /// **Each frame's coded number follows the frame before it**: of blocks
+  /// of one size, the frames' own numbers one after the other; of blocks
+  /// that vary — as the frame's header says, or as the STREAMINFO's two
+  /// block sizes do — the number of the sample each begins at. A jump, a
+  /// repeat, a step back, and a frame after a short one of a stream of
+  /// one size are refused by name, the timeline as it was. The first
+  /// frame's number is any.
+  #[test]
+  fn a_frames_number_follows_the_frame_before_it() {
+    let fixed = StreamInfo::from_extradata(&streaminfo(2, 44_100)).expect("a block");
+    let mut two_sizes = streaminfo(2, 44_100);
+    two_sizes[..2].copy_from_slice(&[0, 16]);
+    let two_sizes = StreamInfo::from_extradata(&two_sizes).expect("a block");
+    let varying = |samples, number| headed([0xF9, 9, 0x18], samples, number);
+    // The stream; its first two frames; numbers that do not follow them,
+    // and the one that does; and the sample each states, per number.
+    type Frames = fn(u32, u64) -> Vec<u8>;
+    for (info, frame, sizes, first, per) in [
+      (fixed, frame as Frames, [4608, 4608], 0, 4608),
+      (fixed, frame, [4608, 4608], 300, 4608),
+      (fixed, varying, [4608, 1000], 0, 1),
+      (two_sizes, varying, [100, 4608], 70_000, 1),
+      (two_sizes, frame, [4608, 1000], 5, 1),
+    ] {
+      let step = |samples: u32| u64::from(samples) / per;
+      let second = first + step(sizes[0]);
+      let third = second + step(sizes[1]);
+      let (one, _) = info
+        .timeline()
+        .place(&Packet::without_duration(&frame(sizes[0], first), 0))
+        .expect("the first frame, at any number");
+      let at = i64::from(sizes[0]);
+      let (two, _) = one
+        .place(&Packet::without_duration(&frame(sizes[1], second), at))
+        .expect("the second");
+      let at = at + i64::from(sizes[1]);
+      // A frame left out, the last written twice, the first again, and
+      // one number back.
+      for number in [third + step(4608), second, first, third - 1] {
+        assert_eq!(
+          two.place(&Packet::without_duration(&frame(4608, number), at)),
+          Err(PacketRefusal::FlacNumber {
+            expected: third * per,
+            coded: number * per,
+          }),
+          "{number} after {second}"
+        );
+      }
+      assert!(
+        two
+          .place(&Packet::without_duration(&frame(4608, third), at))
+          .is_ok()
+      );
+    }
+    // A short block of a stream of one size is its last: the number of no
+    // frame follows it.
+    let (short, _) = fixed
+      .timeline()
+      .place(&Packet::without_duration(&frame(4607, 0), 0))
+      .expect("the first");
+    for number in 0..3 {
+      assert_eq!(
+        short.place(&Packet::without_duration(&frame(4608, number), 4607)),
+        Err(PacketRefusal::FlacNumber {
+          expected: 4607,
+          coded: number * 4608,
+        })
+      );
+    }
   }
 
   /// **A frame's position is the samples through its end**: the position
@@ -751,7 +998,7 @@ pub(crate) mod tests {
         .timeline();
       let mut at = 0i64;
       // An encoder's blocks, and its last, coded short.
-      for (number, samples) in [4608u32, 4608, 4096, 44].into_iter().enumerate() {
+      for (number, samples) in [4608u32, 4608, 4608, 44].into_iter().enumerate() {
         let frame = frame(samples, number as u64);
         let packet = if stated {
           Packet::new(&frame, at, samples.into())
@@ -781,7 +1028,7 @@ pub(crate) mod tests {
     block[14..18].copy_from_slice(&9216u32.to_be_bytes());
     let info = StreamInfo::from_extradata(&block).expect("a block");
     assert_eq!(info.total_samples(), 9216);
-    let frame = frame(4608, 0);
+    let frames: Vec<_> = (0..3).map(|number| frame(4608, number)).collect();
     let fresh = info.timeline();
     assert_eq!(
       fresh.end(),
@@ -791,7 +1038,7 @@ pub(crate) mod tests {
       })
     );
     let (one, _) = fresh
-      .place(&Packet::without_duration(&frame, 0))
+      .place(&Packet::without_duration(&frames[0], 0))
       .expect("the first");
     assert_eq!(
       one.end(),
@@ -801,11 +1048,11 @@ pub(crate) mod tests {
       })
     );
     let (two, _) = one
-      .place(&Packet::without_duration(&frame, 4608))
+      .place(&Packet::without_duration(&frames[1], 4608))
       .expect("the second");
     assert_eq!(two.end(), Ok(()));
     assert_eq!(
-      two.place(&Packet::without_duration(&frame, 9216)),
+      two.place(&Packet::without_duration(&frames[2], 9216)),
       Err(PacketRefusal::FlacPastTotal {
         end: 13_824,
         total: 9216
@@ -818,10 +1065,10 @@ pub(crate) mod tests {
       .expect("a total")
       .timeline();
     let (one, _) = short
-      .place(&Packet::without_duration(&frame, 0))
+      .place(&Packet::without_duration(&frames[0], 0))
       .expect("the first");
     assert_eq!(
-      one.place(&Packet::without_duration(&frame, 4608)),
+      one.place(&Packet::without_duration(&frames[1], 4608)),
       Err(PacketRefusal::FlacPastTotal {
         end: 9216,
         total: 9215
@@ -835,9 +1082,9 @@ pub(crate) mod tests {
     assert_eq!(unknown.total_samples(), 0);
     let mut timeline = unknown.timeline();
     assert_eq!(timeline.end(), Ok(()));
-    for nth in 0..3 {
+    for (frame, pts) in frames.iter().zip((0..).step_by(4608)) {
       timeline = timeline
-        .place(&Packet::without_duration(&frame, nth * 4608))
+        .place(&Packet::without_duration(frame, pts))
         .expect("a frame")
         .0;
       assert_eq!(timeline.end(), Ok(()));
@@ -899,7 +1146,7 @@ pub(crate) mod tests {
     let fresh = StreamInfo::from_extradata(&streaminfo(2, 44_100))
       .expect("a block")
       .timeline();
-    let frame = frame(4608, 0);
+    let (frame, second) = (frame(4608, 0), frame(4608, 1));
     for stated in [0, 4607, 4609] {
       assert_eq!(
         fresh.place(&Packet::new(&frame, 0, stated)),
@@ -916,8 +1163,8 @@ pub(crate) mod tests {
       );
     }
     let far = Timeline {
-      last: Some(i64::MAX - 4607),
-      total: 0,
+      last: Some((i64::MAX - 4607, 0)),
+      ..fresh
     };
     assert_eq!(
       far.place(&Packet::without_duration(&frame, i64::MAX - 4607)),
@@ -927,8 +1174,8 @@ pub(crate) mod tests {
       })
     );
     let far = Timeline {
-      last: Some(i64::MAX - 4608),
-      total: 0,
+      last: Some((i64::MAX - 4608, 0)),
+      ..fresh
     };
     assert_eq!(
       far
@@ -940,14 +1187,14 @@ pub(crate) mod tests {
       .place(&Packet::new(&frame, 0, 4608))
       .expect("the first");
     assert_eq!(
-      timeline.place(&Packet::new(&frame, 4609, 4608)),
+      timeline.place(&Packet::new(&second, 4609, 4608)),
       Err(PacketRefusal::Gap {
         expected: 4608,
         offered: 4609
       })
     );
     assert_eq!(
-      timeline.place(&Packet::without_duration(&frame, 4607)),
+      timeline.place(&Packet::without_duration(&second, 4607)),
       Err(PacketRefusal::Overlap {
         expected: 4608,
         offered: 4607
@@ -955,7 +1202,7 @@ pub(crate) mod tests {
     );
     assert!(
       timeline
-        .place(&Packet::without_duration(&frame, 4608))
+        .place(&Packet::without_duration(&second, 4608))
         .is_ok()
     );
   }

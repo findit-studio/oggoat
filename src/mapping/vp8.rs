@@ -114,10 +114,10 @@
 //! the tick after that one, which begins its page, takes the gap. And a
 //! track that ends on a run's second frame or later ends its last page of
 //! frames on it: the run from its second frame leaves on a page of its
-//! own, so that no frame shown is read late, and the track is read to end
-//! where the frame shown after the run would, a tick past its last frame
-//! shown — of the invisible frames' times, which are reported as not
-//! carried
+//! own, so that no frame shown is read late. The reader reads the first
+//! frame of that page where the frame shown before the run ends, or at
+//! one tick where the track shows no frame, and every one after it a tick
+//! late, which is reported
 //! ([`Uncarried::InvisibleFrameTimes`](crate::mux::Uncarried::InvisibleFrameTimes)).
 //!
 //! One more frame cannot be read at its time: a frame shown after a gap,
@@ -147,7 +147,7 @@
 
 use super::{
   Before, HeaderRefusal, Packet, PacketRefusal, Placed, TickRate, end_of, frame_placement,
-  representable,
+  frame_rate,
 };
 use crate::page::GranulePosition;
 
@@ -177,10 +177,8 @@ impl Header {
   /// A stream of `width` by `height` pixels at `frame_rate` — frames
   /// every seconds — its pixel aspect ratio not stated: `0:1`, as FFmpeg
   /// writes one it does not know ([`Self::with_aspect_ratio`] states
-  /// one). A frame rate whose terms, reduced, are past FFmpeg's signed
-  /// 32 bits is refused by name
-  /// ([`HeaderRefusal::FrameRateUnrepresentable`]); one that reduces
-  /// within them is written as stated, and read reduced.
+  /// one). A frame rate of a term past the signed 32 bits FFmpeg's reader
+  /// keeps is refused by name ([`HeaderRefusal::FrameRateTooLarge`]).
   pub fn new(width: u16, height: u16, frame_rate: (u32, u32)) -> Result<Self, HeaderRefusal> {
     if width == 0 || height == 0 {
       return Err(HeaderRefusal::Vp8Dimensions { width, height });
@@ -192,9 +190,7 @@ impl Header {
         denominator,
       });
     }
-    // FFmpeg's reader reduces the terms as it reads them, as unsigned:
-    // kept as stated where the reduced terms are within its time base's.
-    representable(numerator, denominator)?;
+    self::frame_rate(numerator, denominator)?;
     Ok(Self {
       width,
       height,
@@ -287,6 +283,15 @@ impl Timeline {
   #[cfg(any(feature = "alloc", test))]
   pub(crate) const fn ends_unended(&self) -> bool {
     matches!(self.last, Some((_, before)) if before.unended)
+  }
+
+  /// Whether FFmpeg's reader reads the last frame, an invisible one, a
+  /// tick late where the track ends on it or on a later frame of its run:
+  /// the run's third or later, or its second where no frame was shown
+  /// before it (see [the page](self#the-page)).
+  #[cfg(any(feature = "alloc", test))]
+  pub(crate) const fn reads_late(&self) -> bool {
+    self.run > if self.shown.is_some() { 2 } else { 1 }
   }
 
   /// Where `packet` lies, and the timeline after it.
@@ -548,20 +553,13 @@ mod tests {
         denominator: 0
       })
     );
-    // A frame rate whose terms, reduced, are past FFmpeg's signed 32 bits;
-    // and ones that reduce within them, written as stated.
     assert_eq!(
-      Header::new(320, 240, (1, 3_000_000_001)),
-      Err(HeaderRefusal::FrameRateUnrepresentable {
-        numerator: 1,
-        denominator: 3_000_000_001
+      Header::new(320, 240, (3_000_000_000, 100_000_000)),
+      Err(HeaderRefusal::FrameRateTooLarge {
+        numerator: 3_000_000_000,
+        denominator: 100_000_000
       })
     );
-    for rate in [(u32::MAX, u32::MAX), (3_000_000_000, 100_000_000)] {
-      let header = Header::new(320, 240, rate).expect("a rate that reduces");
-      assert_eq!(header.first_packet()[18..22], rate.0.to_be_bytes());
-      assert_eq!(header.first_packet()[22..26], rate.1.to_be_bytes());
-    }
     let header = Header::new(320, 240, (30, 1)).expect("a header");
     assert_eq!(
       header.with_aspect_ratio(1 << 24, 1),

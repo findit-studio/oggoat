@@ -1,23 +1,29 @@
 /* Reads an Ogg file as an application of FFmpeg's libavformat does:
- * opens it (`avformat_open_input`) and finds what its streams hold
- * (`avformat_find_stream_info`). Prints one line for each thing
- * libavformat hands the application of it — each string as the hex of
- * its bytes, `-` of none:
+ * opens it (`avformat_open_input`), finds what its streams hold
+ * (`avformat_find_stream_info`), and reads its packets to the end
+ * (`av_read_frame`). Prints one line for each thing libavformat hands
+ * the application of it — each string as the hex of its bytes, `-` of
+ * none:
  *
  *   stream <index> <codec> <attached picture: 0 or 1> <width> <height>
+ *   sound <stream> <sample rate> <channels>
+ *   aspect <stream> <pixel aspect ratio numerator> <denominator>
  *   timing <stream> <start time> <duration> <time base numerator> <denominator>
  *   extradata <stream> <the codec's extradata>
  *   tag <stream> <name> <value>
  *   picture <stream> <data>
  *   chapter <index> <id> <start> <time base numerator> <denominator>
  *   chapter_tag <index> <name> <value>
+ *   packet <stream> <pts> <duration> <key frame: 0 or 1> <size> <CRC-32>
  *
- * in the order of the streams and of each dictionary; or, where it
- * refuses the file, `refused <error>`. The reader laws run it
+ * in the order of the streams, of each dictionary and of the file, an
+ * attached picture's packet left out; or, where it refuses the file or
+ * a packet, `refused <error>`. The reader laws run it
  * (`tests/support/cli.rs`); `ci/readers.sh` builds it against the pinned
  * FFmpeg's libraries. */
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/crc.h>
 #include <libavutil/dict.h>
 #include <libavutil/log.h>
 #include <stdio.h>
@@ -72,6 +78,9 @@ int main(int argc, char **argv) {
     int attached = (stream->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0;
     printf("stream %u %s %d %d %d\n", index, avcodec_get_name(parameters->codec_id), attached,
            parameters->width, parameters->height);
+    printf("sound %u %d %d\n", index, parameters->sample_rate, parameters->ch_layout.nb_channels);
+    printf("aspect %u %d %d\n", index, stream->sample_aspect_ratio.num,
+           stream->sample_aspect_ratio.den);
     printf("timing %u %lld %lld %d %d\n", index, (long long)stream->start_time,
            (long long)stream->duration, stream->time_base.num, stream->time_base.den);
     printf("extradata %u", index);
@@ -91,6 +100,24 @@ int main(int argc, char **argv) {
            (long long)chapter->start, chapter->time_base.num, chapter->time_base.den);
     tags("chapter_tag", index, chapter->metadata);
   }
+  AVPacket *packet = av_packet_alloc();
+  if (packet == NULL) {
+    return 1;
+  }
+  const AVCRC *table = av_crc_get_table(AV_CRC_32_IEEE);
+  while ((error = av_read_frame(format, packet)) >= 0) {
+    const AVStream *stream = format->streams[packet->stream_index];
+    if ((stream->disposition & AV_DISPOSITION_ATTACHED_PIC) == 0) {
+      printf("packet %d %lld %lld %d %d %u\n", packet->stream_index, (long long)packet->pts,
+             (long long)packet->duration, (packet->flags & AV_PKT_FLAG_KEY) != 0, packet->size,
+             (unsigned)av_crc(table, 0, packet->data, (size_t)packet->size));
+    }
+    av_packet_unref(packet);
+  }
+  if (error != AVERROR_EOF) {
+    printf("refused %d\n", error);
+  }
+  av_packet_free(&packet);
   avformat_close_input(&format);
   return 0;
 }

@@ -16,12 +16,8 @@
 //! seconds, two unsigned 32-bit terms. FFmpeg's reader reads each term
 //! as a signed one, and takes a term past 2³¹ − 1 for none: it reads the
 //! stream at 25 frames a second (`theora_header`, `oggparsetheora.c`
-//! 94–101 in FFmpeg 9.0.1). A rate whose terms are past it and reduce
-//! within it — 3 000 000 000 / 100 000 000 — is written reduced, the
-//! same clock, and reported ([`Headers::identification_written`],
-//! [`Uncarried::TheoraFrameRateReduced`](crate::mux::Uncarried::TheoraFrameRateReduced));
-//! one that does not is refused by name
-//! ([`HeaderRefusal::FrameRateUnrepresentable`]).
+//! 94–101 in FFmpeg 9.0.1). A rate of such a term is refused by name
+//! ([`HeaderRefusal::FrameRateTooLarge`]).
 //!
 //! # The position
 //!
@@ -91,8 +87,8 @@
 //!   muxer](crate::mux), on the end).
 
 use super::{
-  Before, HeaderRefusal, Packet, PacketRefusal, Placed, TickRate, end_of, frame_placement, reduced,
-  representable, split_xiph,
+  Before, HeaderRefusal, Packet, PacketRefusal, Placed, TickRate, end_of, frame_placement,
+  frame_rate, split_xiph,
 };
 use crate::page::GranulePosition;
 
@@ -148,7 +144,7 @@ impl<'a> Headers<'a> {
         identification[at + 3],
       ])
     };
-    representable(rate(22), rate(26))?;
+    frame_rate(rate(22), rate(26))?;
     if !setup.starts_with(b"\x82theora") {
       return Err(HeaderRefusal::TheoraSetup);
     }
@@ -162,39 +158,9 @@ impl<'a> Headers<'a> {
     })
   }
 
-  /// The identification header packet, as handed over.
+  /// The identification header packet.
   pub const fn identification(&self) -> &'a [u8] {
     self.identification
-  }
-
-  /// The identification header packet as it is written: as handed over,
-  /// but for a frame rate whose terms are past 2³¹ − 1 and reduce within
-  /// it, which is written reduced (see [the module](self#the-clock)).
-  pub fn identification_written(&self) -> [u8; IDENTIFICATION_BYTES] {
-    let mut packet = [0; IDENTIFICATION_BYTES];
-    packet.copy_from_slice(self.identification);
-    let (numerator, denominator) = self.frame_rate_written();
-    packet[22..26].copy_from_slice(&numerator.to_be_bytes());
-    packet[26..30].copy_from_slice(&denominator.to_be_bytes());
-    packet
-  }
-
-  /// Whether the frame rate is written reduced
-  /// ([`Self::identification_written`]): its terms are past 2³¹ − 1.
-  pub const fn reduces_frame_rate(&self) -> bool {
-    let rate = self.tick_rate();
-    rate.ticks > i32::MAX as u32 || rate.seconds > i32::MAX as u32
-  }
-
-  /// The frame rate as written: as stated, or reduced where its terms are
-  /// past 2³¹ − 1 ([`Self::reduces_frame_rate`]).
-  const fn frame_rate_written(&self) -> (u32, u32) {
-    let rate = self.tick_rate();
-    if self.reduces_frame_rate() {
-      reduced(rate.ticks, rate.seconds)
-    } else {
-      (rate.ticks, rate.seconds)
-    }
   }
 
   /// The setup header packet.
@@ -391,36 +357,29 @@ pub(crate) mod tests {
       .timeline()
   }
 
-  /// **A frame rate past FFmpeg's terms is written reduced, or refused**:
-  /// 3 000 000 000 frames every 100 000 000 seconds is kept, its clock as
-  /// stated and its header written at 30/1, the rest of it as handed over;
-  /// 30/1 is written as it is; 3 000 000 001/100 000 001, which reduces
-  /// within no 31 bits, is refused by name.
+  /// **A frame rate past FFmpeg's terms is refused by name**, one that
+  /// reduces within them too.
   #[test]
-  fn a_frame_rate_past_ffmpegs_terms_is_written_reduced_or_refused() {
-    let wide = identification(1, (3_000_000_000, 100_000_000), 6);
-    let headers = Headers::new(&wide, b"\x82theora").expect("a rate that reduces");
-    assert!(headers.reduces_frame_rate());
-    assert_eq!(
-      headers.tick_rate(),
-      TickRate::new(3_000_000_000, 100_000_000)
-    );
-    let written = headers.identification_written();
-    assert_eq!(written, &identification(1, (30, 1), 6)[..]);
-    let plain = identification(1, (30, 1), 6);
-    let headers = Headers::new(&plain, b"\x82theora").expect("a rate");
-    assert!(!headers.reduces_frame_rate());
-    assert_eq!(headers.identification_written(), &plain[..]);
-    assert_eq!(
-      Headers::new(
-        &identification(1, (3_000_000_001, 100_000_001), 6),
-        b"\x82theora"
-      ),
-      Err(HeaderRefusal::FrameRateUnrepresentable {
-        numerator: 3_000_000_001,
-        denominator: 100_000_001
-      })
-    );
+  fn a_frame_rate_past_ffmpegs_terms_is_refused() {
+    let most = i32::MAX as u32;
+    for (rate, taken) in [
+      ((most, most), true),
+      ((3_000_000_000, 100_000_000), false),
+      ((1, most + 1), false),
+    ] {
+      let (numerator, denominator) = rate;
+      assert_eq!(
+        Headers::new(&identification(1, rate, 6), b"\x82theora").map(|headers| headers.tick_rate()),
+        if taken {
+          Ok(TickRate::new(numerator, denominator))
+        } else {
+          Err(HeaderRefusal::FrameRateTooLarge {
+            numerator,
+            denominator,
+          })
+        }
+      );
+    }
   }
 
   /// **The identification header states the clock and the shift**, each

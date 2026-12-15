@@ -154,7 +154,7 @@ pub fn vorbis_samples(previous_long: bool, long: bool) -> u64 {
 
 /// The checksum a FLAC frame's header ends with: eight bits, of the
 /// polynomial x⁸ + x² + x + 1, from zero (RFC 9639, section 9.1.8).
-fn flac_crc8(bytes: &[u8]) -> u8 {
+pub fn flac_crc8(bytes: &[u8]) -> u8 {
   bytes.iter().fold(0, |sum, &byte| {
     (0..8).fold(sum ^ byte, |sum, _| {
       if sum & 0x80 != 0 {
@@ -166,12 +166,42 @@ fn flac_crc8(bytes: &[u8]) -> u8 {
   })
 }
 
-/// A FLAC frame: its header, and noise up to `len` bytes where the header
-/// is shorter. A block of `samples` samples — by its code where it has
-/// one, else in the byte or the two after the frame's number `number` —
-/// of a stream of blocks of one size, its sample rate and bit depth the
-/// STREAMINFO block's, two channels (RFC 9639, section 9.1).
-pub fn flac_frame(samples: u32, number: u32, seed: u64, len: usize) -> Vec<u8> {
+/// A FLAC frame of a stream of blocks of one size: its header, and noise
+/// up to `len` bytes where the header is shorter. A block of `samples`
+/// samples — by its code where it has one, else in the byte or the two
+/// after the frame's number `number` — its sample rate and its bit depth
+/// left to the STREAMINFO, two channels, the header's checksum behind
+/// them (RFC 9639, section 9.1).
+pub fn flac_frame(samples: u32, number: u64, seed: u64, len: usize) -> Vec<u8> {
+  flac_coded(0xF8, samples, number, seed, len)
+}
+
+/// The same of a stream whose blocks vary in size, which codes the number
+/// of its first sample, `first` (RFC 9639, section 9.1.5).
+pub fn flac_block(samples: u32, first: u64, seed: u64, len: usize) -> Vec<u8> {
+  flac_coded(0xF9, samples, first, seed, len)
+}
+
+/// A number as a FLAC frame's header codes it: as UTF-8 coded a character
+/// when its sequences ran to seven bytes, for up to 36 bits (RFC 9639,
+/// section 9.1.5).
+pub fn flac_number(number: u64) -> Vec<u8> {
+  if number < 0x80 {
+    return vec![number as u8];
+  }
+  // A sequence of `len` bytes holds 6 bits in each after its first, and 7
+  // less `len` in that.
+  let len = (2..8)
+    .find(|len| number >> (5 * len + 1) == 0)
+    .expect("a number of 36 bits");
+  let lead = 0xFF_u8.checked_shl(8 - len).unwrap_or(0) | (number >> (6 * (len - 1))) as u8;
+  let rest = (0..len - 1).rev();
+  core::iter::once(lead)
+    .chain(rest.map(|at| 0x80 | (number >> (6 * at)) as u8 & 0x3F))
+    .collect()
+}
+
+fn flac_coded(blocking: u8, samples: u32, number: u64, seed: u64, len: usize) -> Vec<u8> {
   let code = match samples {
     192 => 1,
     576 | 1152 | 2304 | 4608 => 2 + (samples / 576).trailing_zeros() as u8,
@@ -179,11 +209,8 @@ pub fn flac_frame(samples: u32, number: u32, seed: u64, len: usize) -> Vec<u8> {
     1..=255 => 6,
     _ => 7,
   };
-  let mut frame = vec![0xFF, 0xF8, code << 4, 0x10];
-  // The frame's number, as UTF-8 codes a character.
-  let mut utf8 = [0; 4];
-  let number = char::from_u32(number).expect("a number UTF-8 codes");
-  frame.extend_from_slice(number.encode_utf8(&mut utf8).as_bytes());
+  let mut frame = vec![0xFF, blocking, code << 4, 0x10];
+  frame.extend_from_slice(&flac_number(number));
   match code {
     6 => frame.push((samples - 1) as u8),
     7 => frame.extend_from_slice(&((samples - 1) as u16).to_be_bytes()),

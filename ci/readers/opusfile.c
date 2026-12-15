@@ -5,11 +5,14 @@
  * the samples it decoded, and the holes it met — or, where it refuses
  * the file, the error it refused it with.
  *
- * With `pictures` after the file, reads instead the pictures of the
- * stream's comment as a player that shows a cover does: each
- * `METADATA_BLOCK_PICTURE` field of `op_tags`, in their order, through
- * `opus_picture_tag_parse`. Prints a line each:
+ * With `comment` after the file, reads instead the stream's comment, as
+ * a player that shows its tags and its cover does: the vendor string and
+ * each field of `op_tags`, in their order, and each
+ * `METADATA_BLOCK_PICTURE` field through `opus_picture_tag_parse`.
+ * Prints a line each:
  *
+ *   vendor <string>
+ *   field <string>
  *   picture <error>
  *   picture 0 <type> <MIME type> <description> <width> <height> <depth>
  *     <colours> <format> <data>
@@ -33,11 +36,17 @@ static void hex(const unsigned char *bytes, size_t count) {
   }
 }
 
-static int pictures(OggOpusFile *file) {
+static void comment(OggOpusFile *file) {
   const OpusTags *tags = op_tags(file, -1);
+  printf("vendor");
+  hex((const unsigned char *)tags->vendor, strlen(tags->vendor));
+  putchar('\n');
   for (int nth = 0; nth < tags->comments; nth++) {
     const char *field = tags->user_comments[nth];
     if (opus_tagncompare("METADATA_BLOCK_PICTURE", 22, field) != 0) {
+      printf("field");
+      hex((const unsigned char *)field, (size_t)tags->comment_lengths[nth]);
+      putchar('\n');
       continue;
     }
     OpusPictureTag picture;
@@ -55,12 +64,11 @@ static int pictures(OggOpusFile *file) {
     }
     putchar('\n');
   }
-  return 0;
 }
 
 int main(int argc, char **argv) {
-  if (argc != 2 && !(argc == 3 && strcmp(argv[2], "pictures") == 0)) {
-    fprintf(stderr, "usage: %s <file> [pictures]\n", argv[0]);
+  if (argc != 2 && !(argc == 3 && strcmp(argv[2], "comment") == 0)) {
+    fprintf(stderr, "usage: %s <file> [comment]\n", argv[0]);
     return 2;
   }
   int error = 0;
@@ -70,13 +78,18 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (argc == 3) {
-    pictures(file);
+    comment(file);
     op_free(file);
     return 0;
   }
   const OpusHead *head = op_head(file, -1);
   printf("channels %d\n", head->channel_count);
   printf("pre_skip %u\n", head->pre_skip);
+  printf("input_rate %lu\n", (unsigned long)head->input_sample_rate);
+  printf("gain %d\n", head->output_gain);
+  printf("family %d\n", head->mapping_family);
+  printf("streams %d\n", head->stream_count);
+  printf("coupled %d\n", head->coupled_count);
   printf("pcm_total %lld\n", (long long)op_pcm_total(file, -1));
   /* 120 ms at 48 kHz, of eight channels: the most a packet holds. */
   static float pcm[5760 * 8];

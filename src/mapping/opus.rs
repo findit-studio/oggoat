@@ -14,20 +14,24 @@
 //! streams its packets hold (section 5.1.1): family 0, one stream of one
 //! or two channels; family 1, up to eight in the order Vorbis gives them;
 //! family 2, ambisonics, of (1 + n)² channels or two more, n up to 14
-//! (RFC 8486, section 3.1); family 255, channels of no stated meaning. A
-//! header of another of 2 to 254 a reader takes as one of 255 (section
-//! 5.1.1). Each is written as handed over, and a header whose channels
-//! its family does not allow is refused by name
+//! (RFC 8486, section 3.1); family 255, channels of no stated meaning.
+//! Each is written as handed over, and a header whose channels its family
+//! does not allow is refused by name
 //! ([`HeaderRefusal::OpusChannelMapping`]).
+//!
+//! Those four are the families FFmpeg's decoder decodes
+//! (`ff_opus_parse_extradata`, `libavcodec/opus/parse.c` 334–404 in
+//! FFmpeg 9.0.1), and the only ones written: what another family's table
+//! holds is its own — family 3's is a matrix (RFC 8486, section 3.2) —
+//! and a header of one is refused by name before its table is read
+//! ([`HeaderRefusal::OpusFamily`]).
 //!
 //! opusfile opens families 0 and 1 alone: it refuses a file whose first
 //! Opus stream is of another (`opus_head_parse`, `info.c` 53–86 in
-//! opusfile 0.12) — `OP_EIMPL` of 255, `OP_EBADHEADER` of any else.
-//! FFmpeg's reader reads every packet of each, and its decoder decodes
-//! families 2 and 255 besides (`ff_opus_parse_extradata`,
-//! `libavcodec/opus/parse.c` 334–404 in FFmpeg 9.0.1) and none other. A
-//! muxer reports the file's first Opus track of a family opusfile does not
-//! open ([`Uncarried::OpusFamily`](crate::mux::Uncarried::OpusFamily)).
+//! opusfile 0.12) — `OP_EIMPL` of 255, `OP_EBADHEADER` of 2. FFmpeg's
+//! reader reads every packet of each. A muxer reports the file's first
+//! Opus track of a family opusfile does not open
+//! ([`Uncarried::OpusFamily`](crate::mux::Uncarried::OpusFamily)).
 //!
 //! # The position
 //!
@@ -95,7 +99,7 @@
 use super::{
   EndRefusal, HeaderRefusal, Packet, PacketRefusal, Placed, TickRate, end_of, follows, position_of,
 };
-use crate::page::{GranulePosition, Placement, SINGLE_PAGE_PACKET_BYTES_MAX};
+use crate::page::{GranulePosition, Placement};
 
 /// The comment header's prefix.
 pub const TAGS_PREFIX: &[u8; 8] = b"OpusTags";
@@ -131,61 +135,50 @@ impl<'a> Head<'a> {
       return Err(HeaderRefusal::OpusHeadSignature);
     }
     let version = extradata[8];
-    if version >> 4 != 0 {
+    if version > 1 {
       return Err(HeaderRefusal::OpusHeadVersion { version });
     }
     let channels = usize::from(extradata[9]);
-    let family = extradata[18];
-    if channels == 0 {
-      return Err(HeaderRefusal::OpusChannelMapping);
-    }
-    let fields = if family == 0 {
-      HEAD_BYTES
-    } else {
-      HEAD_BYTES + 2 + channels
+    let table = match extradata[18] {
+      0 => 0,
+      1 | 2 | 255 => 2 + channels,
+      family => return Err(HeaderRefusal::OpusFamily { family }),
     };
-    if family == 0 {
-      if channels > 2 {
-        return Err(HeaderRefusal::OpusChannelMapping);
-      }
-    } else {
-      let needed = fields;
-      if extradata.len() < needed {
-        return Err(HeaderRefusal::OpusHeadTooShort {
-          bytes: extradata.len(),
-          needed,
-        });
-      }
-      let (streams, coupled) = (usize::from(extradata[19]), usize::from(extradata[20]));
-      let mapped = streams + coupled;
-      if (family == 1 && channels > 8)
-        || (family == 2 && !is_ambisonic(channels))
-        || streams == 0
-        || coupled > streams
-        || mapped > 255
-        || extradata[21..needed]
-          .iter()
-          .any(|&index| index != 255 && usize::from(index) >= mapped)
-      {
-        return Err(HeaderRefusal::OpusChannelMapping);
-      }
+    let fields = HEAD_BYTES + table;
+    if extradata.len() < fields {
+      return Err(HeaderRefusal::OpusHeadTooShort {
+        bytes: extradata.len(),
+        needed: fields,
+      });
     }
-    // Room after the fields is a later minor version's, and only its
-    // (section 5.1): a header of version 0 or 1 is its fields exactly.
-    if version <= 1 && extradata.len() > fields {
+    // A reader of these versions may take no byte past the fields
+    // (section 5.1).
+    if extradata.len() > fields {
       return Err(HeaderRefusal::OpusHeadTooLong {
-        version,
         bytes: extradata.len(),
         fields,
       });
     }
-    // And a later version's room ends where the first page does: the
-    // header completes on it, alone (sections 3 and 5.1).
-    if extradata.len() > SINGLE_PAGE_PACKET_BYTES_MAX {
-      return Err(HeaderRefusal::OpusHeadPastFirstPage {
-        bytes: extradata.len(),
-        most: SINGLE_PAGE_PACKET_BYTES_MAX,
-      });
+    let allowed = match extradata[18] {
+      0 => channels <= 2,
+      1 => channels <= 8,
+      2 => is_ambisonic(channels),
+      _ => true,
+    };
+    let mapped = match extradata[HEAD_BYTES..] {
+      [streams, coupled, ref table @ ..] => {
+        let mapped = usize::from(streams) + usize::from(coupled);
+        streams != 0
+          && coupled <= streams
+          && mapped <= 255
+          && table
+            .iter()
+            .all(|&index| index == 255 || usize::from(index) < mapped)
+      }
+      _ => true,
+    };
+    if channels == 0 || !allowed || !mapped {
+      return Err(HeaderRefusal::OpusChannelMapping);
     }
     Ok(Self { bytes: extradata })
   }
@@ -203,12 +196,6 @@ impl<'a> Head<'a> {
   /// The channel mapping family (see [the module](self#the-channel-mapping-families)).
   pub const fn mapping_family(&self) -> u8 {
     self.bytes[18]
-  }
-
-  /// Whether opusfile opens a stream of this header's channel mapping
-  /// family: 0 or 1 (see [the module](self#the-channel-mapping-families)).
-  pub const fn opusfile_opens(&self) -> bool {
-    self.mapping_family() <= 1
   }
 
   /// The pre-skip: the samples at 48 kHz a player drops at the start.
@@ -448,14 +435,11 @@ mod tests {
   }
 
   /// **An `OpusHead` a reader would not open is refused by name**: a
-  /// short one, another signature, a version past 15, no channel, three
-  /// channels with no table, a table that maps a channel nowhere, and one
-  /// of version 0 or 1 longer than its fields.
+  /// short one, one longer than its fields, another signature, a version
+  /// past 1, no channel, three channels with no table, and a table that
+  /// maps a channel nowhere.
   #[test]
   fn a_head_a_reader_would_not_open_is_refused() {
-    // A byte past the fields, at version 1 — family 0's 19, family 1's
-    // 21 and its table — is refused; at a later minor version it is
-    // room the specification leaves, and is taken.
     for (channels, family, fields) in [(2u8, 0u8, 19usize), (6, 1, 27)] {
       for version in [0u8, 1] {
         let mut padded = head(channels, family, 312);
@@ -465,30 +449,11 @@ mod tests {
         assert_eq!(
           Head::parse(&padded),
           Err(HeaderRefusal::OpusHeadTooLong {
-            version,
             bytes: fields + 1,
             fields
           })
         );
       }
-      let mut later = head(channels, family, 312);
-      later[8] = 2;
-      later.extend_from_slice(&[0; 40]);
-      assert_eq!(
-        Head::parse(&later).map(|head| head.packet().len()),
-        Ok(fields + 40)
-      );
-      // Room as far as the first page ends a packet, and not a byte past.
-      later.resize(SINGLE_PAGE_PACKET_BYTES_MAX, 0);
-      assert!(Head::parse(&later).is_ok());
-      later.push(0);
-      assert_eq!(
-        Head::parse(&later),
-        Err(HeaderRefusal::OpusHeadPastFirstPage {
-          bytes: 65_025,
-          most: 65_024
-        })
-      );
     }
     assert_eq!(
       Head::parse(&head(2, 0, 312)[..18]),
@@ -501,13 +466,13 @@ mod tests {
     other[0] = b'o';
     assert_eq!(Head::parse(&other), Err(HeaderRefusal::OpusHeadSignature));
     let mut versioned = head(2, 0, 312);
-    versioned[8] = 0x10;
-    assert_eq!(
-      Head::parse(&versioned),
-      Err(HeaderRefusal::OpusHeadVersion { version: 0x10 })
-    );
-    versioned[8] = 0x0F;
-    assert!(Head::parse(&versioned).is_ok());
+    for version in [2, 0x0F, 0x10, 0xFF] {
+      versioned[8] = version;
+      assert_eq!(
+        Head::parse(&versioned),
+        Err(HeaderRefusal::OpusHeadVersion { version })
+      );
+    }
     assert_eq!(
       Head::parse(&head(0, 0, 0)),
       Err(HeaderRefusal::OpusChannelMapping)
@@ -558,12 +523,34 @@ mod tests {
         "{channels} channels"
       );
     }
-    // opusfile opens families 0 and 1 alone.
-    for (family, opens) in [(0, true), (1, true), (2, false), (3, false), (255, false)] {
+  }
+
+  /// **A header of any family but 0, 1, 2 and 255 is refused by name,
+  /// before its table is read**: of family 3, whose table is a matrix —
+  /// one that holds its matrix, one of four mapping bytes in its place,
+  /// and one cut off at its family — and of every other.
+  #[test]
+  fn a_header_of_another_family_is_refused_before_its_table() {
+    let ambisonics = head(4, 3, 312);
+    // Two coupled streams, and the 4 by 4 matrix of 16-bit terms RFC 8486
+    // puts where the other families map channels.
+    let mut matrix = ambisonics[..HEAD_BYTES].to_vec();
+    matrix.extend_from_slice(&[2, 2]);
+    matrix.extend_from_slice(&[0x7F; 32]);
+    for bytes in [&matrix[..], &ambisonics, &ambisonics[..HEAD_BYTES]] {
+      assert_eq!(
+        Head::parse(bytes),
+        Err(HeaderRefusal::OpusFamily { family: 3 })
+      );
+    }
+    for family in 0..=255 {
       let bytes = head(1, family, 0);
-      let parsed = Head::parse(&bytes).expect("a header");
-      assert_eq!(parsed.mapping_family(), family);
-      assert_eq!(parsed.opusfile_opens(), opens, "family {family}");
+      let parsed = Head::parse(&bytes);
+      if matches!(family, 0 | 1 | 2 | 255) {
+        assert_eq!(parsed.map(|head| head.mapping_family()), Ok(family));
+      } else {
+        assert_eq!(parsed, Err(HeaderRefusal::OpusFamily { family }));
+      }
     }
   }
 

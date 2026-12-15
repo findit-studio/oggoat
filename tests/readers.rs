@@ -61,7 +61,7 @@
 //! `vp8_runs_are_counted_as_ffmpegs_writer_counts_them`,
 //! `vp8_with_invisible_frames_reads_back_by_every_reader`), and both
 //! (`video_is_read_at_the_times_offered`,
-//! `a_video_clock_is_read_as_stated_reduced_or_refused`,
+//! `a_video_clock_is_read_as_stated_or_refused`,
 //! `a_frame_refused_after_a_gap_is_taken_after_a_frame_at_the_tick_named`).
 //!
 //! libavformat's API — what an application of FFmpeg's library is handed,
@@ -93,23 +93,21 @@ mod support;
 use std::{collections::BTreeMap, io::Cursor, path::Path, time::Duration};
 
 use oggoat::{
-  comment::{Chapter, Comment, CommentAt, CommentLoss, CommentRefusal, VENDOR},
+  comment::{Chapter, Comment, CommentAt, CommentLoss, CommentRefusal},
   io::{WriteError, Writer},
   mapping::{EndRefusal, HeaderRefusal, Packet, PacketRefusal, flac, opus, theora, vorbis, vp8},
-  mux::{
-    Codec, MuxOpenError, MuxRefusal, MuxReport, Muxer, Options, Reader, Sink, Track, Uncarried,
-  },
+  mux::{Codec, MuxOpenError, MuxRefusal, MuxReport, Muxer, Options, Sink, Track, Uncarried},
   page::Serial,
-  picture::{FIELD, Picture},
+  picture::Picture,
 };
 use support::{
   RawStream,
   cli::{
-    AvRead, Encoded, EncodedPacket, EncodedStream, LibraryRead, OpusPicture, ProbedPacket, Tools,
-    number, tools,
+    AvRead, Encoded, EncodedPacket, EncodedStream, LibraryComment, LibraryRead, OpusPicture,
+    ProbedPacket, Tools, number, tools,
   },
   read_with_ogg_crate,
-  synth::{base64, sized_block},
+  synth::{self, base64, sized_block},
 };
 use symphonia::core::{
   codecs::{CODEC_TYPE_FLAC, CODEC_TYPE_NULL, CODEC_TYPE_OPUS, CODEC_TYPE_VORBIS, DecoderOptions},
@@ -222,7 +220,7 @@ fn mux_commented(
     .collect();
   let mut writer = match Writer::open(Vec::new(), &tracks, options) {
     Ok(writer) => writer,
-    Err(error) => match error.into_error() {
+    Err(error) => match error.error {
       WriteError::Open(refusal) => return Err(refusal),
       error => panic!("the table: {error}"),
     },
@@ -257,7 +255,7 @@ fn mux_commented(
       .unwrap_or_else(|error| panic!("an encoder's packet at {}: {error}", packet.pts));
   }
   let written = writer.written();
-  let (bytes, report) = writer.finish_into_sink().expect("an end");
+  let (bytes, report) = writer.finish().expect("an end");
   // A track whose last packet is cut ended at it.
   assert!(bytes.len() as u64 >= written);
   Ok((bytes, report))
@@ -296,37 +294,6 @@ fn rewritten(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
     at = end;
   }
   out
-}
-
-/// Every tag FFmpeg's reader hands over of stream `stream` of `path`, in
-/// its dictionary's order: a name stated twice twice.
-fn tags_read(tools: &Tools, path: &Path, stream: usize) -> Vec<(String, String)> {
-  let output = std::process::Command::new(&tools.ffprobe)
-    .args(["-v", "error", "-select_streams"])
-    .arg(stream.to_string())
-    .args([
-      "-show_entries",
-      "stream_tags",
-      "-of",
-      "default=noprint_wrappers=1",
-    ])
-    .arg(path)
-    .output()
-    .expect("ffprobe runs");
-  assert!(
-    output.status.success(),
-    "ffprobe failed on {}",
-    path.display()
-  );
-  String::from_utf8(output.stdout)
-    .expect("UTF-8")
-    .lines()
-    .filter_map(|line| line.strip_prefix("TAG:"))
-    .map(|tag| {
-      let (name, value) = tag.split_once('=').expect("a name and a value");
-      (name.to_owned(), value.to_owned())
-    })
-    .collect()
 }
 
 /// The chapters FFprobe reads of `probed`: each one's number, start in
@@ -755,7 +722,7 @@ fn symphonia_reads_the_audio(encoded: &Encoded, ours: &[u8]) {
   // neither this file nor FFmpeg's own of the same packets.
   if audio
     .iter()
-    .all(|(_, stream)| matches!(codec(stream), Codec::Opus(head) if !head.opusfile_opens()))
+    .all(|(_, stream)| matches!(codec(stream), Codec::Opus(head) if head.mapping_family() > 1))
   {
     let ffmpegs = std::fs::read(&encoded.ffmpeg_ogg).expect("FFmpeg's file");
     assert!(!symphonia_opens(ours) && !symphonia_opens(&ffmpegs));
@@ -884,21 +851,22 @@ fn hold(tools: &Tools, encoded: &Encoded) {
         bytes: comment.len(),
       })
     };
-    let (entry, reader) = match codec(stream) {
-      Codec::Vorbis(headers) => (comment(headers.encoder_comment()), Some(Reader::Vorbisfile)),
-      Codec::Theora(headers) => (comment(headers.encoder_comment()), None),
+    // Whether a library opens the codec's first track and no other.
+    let (entry, first_alone) = match codec(stream) {
+      Codec::Vorbis(headers) => (comment(headers.encoder_comment()), true),
+      Codec::Theora(headers) => (comment(headers.encoder_comment()), false),
       Codec::Opus(head) => (
-        (first && !head.opusfile_opens()).then_some(Uncarried::OpusFamily {
+        (first && head.mapping_family() > 1).then_some(Uncarried::OpusFamily {
           track,
           family: head.mapping_family(),
         }),
-        Some(Reader::Opusfile),
+        true,
       ),
-      _ => (None, None),
+      _ => (None, false),
     };
     known.extend(entry);
-    if let Some(reader) = reader.filter(|_| !first) {
-      known.push(Uncarried::NotFirstOfCodec { track, reader });
+    if first_alone && !first {
+      known.push(Uncarried::NotFirstOfCodec { track });
     }
   }
   assert_eq!(report.uncarried(), known);
@@ -981,10 +949,24 @@ fn flac_serials(path: &Path) -> Vec<u32> {
 /// the block states, and every sample offered decoded, with no error, to
 /// the stream's end, of the MD5 the block states, where it states one.
 fn flac_plays(info: &flac::StreamInfo, [start, _, end]: Span) -> LibraryRead {
+  // RFC 9639, section 8.2: the least and the most samples of a block, 16
+  // bits each, the least and the most bytes of a frame, 24 each; then the
+  // sample rate in 20, the channels less one in 3, and the bits of a
+  // sample less one in 5.
+  let block = &info.first_packet(1)[17..];
+  let word = |at: usize, bytes: usize| {
+    let word = block[at..at + bytes].iter();
+    word.fold(0, |word, &byte| word << 8 | i64::from(byte))
+  };
   LibraryRead::from([
     ("total".to_owned(), info.total_samples() as i64),
     ("channels".to_owned(), i64::from(info.channels())),
     ("rate".to_owned(), i64::from(info.sample_rate())),
+    ("bits".to_owned(), (word(12, 2) >> 4 & 0x1F) + 1),
+    ("min_block".to_owned(), word(0, 2)),
+    ("max_block".to_owned(), word(2, 2)),
+    ("min_frame".to_owned(), word(4, 3)),
+    ("max_frame".to_owned(), word(7, 3)),
     ("md5_stated".to_owned(), i64::from(info.md5() != [0; 16])),
     ("decoded".to_owned(), end - start),
     ("errors".to_owned(), 0),
@@ -1033,13 +1015,12 @@ fn encoder_spans(encoded: &Encoded) -> Vec<(Codec<'_>, Span)> {
 /// those after its pre-skip (`op_pcm_total`); of Vorbis, those after its
 /// first packet, whose block a decoder makes no sample of
 /// (`ov_pcm_total`). Of an Opus stream of a channel mapping family other
-/// than 0 or 1, opusfile's refusal of the file
-/// ([`opus::Head::opusfile_opens`]).
+/// than 0 or 1, opusfile's refusal of the file.
 fn plays(codec: &Codec<'_>, [start, first_end, end]: Span) -> Option<(&'static str, LibraryRead)> {
   // opusfile refuses a file whose first Opus stream is of a family other
   // than 0 or 1: `OP_EIMPL` of 255, `OP_EBADHEADER` of another.
   if let Codec::Opus(head) = codec
-    && !head.opusfile_opens()
+    && head.mapping_family() > 1
   {
     let refused = if head.mapping_family() == 255 {
       -130
@@ -1051,9 +1032,37 @@ fn plays(codec: &Codec<'_>, [start, first_end, end]: Span) -> Option<(&'static s
   let (name, mut read) = match codec {
     Codec::Opus(head) => (
       "opus",
+      // RFC 7845, section 5.1: the rate fed to the encoder, the output
+      // gain, and of family 1 the streams and the coupled ones among
+      // them; of family 0, one stream, coupled where it is stereo.
       LibraryRead::from([
         ("channels".to_owned(), i64::from(head.channels())),
         ("pre_skip".to_owned(), i64::from(head.pre_skip())),
+        (
+          "input_rate".to_owned(),
+          i64::from(u32::from_le_bytes(
+            head.packet()[12..16].try_into().expect("a rate"),
+          )),
+        ),
+        (
+          "gain".to_owned(),
+          i64::from(i16::from_le_bytes(
+            head.packet()[16..18].try_into().expect("a gain"),
+          )),
+        ),
+        ("family".to_owned(), i64::from(head.mapping_family())),
+        (
+          "streams".to_owned(),
+          head.packet().get(19).copied().map_or(1, i64::from),
+        ),
+        (
+          "coupled".to_owned(),
+          head
+            .packet()
+            .get(20)
+            .copied()
+            .map_or(i64::from(head.channels()) - 1, i64::from),
+        ),
         (
           "pcm_total".to_owned(),
           end - start - i64::from(head.pre_skip()),
@@ -1196,7 +1205,7 @@ fn an_empty_opus_track_beside_another_is_reported_or_refused() {
   // The control: the track alone.
   let mut alone = opened(1);
   write_all(&mut alone, 0);
-  let (alone, _) = alone.finish_into_sink().expect("an end");
+  let (alone, _) = alone.finish().expect("an end");
   let (alone_read, alone_decoded) = probed_and_decoded("alone.opus", &alone);
   // opusfile opens a file's first Opus stream, and no other.
   let full = span(
@@ -1216,11 +1225,8 @@ fn an_empty_opus_track_beside_another_is_reported_or_refused() {
   // An empty track after it: ended, reported, and read as nothing.
   let mut writer = opened(2);
   write_all(&mut writer, 0);
-  let (bytes, report) = writer.finish_into_sink().expect("an end");
-  let never = Uncarried::NotFirstOfCodec {
-    track: 1,
-    reader: Reader::Opusfile,
-  };
+  let (bytes, report) = writer.finish().expect("an end");
+  let never = Uncarried::NotFirstOfCodec { track: 1 };
   assert_eq!(
     report.uncarried(),
     [never, Uncarried::NoPackets { track: 1 }]
@@ -1265,14 +1271,14 @@ fn an_empty_opus_track_beside_another_is_reported_or_refused() {
     writer.end_track(0),
     Err(WriteError::Refused(refusal)) if refusal == refused
   ));
-  assert!(!writer.is_failed());
+  assert!(!writer.muxer().is_failed());
   assert_eq!(writer.written(), written);
   // A packet mends it.
   let first = &encoded.packets[0];
   writer
     .write(0, Packet::new(&first.data, first.pts, first.duration))
     .expect("a packet");
-  let (bytes, report) = writer.finish_into_sink().expect("an end");
+  let (bytes, report) = writer.finish().expect("an end");
   // Written after the other track's, its page leaves late: reported.
   assert_eq!(
     report.uncarried(),
@@ -1291,12 +1297,12 @@ fn an_empty_opus_track_beside_another_is_reported_or_refused() {
   // Refused at the file's end as well.
   let mut writer = opened(2);
   write_all(&mut writer, 1);
-  let Err(error) = writer.finish_into_sink() else {
+  let Err(error) = writer.finish() else {
     panic!("an empty first Opus stream is refused");
   };
   assert!(matches!(
-    error.error(),
-    WriteError::Refused(refusal) if *refusal == refused
+    error.error,
+    WriteError::Refused(refusal) if refusal == refused
   ));
 }
 
@@ -1365,7 +1371,7 @@ fn opus_fed_24_khz_reads_at_its_instants_through_mediaios_clock() {
       .write(0, Packet::new(&packet.data, pts, duration))
       .unwrap_or_else(|error| panic!("a packet at {pts}: {error}"));
   }
-  let (bytes, report) = writer.finish_into_sink().expect("an end");
+  let (bytes, report) = writer.finish().expect("an end");
   assert!(report.is_empty());
   let path = encoded.dir.path().join("bridged.opus");
   std::fs::write(&path, &bytes).expect("the file");
@@ -1529,9 +1535,8 @@ fn a_flac_stream_that_begins_late_is_refused() {
 /// states it — 9261 samples, and their checksum — in the block of the
 /// file it has finished. Written with that finished block, the encoder's
 /// first frame alone is a stream whose end is refused by name
-/// ([`EndRefusal::FlacShortOfTotal`]), the track left open; the rest of
-/// the frames mend it, and a frame past them is refused
-/// ([`PacketRefusal::FlacPastTotal`]). FFmpeg's demuxer reads the whole
+/// ([`EndRefusal::FlacShortOfTotal`]), the track left open, and the rest
+/// of the frames mend it. FFmpeg's demuxer reads the whole
 /// stream's 9261 samples, FFmpeg decodes 9261 samples whose checksum is
 /// the block's, and libFLAC decodes them and finds them of the block's
 /// MD5. The first frame alone, written with the block the encoder handed
@@ -1541,7 +1546,8 @@ fn a_flac_stream_that_begins_late_is_refused() {
 /// The first frame alone, of the finished block restated as the
 /// refusal's remedy has it ([`flac::StreamInfo::with_total_samples`]) —
 /// 1024 samples, and the MD5 zeroed — is taken, and libFLAC decodes its
-/// 1024 samples and checks no MD5: `md5_ok`. Restated with the finished
+/// 1024 samples and checks no MD5: `md5_ok`; the second frame after it is
+/// past the block's samples ([`PacketRefusal::FlacPastTotal`]). Restated with the finished
 /// MD5 kept, which is not of those samples, it is taken too — this crate
 /// cannot count an MD5 — and libFLAC finds the samples not of it: the
 /// reader checks what the law holds it to. Of no total and the finished
@@ -1644,23 +1650,7 @@ fn a_flac_stream_is_held_to_the_samples_its_streaminfo_states() {
       .write(0, Packet::new(&frame.data, frame.pts, frame.duration))
       .expect("the rest of the frames");
   }
-  let past = writer
-    .write(0, Packet::new(&frames[0].data, 9261, 1024))
-    .expect_err("a frame past the block's samples");
-  let WriteError::Refused(past) = past else {
-    panic!("{past}")
-  };
-  assert_eq!(
-    past,
-    MuxRefusal::Packet {
-      track: 0,
-      refusal: PacketRefusal::FlacPastTotal {
-        end: 10_285,
-        total: 9261
-      }
-    }
-  );
-  let (bytes, report) = writer.finish_into_sink().expect("an end");
+  let (bytes, report) = writer.finish().expect("an end");
   assert!(report.is_empty(), "{report:?}");
   std::fs::write(&path, bytes).expect("the file");
   let probed = tools.probe(&path);
@@ -1676,7 +1666,7 @@ fn a_flac_stream_is_held_to_the_samples_its_streaminfo_states() {
   // The first frame alone, of a block, written to the end.
   let alone = |info: flac::StreamInfo, name: &str| {
     let (writer, path) = write(info, &frames[..1], name);
-    let (bytes, report) = writer.finish_into_sink().expect("an end");
+    let (bytes, report) = writer.finish().expect("an end");
     std::fs::write(&path, bytes).expect("the file");
     let probed = tools.probe(&path);
     assert_eq!(probed.complaints, "");
@@ -1694,6 +1684,17 @@ fn a_flac_stream_is_held_to_the_samples_its_streaminfo_states() {
   // libFLAC has no MD5 to find the samples otherwise than.
   let restated = finished.with_total_samples(1024, None).expect("a total");
   assert_eq!((restated.total_samples(), restated.md5()), (1024, [0; 16]));
+  let (mut writer, _) = write(restated, &frames[..1], "past.ogg");
+  assert!(matches!(
+    writer.write(0, Packet::new(&frames[1].data, 1024, 1024)),
+    Err(WriteError::Refused(MuxRefusal::Packet {
+      track: 0,
+      refusal: PacketRefusal::FlacPastTotal {
+        end: 2048,
+        total: 1024
+      }
+    }))
+  ));
   let (path, report) = alone(restated, "restated.ogg");
   assert!(report.is_empty(), "{report:?}");
   if let Some(read) = libflac(&path) {
@@ -1741,8 +1742,8 @@ fn a_flac_stream_is_held_to_the_samples_its_streaminfo_states() {
 ///   encoder's checksum. Nothing is reported.
 /// - **the first frame alone**: taken at the end, where over a sink that
 ///   cannot seek it is refused by name — the page restated to 1024
-///   samples and no MD5, and the MD5 dropped reported by name
-///   ([`Uncarried::FlacMd5Dropped`]). libFLAC reads 1024 samples and
+///   samples and no MD5, and reported by name
+///   ([`Uncarried::FlacRestated`]). libFLAC reads 1024 samples and
 ///   checks no MD5; libavformat hands out that block and 1024; FFmpeg
 ///   decodes 1024.
 /// - **every frame, the file cut off before `finish`** — the writer
@@ -1756,19 +1757,11 @@ fn a_flac_stream_is_held_to_the_samples_its_streaminfo_states() {
 ///   none of the total's high bits left. libFLAC and libavformat read a
 ///   total of 0, as of the cut above.
 /// - **a second track of no frame, whose block states an MD5 and a total
-///   of 0** (REVIEW-7, 62): its page restated to no MD5, the MD5 dropped
+///   of 0** (REVIEW-7, 62): its page restated to no MD5, which is
 ///   reported by name beside the track of no packet
 ///   ([`Uncarried::NoPackets`]). libFLAC reads it of no MD5, and no
 ///   sample, and checks none; libavformat hands out that block. The first
 ///   track reads as of every frame.
-/// - **the first frame alone, over a file opened to append** (REVIEW-7,
-///   63 and 64; on Unix): the patch's first byte goes to the file's end,
-///   the writer stands one byte past where it wrote it, and `finish` stops
-///   there with [`WriteError::Moved`] — the report, the MD5 dropped,
-///   handed back with the error. The file is the stream as written at
-///   open and one byte after it: libFLAC reads 1024 samples of no total
-///   and no MD5, libavformat hands out that block and 1024, and FFmpeg
-///   decodes 1024.
 ///
 /// Before this law a caller that did not know the samples at open wrote
 /// the block of no total and no MD5, and lost the MD5 of a stream whose
@@ -1776,9 +1769,7 @@ fn a_flac_stream_is_held_to_the_samples_its_streaminfo_states() {
 /// fewer frames refused at its end, the file left unfinished. Before
 /// REVIEW-7's cases a writer that left the high bits of a total of 2³² or
 /// more in the page written at open, or that kept the MD5 of a track of
-/// no frame and a total of 0, passed it; and over a file opened to append
-/// the writer wrote a whole first page after the stream's last, and the
-/// report was lost with the writer.
+/// no frame and a total of 0, passed it.
 #[test]
 #[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
 fn over_a_file_a_flac_tracks_streaminfo_is_restated_of_the_samples_written() {
@@ -1844,8 +1835,8 @@ fn over_a_file_a_flac_tracks_streaminfo_is_restated_of_the_samples_written() {
     )
   };
   // What every reader reads of a file whose block is `block`, of
-  // `samples` samples written, and `after` the bytes after its stream.
-  let read_as = |path: &Path, block: flac::StreamInfo, samples: i64, after: &[u8]| {
+  // `samples` samples written.
+  let read_as = |path: &Path, block: flac::StreamInfo, samples: i64| {
     if let Some(read) = tools.flac(path, serial(0)) {
       assert_eq!(read, flac_plays(&block, [0, 1024, samples]), "libFLAC");
     }
@@ -1861,10 +1852,7 @@ fn over_a_file_a_flac_tracks_streaminfo_is_restated_of_the_samples_written() {
       );
     }
     let bytes = std::fs::read(path).expect("the file");
-    let stream = bytes
-      .strip_suffix(after)
-      .expect("the bytes after the stream");
-    let first = &support::pages(stream)[0];
+    let first = &support::pages(&bytes)[0];
     assert_eq!(first.body[17..], block.first_packet(1)[17..], "the page");
     let (count, md5) = decoded(path);
     assert_eq!(count as i64, samples, "FFmpeg's decoder");
@@ -1874,19 +1862,26 @@ fn over_a_file_a_flac_tracks_streaminfo_is_restated_of_the_samples_written() {
   // Every frame: the block as handed over.
   let (mut writer, path) = open("every.ogg", &tracks);
   write(&mut writer, &frames);
-  let (sink, report) = writer.finish_into_sink().expect("an end");
+  let (sink, report) = writer.finish().expect("an end");
   drop(sink);
   assert!(report.is_empty(), "{report:?}");
-  assert_eq!(read_as(&path, finished, 9261, b""), digest);
+  assert_eq!(read_as(&path, finished, 9261), digest);
 
   // The first frame alone: the samples written, and no MD5, reported.
   let (mut writer, path) = open("first.ogg", &tracks);
   write(&mut writer, &frames[..1]);
-  let (sink, report) = writer.finish_into_sink().expect("an end");
+  let (sink, report) = writer.finish().expect("an end");
   drop(sink);
-  assert_eq!(report.uncarried(), [Uncarried::FlacMd5Dropped { track: 0 }]);
+  assert_eq!(
+    report.uncarried(),
+    [Uncarried::FlacRestated {
+      track: 0,
+      stated: 9261,
+      written: 1024
+    }]
+  );
   let restated = finished.with_total_samples(1024, None).expect("a total");
-  read_as(&path, restated, 1024, b"");
+  read_as(&path, restated, 1024);
 
   // Every frame, the file cut off before its end: the block of no total.
   let cut = |name: &str, tracks: &[Track<'_>]| {
@@ -1904,7 +1899,7 @@ fn over_a_file_a_flac_tracks_streaminfo_is_restated_of_the_samples_written() {
   };
   let (path, samples) = cut("cut.ogg", &tracks);
   let unknown = finished.with_total_samples(0, None).expect("a total");
-  read_as(&path, unknown, samples, b"");
+  read_as(&path, unknown, samples);
 
   // A block of a total of 2³² or more, cut off so: no total, of none of
   // its bits.
@@ -1915,10 +1910,10 @@ fn over_a_file_a_flac_tracks_streaminfo_is_restated_of_the_samples_written() {
     "large.ogg",
     &[Track::new(Serial::new(serial(0)), Codec::Flac(large))],
   );
-  read_as(&path, unknown, samples, b"");
+  read_as(&path, unknown, samples);
 
   // A second track of no frame, whose block states an MD5 and no total:
-  // restated to no MD5, the MD5 dropped reported.
+  // restated to no MD5, and reported.
   let stated = finished
     .with_total_samples(0, Some(finished.md5()))
     .expect("a total");
@@ -1928,7 +1923,7 @@ fn over_a_file_a_flac_tracks_streaminfo_is_restated_of_the_samples_written() {
   ];
   let (mut writer, path) = open("empty.ogg", &both);
   write(&mut writer, &frames);
-  let (sink, report) = writer.finish_into_sink().expect("an end");
+  let (sink, report) = writer.finish().expect("an end");
   drop(sink);
   // The readers first, then the page's bytes, then the report.
   if let Some(read) = tools.flac(&path, serial(0)) {
@@ -1966,39 +1961,13 @@ fn over_a_file_a_flac_tracks_streaminfo_is_restated_of_the_samples_written() {
     report.uncarried(),
     [
       Uncarried::NoPackets { track: 1 },
-      Uncarried::FlacMd5Dropped { track: 1 }
+      Uncarried::FlacRestated {
+        track: 1,
+        stated: 0,
+        written: 0
+      }
     ]
   );
-
-  // The first frame alone, over a file opened to append: the patch's
-  // first byte goes to the file's end, and the writer stops there, the
-  // report handed back with the error.
-  #[cfg(unix)]
-  {
-    let path = encoded.dir.path().join("append.ogg");
-    let sink = std::fs::OpenOptions::new()
-      .create_new(true)
-      .append(true)
-      .open(&path)
-      .expect("a file");
-    let mut writer = Writer::open_seekable(sink, &tracks, options).expect("a table");
-    write(&mut writer, &frames[..1]);
-    let error = writer.finish_into_sink().expect_err("the writer moved");
-    let length = std::fs::metadata(&path).expect("the file").len();
-    assert!(
-      matches!(
-        *error.error(),
-        WriteError::Moved { expected: 1, found } if found == length
-      ),
-      "{error:?}"
-    );
-    assert_eq!(
-      error.report().map(MuxReport::uncarried),
-      Some(&[Uncarried::FlacMd5Dropped { track: 0 }][..])
-    );
-    drop(error.into_sink());
-    read_as(&path, unknown, 1024, b"O");
-  }
 
   // Over a sink that cannot seek, the first frame alone is refused at its
   // end, as the block handed over states 9261.
@@ -2453,7 +2422,7 @@ fn a_theora_header_is_as_long_as_ffmpegs_reader_keeps() {
       .write(0, Packet::new(&packet.data, packet.pts, packet.duration))
       .expect("a frame");
   }
-  let (bytes, _) = writer.finish_into_sink().expect("an end");
+  let (bytes, _) = writer.finish().expect("an end");
   let path = encoded.dir.path().join("long-setup.ogv");
   std::fs::write(&path, bytes).expect("the file");
   let (frames, complaints) = tools.decode(&path);
@@ -2474,10 +2443,10 @@ fn a_theora_header_is_as_long_as_ffmpegs_reader_keeps() {
       .with_comment(Comment::new().with_fields(&fields)),
   ];
   let refused = Writer::open(Vec::new(), &track, Options::default()).expect_err("refused");
-  assert!(refused.sink().is_empty());
+  assert!(refused.sink.is_empty());
   assert!(
     matches!(
-      refused.error(),
+      refused.error,
       WriteError::Open(MuxOpenError::Header {
         track: 0,
         refusal: HeaderRefusal::TheoraHeaderTooLong { bytes: 65_536 }
@@ -2501,7 +2470,7 @@ fn a_comment_past_a_page_decodes_as_a_short_one_does() {
   if !tools.encodes(law, &["libvorbis", "flac"]) {
     return;
   }
-  let picture = "p".repeat(131_000);
+  let words = "p".repeat(131_000);
   for arguments in [&["-c:a", "libvorbis", "-q:a", "3"][..], &["-c:a", "flac"]] {
     let encoded = tools.encode(&[SOUND_44K], arguments);
     let decoded = |value: &str, name: &str| {
@@ -2517,7 +2486,7 @@ fn a_comment_past_a_page_decodes_as_a_short_one_does() {
       (ours, tools.decode(&path))
     };
     let (_, short) = decoded("p", "short.ogg");
-    let (ours, (frames, complaints)) = decoded(&picture, "long.ogg");
+    let (ours, (frames, complaints)) = decoded(&words, "long.ogg");
     let pages = support::pages(&ours);
     let headers = headers(&encoded.streams[0]);
     let mut header_pages = 0;
@@ -2578,7 +2547,7 @@ fn a_vp8_aspect_ratio_is_read_as_stated_or_refused() {
         .write(0, Packet::new(&packet.data, packet.pts, 1))
         .expect("a frame");
     }
-    let (bytes, _) = writer.finish_into_sink().expect("an end");
+    let (bytes, _) = writer.finish().expect("an end");
     let path = encoded
       .dir
       .path()
@@ -2595,25 +2564,23 @@ fn a_vp8_aspect_ratio_is_read_as_stated_or_refused() {
   }
 }
 
-/// **A video clock is read as stated, reduced, or refused**: libtheora's
-/// frames and libvpx's, three of each, written at ticks 0, 1 and 2 of a
-/// clock of 30 frames a second stated as 30/1 and as 3 000 000 000 frames
-/// every 100 000 000 seconds. FFmpeg's demuxer reads a time base of 1/30
-/// and the frames at 0, 1 and 2 of each: VP8's header states the terms as
-/// given, which FFmpeg's reader reduces; Theora's states them reduced,
-/// 30/1, as FFmpeg's reader would take its terms past 2³¹ − 1 for none,
-/// and the report says so ([`Uncarried::TheoraFrameRateReduced`]). A rate
-/// of 3 000 000 001/100 000 001, which reduces within no 31 bits, is
-/// refused by name of both ([`HeaderRefusal::FrameRateUnrepresentable`]),
-/// and so is VP8's 1/3 000 000 001.
+/// **A video clock is read as stated, or refused**: libtheora's frames
+/// and libvpx's, three of each, written at ticks 0, 1 and 2 of a clock
+/// of 30 frames a second stated as 30/1 and as 60/2, and of the widest
+/// terms a header takes, 2³¹ − 1 of each in turn. FFmpeg's demuxer reads
+/// each clock, in its lowest terms, and the frames at 0, 1 and 2 of it. A
+/// term of 2³¹ is refused by name of both codecs
+/// ([`HeaderRefusal::FrameRateTooLarge`]): FFmpeg's reader keeps each in
+/// 31 bits and a sign.
 ///
 /// Before this law Theora's wide terms were written as handed over, and
 /// read at 25 frames a second; VP8's rates past 31 bits were written, and
 /// read at a time base FFmpeg made the nearest it holds.
 #[test]
 #[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
-fn a_video_clock_is_read_as_stated_reduced_or_refused() {
-  let law = "a_video_clock_is_read_as_stated_reduced_or_refused";
+fn a_video_clock_is_read_as_stated_or_refused() {
+  const MOST: u32 = i32::MAX as u32;
+  let law = "a_video_clock_is_read_as_stated_or_refused";
   let Some(tools) = tools(law) else { return };
   if !tools.encodes(law, &["libtheora", "libvpx"]) {
     return;
@@ -2630,26 +2597,23 @@ fn a_video_clock_is_read_as_stated_reduced_or_refused() {
     header[26..30].copy_from_slice(&denominator.to_be_bytes());
     header
   };
-  let wide = (3_000_000_000, 100_000_000);
-  let unrepresentable = (3_000_000_001, 100_000_001);
-  // Refused, of both.
-  assert_eq!(
-    theora::Headers::new(&identification(unrepresentable), encoder.setup()),
-    Err(HeaderRefusal::FrameRateUnrepresentable {
-      numerator: unrepresentable.0,
-      denominator: unrepresentable.1
-    })
-  );
-  for rate in [unrepresentable, (1, 3_000_000_001)] {
+  for rate in [(MOST + 1, 1), (1, MOST + 1), (3_000_000_000, 100_000_000)] {
+    let refused = HeaderRefusal::FrameRateTooLarge {
+      numerator: rate.0,
+      denominator: rate.1,
+    };
     assert_eq!(
-      vp8::Header::new(160, 120, rate),
-      Err(HeaderRefusal::FrameRateUnrepresentable {
-        numerator: rate.0,
-        denominator: rate.1
-      })
+      theora::Headers::new(&identification(rate), encoder.setup()),
+      Err(refused)
     );
+    assert_eq!(vp8::Header::new(160, 120, rate), Err(refused));
   }
-  for rate in [(30, 1), wide] {
+  for (rate, time_base) in [
+    ((30, 1), "1/30".to_owned()),
+    ((60, 2), "1/30".to_owned()),
+    ((MOST, 1), format!("1/{MOST}")),
+    ((1, MOST), format!("{MOST}/1")),
+  ] {
     let theora_header = identification(rate);
     let codecs = [
       (
@@ -2663,7 +2627,6 @@ fn a_video_clock_is_read_as_stated_reduced_or_refused() {
     ];
     for (encoded, codec) in codecs {
       let context = format!("{} at {}/{}", encoded.streams[0].codec, rate.0, rate.1);
-      let is_theora = matches!(codec, Codec::Theora(_));
       let tracks = [Track::new(Serial::new(serial(0)), codec)];
       let mut writer = Writer::open(Vec::new(), &tracks, Options::default()).expect("a table");
       let frames = packets_of(encoded, 0);
@@ -2673,28 +2636,14 @@ fn a_video_clock_is_read_as_stated_reduced_or_refused() {
           .write(0, Packet::new(&frame.data, pts, 1))
           .expect("a frame");
       }
-      let (bytes, report) = writer.finish_into_sink().expect("an end");
-      assert_eq!(
-        report
-          .uncarried()
-          .contains(&Uncarried::TheoraFrameRateReduced { track: 0 }),
-        is_theora && rate == wide,
-        "{context}: {report:?}"
-      );
-      if is_theora {
-        // The header as handed over, its rate reduced.
-        assert_eq!(
-          read_back(&bytes)[0].packets[0].data,
-          identification((30, 1))
-        );
-      }
+      let (bytes, _) = writer.finish().expect("an end");
       let path = encoded.dir.path().join("clock.ogg");
       std::fs::write(&path, bytes).expect("the file");
       let probed = tools.probe(&path);
       assert_eq!(probed.complaints, "", "{context}");
       assert_eq!(
         probed.streams()[0]["time_base"].as_str(),
-        Some("1/30"),
+        Some(time_base.as_str()),
         "{context}"
       );
       let read: Vec<Option<i64>> = probed
@@ -2744,6 +2693,87 @@ fn vp8_reads_back_by_every_reader() {
   hold(&tools, &encoded);
 }
 
+/// **An invisible frame's times are reported where they are read
+/// otherwise, and nowhere else**: every order of shown and invisible
+/// frames of up to six, a key frame first, each shown frame at the next
+/// tick for one, in pages of the default rules and in a page a packet.
+/// Its invisible frames state the time of the frame shown after them for
+/// a tick, as libavcodec's libvpx wrapper states them; for no duration;
+/// for none stated, as libvpx itself; and a tick later, as a muxer that
+/// wants times to climb does. libavformat hands every shown frame back at
+/// its time for a tick, and the report names the invisible ones'
+/// ([`Uncarried::InvisibleFrameTimes`]) exactly where it hands one back at
+/// another time, or for another duration, than it stated.
+///
+/// Before this law the times were reported of every track with an
+/// invisible frame (REVIEW-FINAL-3, 113); and of a track that ends on a
+/// run of three, whose last frames are read a tick late whatever they
+/// state, that they are was said nowhere else.
+#[test]
+#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
+fn an_invisible_frames_times_are_reported_where_they_are_read_otherwise() {
+  let law = "an_invisible_frames_times_are_reported_where_they_are_read_otherwise";
+  let Some(tools) = tools(law) else { return };
+  let dir = tempfile::tempdir().expect("a directory");
+  let path = dir.path().join("oggoat.ogg");
+  let header = vp8::Header::new(160, 120, (25, 1)).expect("a header");
+  let tracks = [Track::new(Serial::new(1), Codec::Vp8(header))];
+  let (mut kept, mut lost) = (0, 0);
+  for frames in 1..=6u32 {
+    for pattern in 0..1u32 << frames {
+      let hidden = |nth: u32| pattern >> nth & 1 == 1;
+      for (later, duration) in [(0, Some(1)), (0, None), (0, Some(0)), (1, Some(1))] {
+        for options in [Options::default(), Options::new().with_page_bytes(1)] {
+          let order: String = (0..frames)
+            .map(|nth| if hidden(nth) { 'h' } else { 'S' })
+            .collect();
+          let context = format!("{order}, +{later} for {duration:?}");
+          let mut writer = Writer::open(Vec::new(), &tracks, options).expect("a table");
+          let mut offered = Vec::new();
+          let mut shown = 0;
+          for nth in 0..frames {
+            let frame = synth::vp8_frame(nth == 0, !hidden(nth), u64::from(nth), 40);
+            let (pts, duration) = match hidden(nth) {
+              false => (shown, Some(1)),
+              // The stream's first frame states where it begins.
+              true if nth == 0 => (shown, duration),
+              true => (shown + later, duration),
+            };
+            let packet = match duration {
+              Some(duration) => Packet::new(&frame, pts, duration),
+              None => Packet::without_duration(&frame, pts),
+            };
+            writer
+              .write(0, packet)
+              .unwrap_or_else(|error| panic!("{context}: frame {nth}: {error}"));
+            offered.push((hidden(nth), pts, duration));
+            shown += i64::from(!hidden(nth));
+          }
+          let (bytes, report) = writer.finish().expect("an end");
+          std::fs::write(&path, bytes).expect("the file");
+          let Some(read) = tools.avformat(&path) else {
+            return;
+          };
+          let packets = &read.streams[0].packets;
+          assert_eq!(packets.len(), offered.len(), "{context}");
+          let mut differs = false;
+          for (read, (hidden, pts, duration)) in packets.iter().zip(offered) {
+            let same =
+              read.pts == pts && duration.is_none_or(|duration| read.duration == duration as i64);
+            assert!(hidden || same, "{context}: {read:?}");
+            differs |= !same;
+          }
+          let entry = [Uncarried::InvisibleFrameTimes { track: 0 }];
+          let expected = if differs { &entry[..] } else { &[] };
+          assert_eq!(report.uncarried(), expected, "{context}: {packets:?}");
+          *if differs { &mut lost } else { &mut kept } += 1;
+        }
+      }
+    }
+  }
+  assert!(kept > 300 && lost > 300, "{kept} kept, {lost} lost");
+}
+
 /// What a VP8 position states (`ogg_write_packet`, `oggenc.c` in FFmpeg
 /// 9.0.1): the frames through the packet's end, a count of the invisible
 /// frames since the last shown — three at a shown frame — and the packets
@@ -2770,8 +2800,9 @@ fn vp8_fields(position: u64) -> (u64, u64, u64) {
 /// stated, and every invisible frame at the time of the frame shown
 /// after it; a track ended on a run's second frame or later ends, as
 /// FFmpeg reads it, where the frame shown after the run would, a tick
-/// past its last frame shown — its invisible frames' times reported as
-/// not carried.
+/// past its last frame shown, and one ended on a run's third or later
+/// is reported, as its last frames are read there
+/// ([`Uncarried::InvisibleFrameTimes`]).
 #[test]
 #[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
 fn vp8_runs_are_counted_as_ffmpegs_writer_counts_them() {
@@ -2832,9 +2863,11 @@ fn vp8_runs_are_counted_as_ffmpegs_writer_counts_them() {
         Options::new().with_page_bytes(1),
         true,
       );
+      let last = packets.len() - 1;
+      let late = [Uncarried::InvisibleFrameTimes { track: 0 }];
       assert_eq!(
         report.uncarried(),
-        [Uncarried::InvisibleFrameTimes { track: 0 }],
+        if nth_in_run[last] > 2 { &late[..] } else { &[] },
         "{context}"
       );
       let path = stream.dir.path().join("each.ogg");
@@ -2858,7 +2891,6 @@ fn vp8_runs_are_counted_as_ffmpegs_writer_counts_them() {
       let theirs = &theirs[0].packets[2..];
       assert_eq!(ours.len(), packets.len(), "{context}");
       assert_eq!(theirs.len(), packets.len(), "{context}");
-      let last = packets.len() - 1;
       let mut compared = [0; 10];
       for (number, (ours, theirs)) in ours.iter().zip(theirs).enumerate() {
         assert_eq!(ours.data, theirs.data, "{context}: packet {number}");
@@ -3012,10 +3044,7 @@ fn vp8_with_invisible_frames_reads_back_by_every_reader() {
   let shown_frames = packets.len() - invisible.len();
 
   let (ours, report) = mux_reported(&encoded, Comment::new(), Options::default(), true);
-  assert_eq!(
-    report.uncarried(),
-    [Uncarried::InvisibleFrameTimes { track: 0 }]
-  );
+  assert_eq!(report.uncarried(), []);
   every_packet_reads_back(&encoded, &ours);
   let path = encoded.dir.path().join("oggoat.ogg");
   std::fs::write(&path, &ours).expect("the file");
@@ -3176,10 +3205,7 @@ fn vp8_with_invisible_frames_reads_back_by_every_reader() {
   }
   let (native, report) = mux_reported(&native, Comment::new(), Options::default(), true);
   assert_eq!(native, std::fs::read(&path).expect("the file"));
-  assert_eq!(
-    report.uncarried(),
-    [Uncarried::InvisibleFrameTimes { track: 0 }]
-  );
+  assert_eq!(report.uncarried(), []);
 }
 
 /// **Video and sound in one file read back by every reader**: Theora with
@@ -3245,27 +3271,176 @@ fn video_and_sound_read_back_by_every_reader() {
   hold(&tools, &encoded);
 }
 
-/// **Metadata and chapters read back**: the fields of a comment header as
-/// FFmpeg's and symphonia's readers find them, and the chapters as
-/// FFmpeg's reads them out of the fields Xiph's chapter extension names —
-/// in every mapping.
+/// The entries of `report` on the fields of `track`'s comment.
+fn field_losses(report: &MuxReport, track: usize) -> Vec<(CommentAt, CommentLoss)> {
+  report
+    .uncarried()
+    .iter()
+    .filter_map(|entry| match *entry {
+      Uncarried::CommentField {
+        track: of,
+        at,
+        loss,
+      } if of == track => Some((at, loss)),
+      _ => None,
+    })
+    .collect()
+}
+
+/// **A comment is handed back as it was written, or what is not is
+/// reported by its place**, in every mapping. A vendor string of the
+/// caller's, fields, and chapters, written with an encoder's packets:
+///
+/// - opusfile, libvorbisfile and libFLAC hand an application the vendor
+///   string and every field whole, in their order, the chapters' two
+///   fields each after them;
+/// - libavformat hands it every tag and every chapter as written, but
+///   those the report names ([`Uncarried::CommentField`]), each handed
+///   out as its entry says: a field under the name the reader gives it
+///   ([`CommentLoss::Renamed`]), two of one name with their values joined
+///   or under the one name ([`CommentLoss::Merged`]), a value with a `;`,
+///   which a joined one has too ([`CommentLoss::Semicolon`]), a value up
+///   to its first NUL ([`CommentLoss::Nul`]), and none of an empty one
+///   ([`CommentLoss::Empty`]). Nothing else is reported of a field: each
+///   entry stands where the reader hands back other than was written, and
+///   nowhere else.
+///
+/// Symphonia finds the fields of the sound among its tags.
+///
+/// Before this law a field the reader renames was reported only where it
+/// met another of the new name (REVIEW-FINAL-3, 109).
 #[test]
 #[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
-fn metadata_and_chapters_read_back() {
-  let law = "metadata_and_chapters_read_back";
+fn a_comment_is_handed_back_as_written_or_reported() {
+  let law = "a_comment_is_handed_back_as_written_or_reported";
   let Some(tools) = tools(law) else { return };
-  let fields = [
-    ("TITLE", "Les oiseaux — 鳥"),
-    ("ARTIST", "oggoat"),
-    ("DATE", "2026-12-09"),
-    ("COMMENT", "a value with = and\na second line"),
+  let vendor = "a caller's own — 鳥";
+  let renamed = |name| CommentLoss::Renamed { name };
+  let merged = |with| CommentLoss::Merged { with };
+  let (semicolon, nul, empty) = (CommentLoss::Semicolon, CommentLoss::Nul, CommentLoss::Empty);
+  // Each field, what is reported of it, and the tag libavformat hands out
+  // for it — of two it joins, under the last one's name.
+  let told: [(&str, &str, &[CommentLoss], Option<(&str, &str)>); 19] = [
+    (
+      "TITLE",
+      "Les oiseaux — 鳥",
+      &[],
+      Some(("TITLE", "Les oiseaux — 鳥")),
+    ),
+    (
+      "a }name",
+      "a = and\na line",
+      &[],
+      Some(("a }name", "a = and\na line")),
+    ),
+    (
+      "ENCODER",
+      "a caller's",
+      &[],
+      Some(("ENCODER", "a caller's")),
+    ),
+    (
+      "ALBUMARTIST",
+      "a",
+      &[renamed("album_artist")],
+      Some(("album_artist", "a")),
+    ),
+    (
+      "TrackNumber",
+      "7",
+      &[renamed("track")],
+      Some(("track", "7")),
+    ),
+    (
+      "DISCSUBTITLE",
+      "b",
+      &[renamed("disc_subtitle")],
+      Some(("disc_subtitle", "b")),
+    ),
+    (
+      "DESCRIPTION",
+      "c",
+      &[renamed("comment")],
+      Some(("comment", "c")),
+    ),
+    ("ARTIST", "one", &[merged(8)], Some(("Artist", "one;two"))),
+    ("Artist", "two", &[merged(7)], None),
+    (
+      "DISCNUMBER",
+      "1",
+      &[renamed("disc"), merged(10)],
+      Some(("disc", "1")),
+    ),
+    ("disc", "2", &[merged(9)], Some(("disc", "2"))),
+    ("LYRICS", "la;la", &[semicolon], Some(("LYRICS", "la;la"))),
+    ("NOTE", "cut\0here", &[nul], Some(("NOTE", "cut"))),
+    ("KEPT", "before\0a;b", &[nul], Some(("KEPT", "before"))),
+    ("MOOD", "", &[empty], None),
+    ("mood", "calm", &[], Some(("mood", "calm"))),
+    // No chapter of FFmpeg's reader, though its name begins as one's.
+    (
+      "CHAPTER001",
+      "not a start",
+      &[],
+      Some(("CHAPTER001", "not a start")),
+    ),
+    (
+      "CHAPTER0010",
+      "00:00:05.000",
+      &[],
+      Some(("CHAPTER0010", "00:00:05.000")),
+    ),
+    (
+      "CHAPTER001NAME",
+      "no title yet",
+      &[],
+      Some(("CHAPTER001NAME", "no title yet")),
+    ),
   ];
+  let fields = told.map(|(name, value, _, _)| (name, value));
   let chapters = [
     Chapter::new(0, 0).with_title("Ouverture"),
     Chapter::new(1, 1250).with_title("第二章"),
-    Chapter::new(2, 3_723_004),
+    Chapter::new(2, 1250).with_title("cut\0here"),
+    Chapter::new(3, 2000).with_title(""),
+    Chapter::new(999, 359_999_999),
   ];
-  let comment = Comment::new().with_fields(&fields).with_chapters(&chapters);
+  let comment = Comment::new()
+    .with_vendor(vendor)
+    .with_fields(&fields)
+    .with_chapters(&chapters);
+  let mut reported: Vec<(CommentAt, CommentLoss)> = told
+    .iter()
+    .enumerate()
+    .flat_map(|(at, (_, _, losses, _))| {
+      losses.iter().map(move |loss| (CommentAt::Field(at), *loss))
+    })
+    .collect();
+  reported.extend([(CommentAt::Chapter(2), nul), (CommentAt::Chapter(3), empty)]);
+  let mut tags: Vec<(String, String)> = told
+    .iter()
+    .filter_map(|(_, _, _, tag)| tag.map(|(name, value)| (name.to_owned(), value.to_owned())))
+    .collect();
+  tags.sort();
+  let mut written: Vec<String> = fields
+    .iter()
+    .map(|(name, value)| format!("{name}={value}"))
+    .collect();
+  written.extend(
+    [
+      "CHAPTER000=00:00:00.000",
+      "CHAPTER000NAME=Ouverture",
+      "CHAPTER001=00:00:01.250",
+      "CHAPTER001NAME=第二章",
+      "CHAPTER002=00:00:01.250",
+      "CHAPTER002NAME=cut\0here",
+      "CHAPTER003=00:00:02.000",
+      "CHAPTER003NAME=",
+      "CHAPTER999=99:59:59.999",
+    ]
+    .map(str::to_owned),
+  );
+
   let runs: [(&str, &[&str], &[&str]); 5] = [
     ("libopus", &[SOUND], &["-c:a", "libopus"]),
     ("libvorbis", &[SOUND_44K], &["-c:a", "libvorbis"]),
@@ -3282,62 +3457,49 @@ fn metadata_and_chapters_read_back() {
       continue;
     }
     let encoded = tools.encode(inputs, arguments);
-    let ours = mux(&encoded, comment, Options::default());
+    let (ours, report) = mux_reported(&encoded, comment, Options::default(), true);
+    assert_eq!(field_losses(&report, 0), reported, "{encoder}");
     let path = encoded.dir.path().join("oggoat.ogg");
     std::fs::write(&path, &ours).expect("the file");
     libraries_play(&tools, &path, &encoder_spans(&encoded), encoder);
-    let probed = tools.probe(&path);
-    assert_eq!(probed.complaints, "", "{encoder}");
-    for (name, value) in fields {
-      assert_eq!(probed.tag(name), Some(value), "{encoder}: {name}");
+
+    if let Some(read) = tools.avformat(&path) {
+      assert_eq!(read.refused, None, "{encoder}");
+      let mut handed = read.streams[0].tags.clone();
+      // The encoder's own name, which the reader makes a tag of.
+      handed.sort();
+      assert_eq!(handed, tags, "{encoder}");
+      assert_eq!(
+        read.chapters_ms(),
+        [
+          (0, 0, Some("Ouverture".to_owned())),
+          (1, 1250, Some("第二章".to_owned())),
+          (2, 1250, Some("cut".to_owned())),
+          (3, 2000, None),
+          (999, 359_999_999, None),
+        ],
+        "{encoder}"
+      );
     }
-    let read: Vec<(i64, i64, Option<&str>)> = probed
-      .chapters()
-      .iter()
-      .map(|chapter| {
-        // FFmpeg counts a chapter's times in milliseconds here.
-        assert_eq!(chapter["time_base"], "1/1000", "{encoder}");
-        (
-          number(chapter.get("id")).expect("an id"),
-          number(chapter.get("start")).expect("a start"),
-          chapter["tags"]["title"].as_str(),
-        )
-      })
-      .collect();
-    assert_eq!(
-      read,
-      [
-        (0, 0, Some("Ouverture")),
-        (1, 1250, Some("第二章")),
-        (2, 3_723_004, None),
-      ],
-      "{encoder}"
-    );
-    // The comment header itself, by the `ogg` crate: the vendor, then
-    // every field and chapter in the order written.
-    let streams = read_back(&ours);
-    let header = &streams[0].packets[1].data;
-    let text = String::from_utf8_lossy(header);
-    let mut at = 0;
-    for needle in [
-      VENDOR,
-      "TITLE=Les oiseaux — 鳥",
-      "COMMENT=a value with = and\na second line",
-      "CHAPTER000=00:00:00.000",
-      "CHAPTER000NAME=Ouverture",
-      "CHAPTER001=00:00:01.250",
-      "CHAPTER001NAME=第二章",
-      "CHAPTER002=01:02:03.004",
-    ] {
-      let found = text[at..]
-        .find(needle)
-        .unwrap_or_else(|| panic!("{encoder}: {needle}"));
-      at += found + needle.len();
+    let library = match encoded.streams[0].codec.as_str() {
+      "opus" => tools.opusfile_comment(&path),
+      "vorbis" => tools.vorbisfile_comment(&path),
+      "flac" => tools.flac_comment(&path, serial(0)),
+      _ => None,
+    };
+    if let Some(read) = library {
+      let read = read.expect("the library opens the file");
+      assert_eq!(String::from_utf8_lossy(&read.vendor), vendor, "{encoder}");
+      let fields: Vec<_> = read
+        .fields
+        .iter()
+        .map(|field| String::from_utf8_lossy(field))
+        .collect();
+      assert_eq!(fields, written, "{encoder}");
     }
-    // Symphonia finds the same fields in the audio mappings.
     if encoded.streams[0].sample_rate.is_some() {
       let tracks = read_with_symphonia(&ours);
-      for (name, value) in fields {
+      for (name, value) in &fields[..3] {
         assert!(
           tracks[0]
             .tags
@@ -3351,119 +3513,106 @@ fn metadata_and_chapters_read_back() {
   }
 }
 
-/// **A chapter field is refused where FFmpeg's reader would drop a
-/// definition, and read as a field or a chapter where it keeps both; a
-/// NUL is read as FFmpeg reads it**: a start field of a stated chapter at
-/// another time — the review's case — is refused by name at open, nothing
-/// written, and the file it would be, made by rewriting another chapter's
-/// field, reads one chapter, the stated one. A start field of a value
-/// `sscanf` does not read, and a title field before its chapter, are
-/// fields to FFprobe, beside the stated chapter; a start field of the
-/// stated time, and a chapter field of another number, are chapters. A
-/// value that holds a NUL is written whole, which the `ogg` crate reads,
-/// and FFprobe reads up to the NUL — of a field, and of a chapter's title
-/// — and the report says so ([`Uncarried::CommentNul`]).
+/// **A vendor string or a field a reader would hand back otherwise, and
+/// that has a place of its own or none, is refused by name**, and the
+/// readers read of the file it would be what the refusal says
+/// ([`rewritten`]):
+///
+/// - a NUL in the vendor string (REVIEW-FINAL-3, 107): opusfile and
+///   libvorbisfile hand out the string up to it. A vendor string of any
+///   other byte is taken, and handed back whole
+///   ([`a_comment_is_handed_back_as_written_or_reported`]);
+/// - a field FFmpeg's reader makes a chapter of (108): libavformat hands
+///   out a chapter, at the four numbers the value begins with, and no tag
+///   — whatever stood after them is gone. The same of a name a letter
+///   off is a field, and handed out as one;
+/// - a `METADATA_BLOCK_PICTURE` field (110, 111): a picture is made of an
+///   image's bytes, and reads back whole
+///   ([`a_picture_is_handed_back_as_its_image_states`]).
 #[test]
 #[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
-fn a_chapter_field_is_refused_where_ffmpeg_drops_one_and_a_nul_is_read_as_ffmpeg_reads_it() {
-  let law =
-    "a_chapter_field_is_refused_where_ffmpeg_drops_one_and_a_nul_is_read_as_ffmpeg_reads_it";
+fn what_a_reader_takes_for_another_thing_is_refused_by_name() {
+  let law = "what_a_reader_takes_for_another_thing_is_refused_by_name";
   let Some(tools) = tools(law) else { return };
-  if !tools.encodes(law, &["libopus"]) {
+  if !tools.encodes(law, &["libopus", "libvorbis"]) {
     return;
   }
-  let encoded = tools.encode(&[SOUND], &["-c:a", "libopus"]);
-  let chapters = [
-    Chapter::new(1, 0).with_title("one"),
-    Chapter::new(3, 2000).with_title("th\0ree"),
+  let opus = tools.encode(&[SOUND], &["-c:a", "libopus"]);
+  let vorbis = tools.encode(&[SOUND_44K], &["-c:a", "libvorbis"]);
+  let path = opus.dir.path().join("oggoat.ogg");
+  let refused =
+    |comment: Comment<'_>| match mux_commented(&opus, &[comment], Options::default(), true) {
+      Err(MuxOpenError::Comment { track: 0, refusal }) => refusal,
+      other => panic!("{:?}", other.map(|_| ())),
+    };
+
+  let vendor = Comment::new().with_vendor("one\0two");
+  assert_eq!(refused(vendor), CommentRefusal::VendorNul);
+  type Read = fn(&Tools, &Path) -> Option<Result<LibraryComment, i64>>;
+  let libraries: [(&Encoded, Read); 2] = [
+    (&opus, Tools::opusfile_comment),
+    (&vorbis, Tools::vorbisfile_comment),
   ];
-  let open = |fields: &[(&str, &str)]| {
-    let comment = Comment::new().with_fields(fields).with_chapters(&chapters);
-    mux_commented(&encoded, &[comment], Options::default(), true)
-  };
-  let path = encoded.dir.path().join("oggoat.ogg");
-  // The review's case: a start of chapter 1 beside the stated one.
-  for name in ["chapter001", "CHAPTER01", "Chapter 1"] {
+  for (encoded, read) in libraries {
+    let ours = mux(
+      encoded,
+      Comment::new().with_vendor("one-two"),
+      Options::default(),
+    );
+    for (bytes, vendor) in [
+      (ours.clone(), &b"one-two"[..]),
+      (rewritten(&ours, b"one-two", b"one\0two"), b"one"),
+    ] {
+      std::fs::write(&path, bytes).expect("the file");
+      if let Some(read) = read(&tools, &path) {
+        assert_eq!(read.expect("a file it opens").vendor, vendor);
+      }
+    }
+  }
+
+  for (name, value, start) in [
+    ("CHAPTER001", "00:00:10.000", 10_000),
+    ("chapter01", "00:00:10.000 and more", 10_000),
+    ("Chapter 1", " 1:+2: 3.4\0of it", 3_723_004),
+  ] {
+    let fields = [("TITLE", "t"), (name, value)];
     assert_eq!(
-      open(&[("TITLE", "t"), (name, "00:00:10.000")]).map(|_| ()),
-      Err(MuxOpenError::Comment {
-        track: 0,
-        refusal: CommentRefusal::ChapterConflict {
-          number: 1,
-          at: CommentAt::Field(1),
-          kept: CommentAt::Chapter(0),
-        }
-      }),
+      refused(Comment::new().with_fields(&fields)),
+      CommentRefusal::ChapterField { index: 1 },
       "{name}"
     );
+    let near = name.replacen(['C', 'c'], "K", 1);
+    let fields = [("TITLE", "t"), (near.as_str(), value)];
+    let comment = Comment::new().with_fields(&fields);
+    let (ours, _) = mux_reported(&opus, comment, Options::default(), true);
+    let read_to = value.split('\0').next().expect("a value");
+    let title = ("TITLE".to_owned(), "t".to_owned());
+    for (bytes, tags, chapters) in [
+      (
+        ours.clone(),
+        vec![title.clone(), (near.clone(), read_to.to_owned())],
+        vec![],
+      ),
+      (
+        rewritten(&ours, near.as_bytes(), name.as_bytes()),
+        vec![title],
+        vec![(1, start, None)],
+      ),
+    ] {
+      std::fs::write(&path, bytes).expect("the file");
+      if let Some(read) = tools.avformat(&path) {
+        assert_eq!(read.streams[0].tags, tags, "{name}");
+        assert_eq!(read.chapters_ms(), chapters, "{name}");
+      }
+    }
   }
-  // The file it would be: the field written of chapter 2, a chapter of
-  // its own, and made chapter 1's. FFmpeg keeps the stated chapter, and
-  // drops the field's start.
-  let (apart, _) = open(&[("TITLE", "t"), ("chapter002", "00:00:10.000")]).expect("a table");
-  std::fs::write(&path, &apart).expect("the file");
-  assert_eq!(
-    chapters_read(&tools.probe(&path)),
-    [
-      (2, 10_000, None),
-      (1, 0, Some("one".into())),
-      (3, 2000, Some("th".into()))
-    ]
-  );
-  std::fs::write(&path, rewritten(&apart, b"chapter002", b"chapter001")).expect("the file");
-  assert_eq!(
-    chapters_read(&tools.probe(&path)),
-    [(1, 0, Some("one".into())), (3, 2000, Some("th".into()))]
-  );
 
-  let fields = [
-    ("TITLE", "a\0b"),
-    ("CHAPTER002", "00:00:01.000"),
-    ("CHAPTER002NAME", "two"),
-    // The review's false collision: no start to `sscanf`.
-    ("CHAPTER001", "not a timestamp"),
-    // A title before its chapter is defined.
-    ("CHAPTER001NAME", "00:00:10.000"),
-    ("Chapter3Name", "a title before its chapter"),
-    // The stated chapter's start, again.
-    ("chapter003", "00:00:02.000"),
-  ];
-  let (ours, report) = open(&fields).expect("a table");
-  assert_eq!(report.uncarried(), [Uncarried::CommentNul { track: 0 }]);
-  std::fs::write(&path, &ours).expect("the file");
-  libraries_play(&tools, &path, &encoder_spans(&encoded), "a NUL");
-  let probed = tools.probe(&path);
-  assert_eq!(probed.complaints, "");
-  assert_eq!(
-    tags_read(&tools, &path, 0),
-    [
-      ("TITLE", "a"),
-      ("CHAPTER001", "not a timestamp"),
-      ("CHAPTER001NAME", "00:00:10.000"),
-      ("Chapter3Name", "a title before its chapter"),
-    ]
-    .map(|(name, value)| (name.to_owned(), value.to_owned())),
-    "FFmpeg reads up to the NUL"
-  );
-  // FFmpeg lists the chapters in the order the comment defines them: the
-  // caller's fields come before the chapters stated.
-  assert_eq!(
-    chapters_read(&probed),
-    [
-      (2, 1000, Some("two".into())),
-      (3, 2000, Some("th".into())),
-      (1, 0, Some("one".into())),
-    ]
-  );
-  // Every byte is on the page.
-  let streams = read_back(&ours);
-  let header = &streams[0].packets[1].data;
-  for needle in [
-    &b"TITLE=a\0b"[..],
-    b"CHAPTER003NAME=th\0ree",
-    b"CHAPTER001=not a timestamp",
-  ] {
-    assert!(header.windows(needle.len()).any(|bytes| bytes == needle));
+  for name in ["METADATA_BLOCK_PICTURE", "metadata_block_Picture"] {
+    let fields = [("TITLE", "t"), (name, "AAAA")];
+    assert_eq!(
+      refused(Comment::new().with_fields(&fields)),
+      CommentRefusal::PictureField { index: 1 }
+    );
   }
 }
 
@@ -3471,22 +3620,14 @@ fn a_chapter_field_is_refused_where_ffmpeg_drops_one_and_a_nul_is_read_as_ffmpeg
 /// by name**: FFmpeg's reader keeps one chapter of a number for the whole
 /// file, from the comments in the order of their header pages — a Theora
 /// track's first, wherever it is in the table. Libopus's track first and
-/// libtheora's after it, each with a chapter 1 of another start — the
-/// review's case — are refused, the definition FFmpeg keeps named: the
-/// Opus track's, read last. The file it would be, made by rewriting the
-/// Theora track's chapter 2 as 1, reads that one chapter alone. A title
-/// field of the Opus track titles the Theora track's chapter, and is
-/// refused; read before the chapter, as a field of the Theora track, it
-/// is a field, and taken. The same chapter in both reads once, as stated.
-///
-/// A chapter of no title states only its start (the review's cases,
-/// `r5/evidence/c52`, both ways round): the Theora track's chapter 1 at
-/// zero of no title, read first, and the Opus track's of the title "x"
-/// are taken, and libavformat hands an application chapter 1 at zero,
-/// titled "x" — as it does of the Theora track's start field in its
-/// place. The other way round, the Theora track's titled and the Opus
-/// track's of no title, or its start field, are refused: the later start
-/// drops the title, as libavformat reads of the file they would be.
+/// libtheora's after it, each with a chapter 1 of another start, or of
+/// another title, are refused, both tracks named
+/// ([`MuxOpenError::ChapterConflict`]). The file it would be, made by
+/// rewriting the Theora track's chapter 2 as 1, reads one chapter of the
+/// two. A `CHAPTER001NAME` field of the Opus track titles the Theora
+/// track's chapter 1, and is refused as a chapter's field; of the Theora
+/// track, read before the chapter is, it is a tag, and taken. The same
+/// chapter in both reads once, as stated.
 #[test]
 #[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
 fn the_chapters_of_every_track_read_back_as_one_table_or_are_refused() {
@@ -3501,171 +3642,93 @@ fn the_chapters_of_every_track_read_back_as_one_table_or_are_refused() {
   );
   assert_eq!(encoded.streams[1].codec, "theora");
   let path = encoded.dir.path().join("oggoat.ogg");
-  let probe = |bytes: &[u8]| {
-    std::fs::write(&path, bytes).expect("the file");
-    let probed = tools.probe(&path);
-    assert_eq!(probed.complaints, "");
-    probed
-  };
   let open = |opus: Comment<'_>, theora: Comment<'_>| {
-    mux_commented(&encoded, &[opus, theora], Options::default(), true)
-  };
-  let chapters = |chapters| Comment::new().with_chapters(chapters);
-  let fields = |fields| Comment::new().with_fields(fields);
-  let first = [Chapter::new(1, 0).with_title("first")];
-  let second = [Chapter::new(1, 5).with_title("second")];
-  let other = [Chapter::new(2, 5).with_title("second")];
-  let titled = |title: &str| Some(title.to_owned());
-
-  assert_eq!(
-    open(chapters(&first), chapters(&second)).map(|_| ()),
-    Err(MuxOpenError::ChapterConflict {
-      number: 1,
-      track: 1,
-      at: CommentAt::Chapter(0),
-      kept_track: 0,
-      kept: CommentAt::Chapter(0),
+    mux_commented(&encoded, &[opus, theora], Options::default(), true).map(|(bytes, report)| {
+      assert_eq!([0, 1].map(|track| field_losses(&report, track)), [[], []]);
+      bytes
     })
-  );
-  let (apart, report) = open(chapters(&first), chapters(&other)).expect("a table");
-  assert!(
-    !report
-      .uncarried()
+  };
+  let reads = |bytes: &[u8], chapters: &[(i64, i64, &str)]| {
+    std::fs::write(&path, bytes).expect("the file");
+    let read = tools.avformat(&path)?;
+    let chapters: Vec<_> = chapters
       .iter()
-      .any(|entry| matches!(entry, Uncarried::CommentField { .. }))
-  );
-  assert_eq!(
-    chapters_read(&probe(&apart)),
-    [(2, 5, titled("second")), (1, 0, titled("first"))]
-  );
-  let one = rewritten(&apart, b"CHAPTER002", b"CHAPTER001");
-  assert_eq!(chapters_read(&probe(&one)), [(1, 0, titled("first"))]);
+      .map(|&(id, start, title)| (id, start, (!title.is_empty()).then(|| title.to_owned())))
+      .collect();
+    assert_eq!(read.chapters_ms(), chapters);
+    Some(read)
+  };
+  fn chapters<'a>(chapters: &'a [Chapter<'a>]) -> Comment<'a> {
+    Comment::new().with_chapters(chapters)
+  }
+  fn fields<'a>(fields: &'a [(&'a str, &'a str)]) -> Comment<'a> {
+    Comment::new().with_fields(fields)
+  }
+  let first = [Chapter::new(1, 0).with_title("first")];
 
-  // A title field of the track read later.
+  for other in [
+    Chapter::new(1, 5).with_title("first"),
+    Chapter::new(1, 0).with_title("second"),
+    Chapter::new(1, 0),
+  ] {
+    for (opus, theora) in [([other], first), (first, [other])] {
+      assert_eq!(
+        open(chapters(&opus), chapters(&theora)),
+        Err(MuxOpenError::ChapterConflict {
+          number: 1,
+          first: 1,
+          track: 0,
+        })
+      );
+    }
+  }
+  let second = [Chapter::new(2, 5).with_title("second")];
+  let apart = open(chapters(&first), chapters(&second)).expect("a table");
+  reads(&apart, &[(2, 5, "second"), (1, 0, "first")]);
+  // Neither track's chapter: the title of one, at the start of the other.
+  reads(
+    &rewritten(&apart, b"CHAPTER002", b"CHAPTER001"),
+    &[(1, 0, "first")],
+  );
+
+  // A title's field of the track read later.
   let title = [("CHAPTER001NAME", "premier")];
   assert_eq!(
-    open(fields(&title), chapters(&first)).map(|_| ()),
-    Err(MuxOpenError::ChapterConflict {
-      number: 1,
-      track: 1,
-      at: CommentAt::Chapter(0),
-      kept_track: 0,
-      kept: CommentAt::Field(0),
+    open(fields(&title), chapters(&first)),
+    Err(MuxOpenError::Comment {
+      track: 0,
+      refusal: CommentRefusal::ChapterField { index: 0 }
     })
   );
-  let two = [("CHAPTER002NAME", "premier")];
-  let (apart, _) = open(fields(&two), chapters(&first)).expect("a table");
-  let probed = probe(&apart);
-  assert_eq!(chapters_read(&probed), [(1, 0, titled("first"))]);
-  assert_eq!(probed.tag("CHAPTER002NAME"), Some("premier"));
-  let probed = probe(&rewritten(&apart, b"CHAPTER002NAME", b"CHAPTER001NAME"));
-  assert_eq!(chapters_read(&probed), [(1, 0, titled("premier"))]);
-  assert_eq!(probed.tag("CHAPTER001NAME"), None);
-  // Read before the chapter, the field is the Theora track's own.
-  let (ours, _) = open(chapters(&first), fields(&title)).expect("a table");
-  let probed = probe(&ours);
-  assert_eq!(chapters_read(&probed), [(1, 0, titled("first"))]);
-  assert_eq!(probed.tag("CHAPTER001NAME"), Some("premier"));
+  let other = [("CHAPTER002NAME", "premier")];
+  let apart = open(fields(&other), chapters(&first)).expect("a table");
+  let tag = |read: &AvRead, codec: &str, name: &str| {
+    let stream = read.streams.iter().find(|stream| stream.codec == codec);
+    stream.expect("a stream").tag(name).map(str::to_owned)
+  };
+  if let Some(read) = reads(&apart, &[(1, 0, "first")]) {
+    assert_eq!(
+      tag(&read, "opus", "CHAPTER002NAME").as_deref(),
+      Some("premier")
+    );
+  }
+  reads(
+    &rewritten(&apart, b"CHAPTER002NAME", b"CHAPTER001NAME"),
+    &[(1, 0, "premier")],
+  );
+  // Of the track read first, it is that track's own.
+  let ours = open(chapters(&first), fields(&title)).expect("a table");
+  if let Some(read) = reads(&ours, &[(1, 0, "first")]) {
+    assert_eq!(
+      tag(&read, "theora", "CHAPTER001NAME").as_deref(),
+      Some("premier")
+    );
+  }
 
   // The same chapter twice.
-  let (ours, _) = open(chapters(&first), chapters(&first)).expect("a table");
-  assert_eq!(chapters_read(&probe(&ours)), [(1, 0, titled("first"))]);
+  let ours = open(chapters(&first), chapters(&first)).expect("a table");
+  reads(&ours, &[(1, 0, "first")]);
   libraries_play(&tools, &path, &encoder_spans(&encoded), "one chapter twice");
-
-  // A chapter of no title, read first, and one of a title: taken, the
-  // title read; and of a start field in its place, the same.
-  let untitled = [Chapter::new(1, 0)];
-  let x = [Chapter::new(1, 0).with_title("x")];
-  let start = [("CHAPTER001", "00:00:00.000")];
-  let avformat = |bytes: &[u8]| {
-    probe(bytes);
-    tools.avformat(&path).map(|read| {
-      assert_eq!(read.refused, None);
-      read.chapters_ms()
-    })
-  };
-  for theora in [chapters(&untitled), fields(&start)] {
-    let (ours, report) = open(chapters(&x), theora).expect("a table");
-    assert!(
-      !report
-        .uncarried()
-        .iter()
-        .any(|entry| matches!(entry, Uncarried::CommentField { .. }))
-    );
-    if let Some(read) = avformat(&ours) {
-      assert_eq!(read, [(1, 0, titled("x"))]);
-    }
-  }
-  // The other way round: refused, the definition kept the later start.
-  for (opus, kept) in [
-    (chapters(&untitled), CommentAt::Chapter(0)),
-    (fields(&start), CommentAt::Field(0)),
-  ] {
-    assert_eq!(
-      open(opus, chapters(&x)).map(|_| ()),
-      Err(MuxOpenError::ChapterConflict {
-        number: 1,
-        track: 1,
-        at: CommentAt::Chapter(0),
-        kept_track: 0,
-        kept,
-      })
-    );
-  }
-  // The file it would be: the Opus track's chapter 2 of no title made 1.
-  let two = [Chapter::new(2, 0)];
-  let (apart, _) = open(chapters(&two), chapters(&x)).expect("a table");
-  if let Some(read) = avformat(&apart) {
-    assert_eq!(read, [(1, 0, titled("x")), (2, 0, None)]);
-  }
-  if let Some(read) = avformat(&rewritten(&apart, b"CHAPTER002", b"CHAPTER001")) {
-    assert_eq!(read, [(1, 0, None)]);
-  }
-}
-
-/// A FLAC picture block: its type, MIME type, description, width and
-/// height — a depth of 24 bits, no palette — and data.
-fn picture_block(
-  kind: u32,
-  mime: &str,
-  description: &str,
-  (width, height): (u32, u32),
-  data: &[u8],
-) -> Vec<u8> {
-  sized_block(
-    kind,
-    mime.as_bytes(),
-    description.as_bytes(),
-    [width, height, 24, 0],
-    data,
-  )
-}
-
-/// The fields of a FLAC picture block, as written: its type, MIME type,
-/// description, width, height, depth and count of colours, and data.
-struct Stated {
-  kind: u32,
-  mime: Vec<u8>,
-  description: Vec<u8>,
-  size: [u32; 4],
-  data: Vec<u8>,
-}
-
-impl Stated {
-  fn of(block: &[u8]) -> Self {
-    let word = |at: usize| u32::from_be_bytes(block[at..at + 4].try_into().expect("a word"));
-    let mime = word(4) as usize;
-    let description = word(8 + mime) as usize;
-    let at = 12 + mime + description;
-    let data = word(at + 16) as usize;
-    Self {
-      kind: word(0),
-      mime: block[8..8 + mime].to_vec(),
-      description: block[12 + mime..at].to_vec(),
-      size: [word(at), word(at + 4), word(at + 8), word(at + 12)],
-      data: block[at + 20..at + 20 + data].to_vec(),
-    }
-  }
 }
 
 /// An image of 16 by 8 pixels of FFmpeg's encoder `encoder`.
@@ -3682,9 +3745,6 @@ fn image(tools: &Tools, encoder: &str) -> Vec<u8> {
   );
   output.stdout
 }
-
-/// A PNG of 1 by 1 pixel, of grey and alpha: a depth of 16 to opusfile.
-const PNG_1X1: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\x0DIHDR\0\0\0\x01\0\0\0\x01\x08\x04\0\0\0\xB5\x1C\x0C\x02\0\0\0\x0BIDAT\x78\xDA\x63\xFC\xFF\x1F\0\x03\x03\x02\0\xEF\xA3\x29\x89\0\0\0\0IEND\xAE\x42\x60\x82";
 
 /// A PNG of `width` by `height` pixels of red, green, blue and alpha of 8
 /// bits each, its pixels in deflate's stored blocks: FFmpeg's PNG encoder
@@ -3739,1065 +3799,214 @@ fn png(width: u32, height: u32) -> Vec<u8> {
   out
 }
 
-/// The picture types' names FFmpeg's reader hands out
-/// (`ff_id3v2_picture_types`), of the few the laws state.
-fn type_name(kind: u32) -> &'static str {
-  match kind {
-    1 => "32x32 pixels 'file icon'",
-    3 => "Cover (front)",
-    4 => "Cover (back)",
-    18 => "Illustration",
-    _ => "Other",
-  }
-}
-
-/// A picture of FFmpeg's encoding: a BMP of two by two pixels.
-fn bmp(tools: &Tools) -> Vec<u8> {
-  let output = std::process::Command::new(&tools.ffmpeg)
-    .args(["-v", "error", "-f", "lavfi", "-i", "color=c=red:size=2x2"])
-    .args(["-frames:v", "1", "-c:v", "bmp", "-f", "image2pipe", "-"])
-    .output()
-    .expect("ffmpeg runs");
-  assert!(output.status.success() && output.stdout.starts_with(b"BM"));
-  output.stdout
-}
-
-/// **What FFmpeg's reader does not keep of a field is reported by its
-/// place**, and the field is written whole: libopus's stream with a
-/// comment of two fields of a name in two cases, an empty one, a value of
-/// a `;`, two names FFmpeg makes one, a picture that is no base64 block,
-/// a BMP cover of FFmpeg's, a picture of a type past 20, and an empty chapter title.
-/// FFmpeg's reader hands over the two first as one joined with `;` — as
-/// it does the field of the `;` — and the renamed two under one name;
-/// passes the empty value over, and the empty title; drops the broken
-/// picture, as opusfile does; and reads the last picture's type as
-/// "Other", which opusfile reads as 21. The report names each
-/// ([`Uncarried::CommentField`]), and nothing else. The cover
-/// reads back whole, its type and description too. The control, a comment
-/// of nothing FFmpeg drops, reports nothing, and reads field by field.
-#[test]
-#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
-fn what_ffmpegs_reader_does_not_keep_of_a_field_is_reported() {
-  let law = "what_ffmpegs_reader_does_not_keep_of_a_field_is_reported";
-  let Some(tools) = tools(law) else { return };
-  if !tools.encodes(law, &["libopus"]) {
-    return;
-  }
-  let encoded = tools.encode(&[SOUND], &["-c:a", "libopus"]);
-  let path = encoded.dir.path().join("oggoat.ogg");
-  let bmp = bmp(&tools);
-  let cover = base64(&picture_block(3, "image/bmp", "the cover", (2, 2), &bmp));
-  let other = base64(&picture_block(21, "image/bmp", "", (2, 2), &bmp));
-  let fields = [
-    ("TITLE", "a"),
-    ("title", "b"),
-    ("EMPTY", ""),
-    ("ARTIST", "a;b"),
-    ("ALBUMARTIST", "x"),
-    ("album_artist", "y"),
-    ("METADATA_BLOCK_PICTURE", "invalid"),
-    ("METADATA_BLOCK_PICTURE", cover.as_str()),
-    ("metadata_block_picture", other.as_str()),
-    ("DATE", "2026-12-11"),
-    ("GENRE", "kept"),
-  ];
-  let chapters = [Chapter::new(0, 0).with_title("")];
-  let comment = Comment::new().with_fields(&fields).with_chapters(&chapters);
-  let (ours, report) = mux_reported(&encoded, comment, Options::default(), true);
-  let lost = |at, loss| Uncarried::CommentField { track: 0, at, loss };
-  let field = CommentAt::Field;
-  assert_eq!(
-    report.uncarried(),
-    [
-      lost(field(0), CommentLoss::Merged { with: 1 }),
-      lost(field(1), CommentLoss::Merged { with: 0 }),
-      lost(field(2), CommentLoss::Empty),
-      lost(field(3), CommentLoss::Semicolon),
-      lost(field(4), CommentLoss::Merged { with: 5 }),
-      lost(field(5), CommentLoss::Merged { with: 4 }),
-      lost(
-        field(6),
-        CommentLoss::Picture {
-          reader: Reader::Ffmpeg
-        }
-      ),
-      lost(
-        field(6),
-        CommentLoss::Picture {
-          reader: Reader::Opusfile
-        }
-      ),
-      lost(
-        field(8),
-        CommentLoss::Picture {
-          reader: Reader::Ffmpeg
-        }
-      ),
-      lost(CommentAt::Chapter(0), CommentLoss::Empty),
-    ]
-  );
-  // Every field is on the page, whole, in its order.
-  let streams = read_back(&ours);
-  let header = &streams[0].packets[1].data;
-  let mut at = 0;
-  for (name, value) in fields {
-    let needle = [name.as_bytes(), b"=", value.as_bytes()].concat();
-    let found = header[at..]
-      .windows(needle.len())
-      .position(|bytes| bytes == needle)
-      .unwrap_or_else(|| panic!("{name}={value}"));
-    at += found + needle.len();
-  }
-  assert!(header.windows(15).any(|bytes| bytes == b"CHAPTER000NAME="));
-  std::fs::write(&path, &ours).expect("the file");
-  libraries_play(&tools, &path, &encoder_spans(&encoded), "fields lost");
-  // What FFmpeg's reader hands over of them.
-  let pairs = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
-    pairs
-      .iter()
-      .map(|&(name, value)| (name.to_owned(), value.to_owned()))
-      .collect()
+/// A still WebP of 16 by 8 red pixels, as `cwebp` 1.6 codes it without
+/// loss — the image's chunk alone — and the same extended, as `webpmux`
+/// lays one with metadata: a canvas of its size before it, and a chunk of
+/// XMP after.
+fn webps() -> [Vec<u8>; 2] {
+  const IMAGE: [u8; 24] =
+    *b"VP8L\x0F\0\0\0\x2F\x0F\xC0\x01\0\x07\x10\xF5\x8F\xFE\x07\x22\xA2\xFF\x01\0";
+  let riff = |chunks: &[&[u8]]| {
+    let chunks = chunks.concat();
+    let length = (4 + chunks.len() as u32).to_le_bytes();
+    [&b"RIFF"[..], &length, b"WEBP", &chunks].concat()
   };
-  assert_eq!(
-    tags_read(&tools, &path, 0),
-    pairs(&[
-      ("title", "a;b"),
-      ("ARTIST", "a;b"),
-      ("album_artist", "x"),
-      ("album_artist", "y"),
-      ("DATE", "2026-12-11"),
-      ("GENRE", "kept"),
-    ])
-  );
-  let probed = tools.probe(&path);
-  assert!(
-    probed
-      .complaints
-      .contains("Attached picture metadata block too short")
-      && probed.complaints.contains("Invalid picture type: 21"),
-    "{}",
-    probed.complaints
-  );
-  assert_eq!(chapters_read(&probed), [(0, 0, None)]);
-  let pictures: Vec<_> = probed.streams()[1..]
-    .iter()
-    .map(|stream| {
-      assert_eq!(stream["disposition"]["attached_pic"], 1);
-      (
-        stream["codec_name"].as_str(),
-        number(stream.get("width")),
-        number(stream.get("height")),
-        stream["tags"]["comment"].as_str(),
-        stream["tags"]["title"].as_str(),
-      )
-    })
-    .collect();
-  assert_eq!(
-    pictures,
-    [
-      (
-        Some("bmp"),
-        Some(2),
-        Some(2),
-        Some("Cover (front)"),
-        Some("the cover")
-      ),
-      (Some("bmp"), Some(2), Some(2), Some("Other"), None),
-    ]
-  );
-  assert_eq!(probed.packets_of(1)[0].data, bmp);
-
-  // The control: nothing FFmpeg's reader drops.
-  let fields = [
-    ("TITLE", "t"),
-    ("ARTIST", "a"),
-    ("ALBUMARTIST", "b"),
-    ("METADATA_BLOCK_PICTURE", cover.as_str()),
-    ("DESCRIPTION", "d"),
-  ];
-  let chapters = [Chapter::new(0, 0).with_title("zero")];
-  let comment = Comment::new().with_fields(&fields).with_chapters(&chapters);
-  let (ours, report) = mux_reported(&encoded, comment, Options::default(), true);
-  assert_eq!(report.uncarried(), []);
-  std::fs::write(&path, &ours).expect("the file");
-  assert_eq!(
-    tags_read(&tools, &path, 0),
-    pairs(&[
-      ("TITLE", "t"),
-      ("ARTIST", "a"),
-      ("album_artist", "b"),
-      ("comment", "d"),
-    ])
-  );
-  let probed = tools.probe(&path);
-  assert_eq!(probed.complaints, "");
-  assert_eq!(chapters_read(&probed), [(0, 0, Some("zero".into()))]);
-  assert_eq!(probed.streams().len(), 2);
-  assert_eq!(probed.packets_of(1)[0].data, bmp);
+  let canvas = b"VP8X\x0A\0\0\0\x04\0\0\0\x0F\0\0\x07\0\0";
+  let metadata = b"XMP \x0A\0\0\0<rdf:RDF/>";
+  [riff(&[&IMAGE]), riff(&[canvas, &IMAGE, metadata])]
 }
 
-/// **A picture FFmpeg's reader reads as its block states is not
-/// reported, and one it drops is, by its place**: libopus's stream with a
-/// BMP cover of FFmpeg's in the review's three forms that libavformat
-/// reads whole — base64 with letters after its padding, base64 with a `=`
-/// and more after its padding, and a block of five bytes after its data —
-/// and two controls it drops: the cover's base64 broken by a line's end,
-/// which `av_base64_decode` refuses, and a block whose data runs a byte
-/// past it. The report names the two controls as FFmpeg's
-/// ([`CommentLoss::Picture`]). libavformat hands an application three
-/// attached pictures, each the BMP, of its type and its description, and
-/// nothing of the controls. opusfile, whose stream this is, refuses the
-/// two first forms — of a length no multiple of four — and both
-/// controls, and reads the block of five bytes more: the report names
-/// what it refuses as opusfile's.
+/// **A picture is handed back as its image states**: a JPEG, a GIF, a BMP
+/// and a TIFF of FFmpeg's, two PNGs, and a WebP plain and extended with
+/// metadata, each made a picture of its bytes ([`Picture::from_image`]),
+/// of a type and a description, on libopus's stream, libvorbis's and the
+/// FLAC encoder's. Nothing of it is reported, and:
 ///
-/// Before this law the three forms were reported, though FFmpeg's reader
-/// reads each as its block states it.
-#[test]
-#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
-fn a_picture_ffmpeg_reads_as_its_block_states_is_not_reported() {
-  let law = "a_picture_ffmpeg_reads_as_its_block_states_is_not_reported";
-  let Some(tools) = tools(law) else { return };
-  if !tools.encodes(law, &["libopus"]) {
-    return;
-  }
-  let encoded = tools.encode(&[SOUND], &["-c:a", "libopus"]);
-  let path = encoded.dir.path().join("oggoat.ogg");
-  let bmp = bmp(&tools);
-  // A description that leaves the block a byte past a group of three, so
-  // that its base64 ends in padding.
-  let mut description = String::from("the cover");
-  let block = loop {
-    let block = picture_block(3, "image/bmp", &description, (2, 2), &bmp);
-    if block.len() % 3 == 1 {
-      break block;
-    }
-    description.push('.');
-  };
-  let cover = base64(&block);
-  assert!(cover.ends_with("=="));
-  let half = cover.len() / 2;
-  let mut past = block.clone();
-  let data = block.len() - bmp.len() - 4;
-  past[data..data + 4].copy_from_slice(&(bmp.len() as u32 + 1).to_be_bytes());
-  let forms = [
-    format!("{cover}xyz"),
-    format!("{cover}=garbage"),
-    base64(&[&block[..], b"trail"].concat()),
-    format!("{}\n{}", &cover[..half], &cover[half..]),
-    base64(&past),
-  ];
-  let fields: Vec<(&str, &str)> = forms
-    .iter()
-    .map(|form| ("METADATA_BLOCK_PICTURE", form.as_str()))
-    .collect();
-  let comment = Comment::new().with_fields(&fields);
-  let (ours, report) = mux_reported(&encoded, comment, Options::default(), true);
-  let lost = |at, reader| Uncarried::CommentField {
-    track: 0,
-    at: CommentAt::Field(at),
-    loss: CommentLoss::Picture { reader },
-  };
-  let (ffmpeg, opusfile) = (Reader::Ffmpeg, Reader::Opusfile);
-  assert_eq!(
-    report.uncarried(),
-    [
-      lost(0, opusfile),
-      lost(1, opusfile),
-      lost(3, ffmpeg),
-      lost(3, opusfile),
-      lost(4, ffmpeg),
-      lost(4, opusfile),
-    ]
-  );
-  std::fs::write(&path, &ours).expect("the file");
-  libraries_play(&tools, &path, &encoder_spans(&encoded), "pictures");
-  if let Some(read) = tools.opusfile_pictures(&path) {
-    let read = read.expect("opusfile opens the file");
-    assert!(
-      matches!(
-        read[..],
-        [
-          OpusPicture::Refused(-132),
-          OpusPicture::Refused(-132),
-          OpusPicture::Read { .. },
-          OpusPicture::Refused(-132),
-          OpusPicture::Refused(-132)
-        ]
-      ),
-      "{read:?}"
-    );
-    let OpusPicture::Read { data, size, .. } = &read[2] else {
-      unreachable!()
-    };
-    assert_eq!((data, *size), (&bmp, [2, 2, 24, 0]));
-  }
-  let Some(read) = tools.avformat(&path) else {
-    return;
-  };
-  assert_eq!(read.refused, None);
-  assert_eq!(read.streams.len(), 4);
-  assert_eq!(read.streams[0].codec, "opus");
-  for stream in &read.streams[1..] {
-    assert_eq!(stream.codec, "bmp");
-    assert_eq!((stream.width, stream.height), (2, 2));
-    assert_eq!(stream.picture.as_deref(), Some(&bmp[..]));
-    assert_eq!(stream.tag("comment"), Some("Cover (front)"));
-    assert_eq!(stream.tag("title"), Some(description.as_str()));
-  }
-}
-
-/// **What opusfile hands out of a picture other than its block states is
-/// reported by opusfile's name, apart from FFmpeg's**: libopus's stream
-/// with the review's table of an Opus track's pictures (REVIEW-6, 55) — a
-/// PNG of 1 by 1 of a padded value, the value with `xyz` after its
-/// padding, with `=garbage` after it, five bytes after the data, the value
-/// unpadded, a NUL and `xyz` after the padding, a JPEG of FFmpeg's of 16
-/// by 8 stated so, stated 0 by 0, stated 640 by 480, the PNG stated 0 by 0
-/// of a depth, a file's icon of the PNG, the PNG of `image/webp` — and
-/// controls opusfile reads as stated: the PNG of its depth, an icon of a
-/// PNG of 32 by 32, and a GIF and a JPEG of FFmpeg's made blocks of their
-/// own ([`Picture::from_image`]); and a value of whole groups and a
-/// character after them, which FFmpeg's reader reads and opusfile refuses
-/// for its length. And the review's (REVIEW-7, 62): the value of whole
-/// groups and `A===`, which FFmpeg's reader reads whole and opusfile
-/// refuses for its padding, and the JPEG of `image/` and of `IMAGE/`
-/// stated 640 by 480, whose image opusfile reads as of no MIME type —
-/// with the JPEG of `image/` stated as it is. opusfile
-/// (`opus_picture_tag_parse`) refuses what the review has it refuse, and
-/// hands out each other picture's width, height, depth and colours, of
-/// the image where it reads them. The report names opusfile's
-/// [`CommentLoss::Picture`] where it refuses a picture or reads other than
-/// the block, its [`CommentLoss::PictureDimensions`] where it hands out
-/// another size, and FFmpeg's: its [`CommentLoss::Picture`] of each
-/// picture libavformat drops — the three of a MIME type it does not know
-/// — and where libavformat, after `avformat_find_stream_info`, hands out
-/// another width or height — and of the PNG stated 0 by 0, which this
-/// build hands out so, and a build of a PNG decoder would not
-/// ([`oggoat::picture`]). Nothing else is reported.
+/// - libavformat, after `avformat_find_stream_info`, hands out each as an
+///   attached picture: the codec of its image, its bytes, its type by
+///   name, its description, and the width and height of its header;
+/// - opusfile hands out each one's type, MIME type, description, width,
+///   height, depth, colours and bytes;
+/// - libvorbisfile and libFLAC, which have no call for a picture of a
+///   comment, hand out the field: the same block, in base64.
 ///
-/// Before this law the writer reported none of the pictures opusfile
-/// refuses, nor any size a reader hands out; before REVIEW-7's rows a
-/// writer that did not have opusfile read `image/` as no MIME type, or
-/// that took three `=` after a character for padding opusfile reads,
-/// passed it.
+/// Before this law an extended WebP's dimensions were reported lost where
+/// every reader hands out the ones its block states (REVIEW-FINAL-3,
+/// 111); and a block of the caller's own, whose MIME type named another
+/// image than its bytes, was written with nothing said (110), which no
+/// caller can state now.
 #[test]
 #[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
-fn what_opusfile_hands_out_of_a_picture_is_reported_by_name() {
-  let law = "what_opusfile_hands_out_of_a_picture_is_reported_by_name";
+fn a_picture_is_handed_back_as_its_image_states() {
+  let law = "a_picture_is_handed_back_as_its_image_states";
   let Some(tools) = tools(law) else { return };
-  if !tools.encodes(law, &["libopus", "mjpeg", "gif"]) {
+  let encoders = [
+    "libopus",
+    "libvorbis",
+    "flac",
+    "mjpeg",
+    "gif",
+    "bmp",
+    "tiff",
+  ];
+  if !tools.encodes(law, &encoders) {
     return;
   }
-  let encoded = tools.encode(&[SOUND], &["-c:a", "libopus"]);
-  let path = encoded.dir.path().join("oggoat.ogg");
-  let jpeg = image(&tools, "mjpeg");
-  let gif = image(&tools, "gif");
-  // A global palette of 256 colours.
-  assert_eq!(gif[10] & 0x87, 0x87);
-  let icon = png(32, 32);
-  let png_block = |size| sized_block(3, b"image/png", b"cover", size, PNG_1X1);
-  let jpeg_block = |size| sized_block(3, b"image/jpeg", b"cover", size, &jpeg);
-  // A block whose base64 ends in `==`, as the review made it.
-  let mut description = b"cove".to_vec();
-  let padded = loop {
-    let block = sized_block(3, b"image/png", &description, [1, 1, 24, 0], PNG_1X1);
-    if block.len() % 3 == 1 {
-      break block;
-    }
-    description.push(b'.');
-  };
-  let text = base64(&padded);
-  assert!(text.ends_with("=="));
-  let whole = |block: Vec<u8>| {
-    let value = base64(&block);
-    (block, value)
-  };
-  let mut rows = vec![
-    whole(png_block([1, 1, 24, 0])),
-    (padded.clone(), format!("{text}xyz")),
-    (padded.clone(), format!("{text}=garbage")),
-    (
-      png_block([1, 1, 24, 0]),
-      base64(&[&png_block([1, 1, 24, 0])[..], b"trail"].concat()),
-    ),
-    (padded.clone(), text.trim_end_matches('=').to_owned()),
-    (padded.clone(), format!("{text}\0xyz")),
-    whole(jpeg_block([16, 8, 24, 0])),
-    whole(jpeg_block([0, 0, 0, 0])),
-    whole(jpeg_block([640, 480, 24, 0])),
-    whole(png_block([0, 0, 24, 0])),
-    whole(sized_block(
-      1,
-      b"image/png",
-      b"cover",
-      [1, 1, 24, 0],
-      PNG_1X1,
-    )),
-    whole(sized_block(
-      3,
-      b"image/webp",
-      b"cover",
-      [1, 1, 24, 0],
-      PNG_1X1,
-    )),
-    // The controls.
-    whole(png_block([1, 1, 16, 0])),
-    whole(sized_block(1, b"image/png", b"", [32, 32, 32, 0], &icon)),
-  ];
-  for data in [&gif, &jpeg] {
-    let picture = Picture::from_image(3, "made", data).expect("a picture");
-    let mut value = vec![0; picture.encoded_len()];
-    let value = picture.encode_into(&mut value).expect("a value").to_owned();
-    let size = [
-      picture.width(),
-      picture.height(),
-      picture.depth(),
-      picture.colours(),
-    ];
-    let block = sized_block(3, picture.mime().as_bytes(), b"made", size, data);
-    assert_eq!(value, base64(&block));
-    rows.push((block, value));
-  }
-  // A value of whole groups and a character after them: FFmpeg's reader
-  // makes no byte of the character, and opusfile refuses a length that is
-  // no multiple of four.
-  let mut description = b"cover".to_vec();
-  let grouped = loop {
-    let block = sized_block(3, b"image/png", &description, [1, 1, 16, 0], PNG_1X1);
-    if block.len().is_multiple_of(3) {
-      break block;
-    }
-    description.push(b'.');
-  };
-  let value = format!("{}A", base64(&grouped));
-  rows.push((grouped.clone(), value));
-  // And the character padded: opusfile refuses three `=`.
-  let value = format!("{}A===", base64(&grouped));
-  rows.push((grouped, value));
-  // A JPEG of `image/` or of `IMAGE/`: a MIME type FFmpeg's reader does
-  // not know, and opusfile reads as none, of the image's own size.
-  for (mime, size) in [
-    (&b"image/"[..], [640, 480, 24, 0]),
-    (b"IMAGE/", [640, 480, 24, 0]),
-    // The control: stated as it is.
-    (b"image/", [16, 8, 24, 0]),
-  ] {
-    rows.push(whole(sized_block(3, mime, b"cover", size, &jpeg)));
-  }
-  let fields: Vec<(&str, &str)> = rows
-    .iter()
-    .map(|(_, value)| (FIELD, value.as_str()))
-    .collect();
-  let comment = Comment::new().with_fields(&fields);
-  let (ours, report) = mux_reported(&encoded, comment, Options::default(), true);
-  let (ffmpeg, opusfile) = (Reader::Ffmpeg, Reader::Opusfile);
-  let refused = |reader| CommentLoss::Picture { reader };
-  let resized = |reader| CommentLoss::PictureDimensions { reader };
-  let told: [&[CommentLoss]; 21] = [
-    &[resized(opusfile)],
-    &[refused(opusfile)],
-    &[refused(opusfile)],
-    &[resized(opusfile)],
-    &[refused(opusfile)],
-    &[resized(opusfile)],
-    &[],
-    &[resized(ffmpeg), resized(opusfile)],
-    &[resized(ffmpeg), resized(opusfile)],
-    &[resized(ffmpeg), refused(opusfile)],
-    &[refused(opusfile)],
-    &[],
-    &[],
-    &[],
-    &[],
-    &[],
-    &[refused(opusfile)],
-    &[refused(opusfile)],
-    &[refused(ffmpeg), resized(opusfile)],
-    &[refused(ffmpeg), resized(opusfile)],
-    &[refused(ffmpeg)],
-  ];
-  let mut expected = vec![Uncarried::CommentNul { track: 0 }];
-  for (at, losses) in told.iter().enumerate() {
-    expected.extend(losses.iter().map(|&loss| Uncarried::CommentField {
-      track: 0,
-      at: CommentAt::Field(at),
-      loss,
-    }));
-  }
-  assert_eq!(report.uncarried(), expected);
-  let reported = |at: usize, loss: CommentLoss| told[at].contains(&loss);
-  std::fs::write(&path, &ours).expect("the file");
-  libraries_play(&tools, &path, &encoder_spans(&encoded), "pictures");
-  if let Some(read) = tools.opusfile_pictures(&path) {
-    let read = read.expect("opusfile opens the file");
-    let handed: Vec<Option<[u32; 4]>> = read
-      .iter()
-      .map(|picture| match picture {
-        OpusPicture::Refused(error) => {
-          assert_eq!(*error, -132);
-          None
-        }
-        OpusPicture::Read { size, .. } => Some(*size),
-      })
-      .collect();
-    let (png, jpeg) = (Some([1, 1, 16, 0]), Some([16, 8, 24, 0]));
-    assert_eq!(
-      handed,
-      [
-        png,
-        None,
-        None,
-        png,
-        None,
-        png,
-        jpeg,
-        jpeg,
-        jpeg,
-        None,
-        None,
-        Some([1, 1, 24, 0]),
-        png,
-        Some([32, 32, 32, 0]),
-        Some([16, 8, 24, 256]),
-        jpeg,
-        None,
-        None,
-        jpeg,
-        jpeg,
-        jpeg,
-      ]
-    );
-    // Each entry of opusfile's, as opusfile hands the picture out.
-    for (at, ((block, _), picture)) in rows.iter().zip(&read).enumerate() {
-      let stated = Stated::of(block);
-      match picture {
-        OpusPicture::Refused(_) => {
-          assert!(reported(at, refused(opusfile)), "{at}");
-          assert!(!reported(at, resized(opusfile)), "{at}");
-        }
-        OpusPicture::Read {
-          kind,
-          mime,
-          description,
-          size,
-          data,
-          ..
-        } => {
-          let whole = *kind == i64::from(stated.kind)
-            && *mime == stated.mime
-            && *description == stated.description
-            && *data == stated.data;
-          assert_eq!(reported(at, refused(opusfile)), !whole, "{at}");
-          assert_eq!(
-            reported(at, resized(opusfile)),
-            *size != stated.size,
-            "{at}"
-          );
-        }
-      }
-    }
-  }
-  if let Some(read) = tools.avformat(&path) {
-    assert_eq!(read.refused, None);
-    // A stream of each picture but those reported FFmpeg's reader drops.
-    let kept: Vec<usize> = (0..rows.len())
-      .filter(|&at| !reported(at, refused(ffmpeg)))
-      .collect();
-    assert_eq!(kept.len(), rows.len() - 3);
-    assert_eq!(read.streams.len(), 1 + kept.len());
-    let sizes: Vec<(i64, i64)> = read.streams[1..]
-      .iter()
-      .map(|stream| (stream.width, stream.height))
-      .collect();
-    let (png, jpeg) = ((1, 1), (16, 8));
-    assert_eq!(
-      sizes,
-      [
-        png,
-        png,
-        png,
-        png,
-        png,
-        png,
-        jpeg,
-        jpeg,
-        (16, 16),
-        (0, 0),
-        png,
-        png,
-        png,
-        (32, 32),
-        (16, 8),
-        jpeg,
-        png,
-        png,
-      ]
-    );
-    // Each entry of FFmpeg's, as libavformat hands the picture out.
-    for (&at, stream) in kept.iter().zip(&read.streams[1..]) {
-      let stated = Stated::of(&rows[at].0);
-      assert_eq!(stream.picture.as_deref(), Some(&stated.data[..]), "{at}");
-      assert_eq!(stream.tag("comment"), Some(type_name(stated.kind)), "{at}");
-      assert_eq!(
-        stream.tag("title").map(str::as_bytes),
-        (!stated.description.is_empty()).then_some(&stated.description[..]),
-        "{at}"
-      );
-      let block_size = (i64::from(stated.size[0]), i64::from(stated.size[1]));
-      if !reported(at, resized(ffmpeg)) {
-        assert_eq!((stream.width, stream.height), block_size, "{at}");
-      } else if (stream.width, stream.height) == block_size {
-        // Reported of what another build hands out otherwise.
-        assert_eq!(at, 9, "the PNG stated 0 by 0 alone");
-      }
-    }
-  }
-}
-
-/// **The width and the height a reader hands out of a picture are
-/// reported where they may be other than its block's, by the reader's
-/// name, and a block of its image's own size is not**: libopus's stream
-/// with the review's pictures (REVIEW-6, 56: `dims.py`, `dims2.py`) — a
-/// JPEG, a GIF, a BMP and a TIFF of FFmpeg's, of 16 by 8, each stated 16
-/// by 8, 0 by 0, 640 by 480, 0 by 8 and 1 by 1; a PNG of 1 by 1, twelve
-/// bytes of `image/jpeg` that are no image, and a byte of `image/gif`,
-/// each stated of ten sizes from 1 by 1 to 2³² − 1 each way; and the
-/// review's BMP whose header states 2147483520 by 1073741696, a size whose
-/// rows at 8 bytes a pixel overflow 64 bits to 0 (REVIEW-7, 62), stated so
-/// and 16 by 8, which this build's decoder refuses and libavformat hands
-/// out as 0 by 0. libavformat,
-/// after `avformat_find_stream_info`, hands out the block's size of each
-/// that is not reported. The report names FFmpeg's
-/// ([`CommentLoss::PictureDimensions`]) of every block that does not state
-/// its image's own size, as the image's header does: where this build
-/// hands out the block's all the same — of a GIF, of a PNG, which it has
-/// no decoder of, and of data that is no image, which it cannot tell the
-/// size of — the case is listed here; the twelve bytes stated 1 by 1,
-/// handed out 1 by 1, are one. opusfile's entries are as opusfile hands
-/// each picture out: its refusal ([`CommentLoss::Picture`]), and another
-/// width, height, depth or count of colours.
-///
-/// Before this law no size a reader hands out was reported, and the
-/// module said FFmpeg's reader kept the block's.
-#[test]
-#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
-fn the_size_a_reader_hands_out_of_a_picture_is_reported_where_it_is_not_the_blocks() {
-  let law = "the_size_a_reader_hands_out_of_a_picture_is_reported_where_it_is_not_the_blocks";
-  let Some(tools) = tools(law) else { return };
-  if !tools.encodes(law, &["libopus", "mjpeg", "gif", "bmp", "tiff"]) {
-    return;
-  }
-  let encoded = tools.encode(&[SOUND], &["-c:a", "libopus"]);
-  let path = encoded.dir.path().join("oggoat.ogg");
-  let few: &[(u32, u32)] = &[(16, 8), (0, 0), (640, 480), (0, 8), (1, 1)];
-  let many: &[(u32, u32)] = &[
-    (1, 1),
-    (0, 0),
-    (640, 480),
-    (0, 1),
-    (1, 0),
-    (46_340, 46_340),
-    (16_384, 16_384),
-    (i32::MAX as u32, 1),
-    (1 << 31, 1),
-    (u32::MAX, u32::MAX),
-  ];
-  let huge = (2_147_483_520, 1_073_741_696);
-  let too_large: &[(u32, u32)] = &[huge, (16, 8)];
-  // A header of 54 bytes, 24 bits a pixel, and 64 bytes of pixels.
-  let large_bmp = [
-    &b"BM"[..],
-    &(54_u32 + 64).to_le_bytes(),
-    &[0; 4],
-    &54_u32.to_le_bytes(),
-    &40_u32.to_le_bytes(),
-    &u32::to_le_bytes(huge.0),
-    &u32::to_le_bytes(huge.1),
-    &1_u16.to_le_bytes(),
-    &24_u16.to_le_bytes(),
-    &[0; 24],
-    &[0; 64],
-  ]
-  .concat();
-  let images = [
-    (
-      "a JPEG",
-      "image/jpeg",
-      image(&tools, "mjpeg"),
-      Some((16, 8)),
-      few,
-    ),
-    (
-      "a GIF",
-      "image/gif",
-      image(&tools, "gif"),
-      Some((16, 8)),
-      few,
-    ),
-    (
-      "a BMP",
-      "image/bmp",
-      image(&tools, "bmp"),
-      Some((16, 8)),
-      few,
-    ),
-    (
-      "a TIFF",
-      "image/tiff",
-      image(&tools, "tiff"),
-      Some((16, 8)),
-      few,
-    ),
-    ("a PNG", "image/png", PNG_1X1.to_vec(), Some((1, 1)), many),
-    (
-      "twelve bytes",
-      "image/jpeg",
-      b"\xFF\xD8\xFF\xE0jpegdata".to_vec(),
-      None,
-      many,
-    ),
-    ("a byte", "image/gif", b"x".to_vec(), None, many),
-    ("a BMP too large", "image/bmp", large_bmp, None, too_large),
-  ];
-  // Reported, and handed out as stated by this build: a GIF's size is the
-  // block's where it takes it, a PNG's in a build of no PNG decoder, and
-  // data that is no image has none of its own.
-  let as_stated: [(&str, &[(u32, u32)]); 4] = [
-    ("a GIF", &[(640, 480), (1, 1)]),
-    (
-      "a PNG",
-      &[
-        (0, 0),
-        (640, 480),
-        (0, 1),
-        (1, 0),
-        (46_340, 46_340),
-        (16_384, 16_384),
-        (i32::MAX as u32, 1),
-      ],
-    ),
-    ("twelve bytes", &[(1, 1), (0, 0), (640, 480)]),
-    ("a byte", &[(1, 1), (0, 0), (640, 480)]),
-  ];
-  for (name, mime, data, own, sizes) in &images {
-    let values: Vec<String> = sizes
-      .iter()
-      .map(|&size| base64(&picture_block(3, mime, "", size, data)))
-      .collect();
-    let fields: Vec<(&str, &str)> = values.iter().map(|value| (FIELD, value.as_str())).collect();
-    let comment = Comment::new().with_fields(&fields);
-    let (ours, report) = mux_reported(&encoded, comment, Options::default(), true);
-    let of = |reader: Reader| -> Vec<(usize, CommentLoss)> {
-      report
-        .uncarried()
-        .iter()
-        .filter_map(|entry| match *entry {
-          Uncarried::CommentField {
-            track: 0,
-            at: CommentAt::Field(at),
-            loss:
-              loss @ (CommentLoss::Picture { reader: by }
-              | CommentLoss::PictureDimensions { reader: by }),
-          } if by == reader => Some((at, loss)),
-          _ => None,
-        })
-        .collect()
-    };
-    let ffmpeg: Vec<(usize, CommentLoss)> = (0..sizes.len())
-      .filter(|&at| Some(sizes[at]) != *own)
-      .map(|at| {
-        let loss = CommentLoss::PictureDimensions {
-          reader: Reader::Ffmpeg,
-        };
-        (at, loss)
-      })
-      .collect();
-    assert_eq!(of(Reader::Ffmpeg), ffmpeg, "{name}");
-    assert_eq!(
-      report.uncarried().len(),
-      ffmpeg.len() + of(Reader::Opusfile).len(),
-      "{name}"
-    );
-    std::fs::write(&path, &ours).expect("the file");
-    libraries_play(&tools, &path, &encoder_spans(&encoded), name);
-    if let Some(read) = tools.opusfile_pictures(&path) {
-      let read = read.expect("opusfile opens the file");
-      let mut opusfile = Vec::new();
-      for (at, (&(width, height), picture)) in sizes.iter().zip(&read).enumerate() {
-        match picture {
-          OpusPicture::Refused(_) => opusfile.push((
-            at,
-            CommentLoss::Picture {
-              reader: Reader::Opusfile,
-            },
-          )),
-          OpusPicture::Read {
-            kind,
-            mime: read_mime,
-            description,
-            size,
-            data: read_data,
-            ..
-          } => {
-            assert_eq!(
-              (*kind, &read_mime[..], &description[..], read_data),
-              (3, mime.as_bytes(), &b""[..], data),
-              "{name}"
-            );
-            if *size != [width, height, 24, 0] {
-              opusfile.push((
-                at,
-                CommentLoss::PictureDimensions {
-                  reader: Reader::Opusfile,
-                },
-              ));
-            }
-          }
-        }
-      }
-      assert_eq!(of(Reader::Opusfile), opusfile, "{name}");
-    }
-    if let Some(read) = tools.avformat(&path) {
-      assert_eq!(read.refused, None, "{name}");
-      assert_eq!(read.streams.len(), 1 + sizes.len(), "{name}");
-      let mut kept = Vec::new();
-      for (&size, stream) in sizes.iter().zip(&read.streams[1..]) {
-        assert_eq!(stream.picture.as_deref(), Some(&data[..]), "{name}");
-        let stated = (i64::from(size.0), i64::from(size.1));
-        if Some(size) == *own {
-          assert_eq!((stream.width, stream.height), stated, "{name} {size:?}");
-        } else if (stream.width, stream.height) == stated {
-          kept.push(size);
-        }
-      }
-      let listed = as_stated
-        .iter()
-        .find(|(listed, _)| listed == name)
-        .map_or(&[][..], |(_, sizes)| sizes);
-      assert_eq!(kept, listed, "{name}");
-    }
-  }
-}
-
-/// **A picture made of an image's bytes reads in every reader as its
-/// block states, and nothing of it is reported**: a JPEG, a GIF, a BMP and
-/// a TIFF of FFmpeg's, of 16 by 8, a PNG of 1 by 1 and an icon of a PNG
-/// of 32 by 32, each made a block of its own size, depth and colours
-/// ([`Picture::from_image`]) — what a caller of nothing but the image's
-/// bytes writes — on libopus's stream. The report is empty. libavformat,
-/// after `avformat_find_stream_info`, hands out each picture's data,
-/// type, description, width and height as the block states them;
-/// opusfile, each one's type, MIME type, description, width, height,
-/// depth, colours and data.
-#[test]
-#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
-fn a_picture_made_of_an_images_bytes_reads_as_its_block_states() {
-  let law = "a_picture_made_of_an_images_bytes_reads_as_its_block_states";
-  let Some(tools) = tools(law) else { return };
-  if !tools.encodes(law, &["libopus", "mjpeg", "gif", "bmp", "tiff"]) {
-    return;
-  }
-  let encoded = tools.encode(&[SOUND], &["-c:a", "libopus"]);
-  let path = encoded.dir.path().join("oggoat.ogg");
-  let images = [
+  let [webp, extended] = webps();
+  // The picture type and the name FFmpeg's reader gives it
+  // (`ff_id3v2_picture_types`), the description, the image, its MIME type
+  // and FFmpeg's codec, and its width, height, depth and colours.
+  type Case<'a> = (u32, &'a str, &'a str, Vec<u8>, [&'a str; 2], [u32; 4]);
+  let pictures: [Case<'_>; 8] = [
     (
       3,
-      "the cover",
+      "Cover (front)",
+      "the cover — 鳥",
       image(&tools, "mjpeg"),
-      "image/jpeg",
+      ["image/jpeg", "mjpeg"],
       [16, 8, 24, 0],
     ),
     (
       4,
-      "the back",
+      "Cover (back)",
+      "",
       image(&tools, "gif"),
-      "image/gif",
+      ["image/gif", "gif"],
       [16, 8, 24, 256],
     ),
-    (0, "", image(&tools, "bmp"), "image/bmp", [16, 8, 24, 0]),
     (
-      18,
-      "a drawing",
-      image(&tools, "tiff"),
-      "image/tiff",
+      0,
+      "Other",
+      "a bitmap",
+      image(&tools, "bmp"),
+      ["image/bmp", "bmp"],
       [16, 8, 24, 0],
     ),
-    (3, "", PNG_1X1.to_vec(), "image/png", [1, 1, 16, 0]),
-    (1, "an icon", png(32, 32), "image/png", [32, 32, 32, 0]),
+    (
+      18,
+      "Illustration",
+      "a drawing",
+      image(&tools, "tiff"),
+      ["image/tiff", "tiff"],
+      [16, 8, 24, 0],
+    ),
+    (
+      1,
+      "32x32 pixels 'file icon'",
+      "an icon",
+      png(32, 32),
+      ["image/png", "png"],
+      [32, 32, 32, 0],
+    ),
+    (
+      3,
+      "Cover (front)",
+      "",
+      png(300, 200),
+      ["image/png", "png"],
+      [300, 200, 32, 0],
+    ),
+    (
+      20,
+      "Publisher/Studio logotype",
+      "a logo",
+      webp,
+      ["image/webp", "webp"],
+      [16, 8, 24, 0],
+    ),
+    (
+      3,
+      "Cover (front)",
+      "with metadata",
+      extended,
+      ["image/webp", "webp"],
+      [16, 8, 24, 0],
+    ),
   ];
-  let pictures: Vec<Picture<'_>> = images
+  let made: Vec<Picture<'_>> = pictures
     .iter()
-    .map(|(kind, description, data, _, _)| {
+    .map(|(kind, _, description, data, _, _)| {
       Picture::from_image(*kind, description, data).expect("a picture")
     })
     .collect();
-  for (picture, (_, _, _, mime, size)) in pictures.iter().zip(&images) {
-    assert_eq!(picture.mime(), *mime);
-    let made = [
-      picture.width(),
-      picture.height(),
-      picture.depth(),
-      picture.colours(),
-    ];
-    assert_eq!(made, *size, "{mime}");
-  }
-  let values: Vec<String> = pictures
+  let blocks: Vec<Vec<u8>> = pictures
     .iter()
-    .map(|picture| {
-      let mut value = vec![0; picture.encoded_len()];
-      picture.encode_into(&mut value).expect("a value").to_owned()
+    .map(|(kind, _, description, data, [mime, _], size)| {
+      let block = sized_block(*kind, mime.as_bytes(), description.as_bytes(), *size, data);
+      format!("METADATA_BLOCK_PICTURE={}", base64(&block)).into_bytes()
     })
     .collect();
-  let fields: Vec<(&str, &str)> = values.iter().map(|value| (FIELD, value.as_str())).collect();
-  let comment = Comment::new().with_fields(&fields);
-  let (ours, report) = mux_reported(&encoded, comment, Options::default(), true);
-  assert_eq!(report.uncarried(), []);
-  std::fs::write(&path, &ours).expect("the file");
-  libraries_play(&tools, &path, &encoder_spans(&encoded), "pictures made");
-  if let Some(read) = tools.avformat(&path) {
-    let AvRead {
-      refused, streams, ..
-    } = read;
-    assert_eq!(refused, None);
-    assert_eq!(streams.len(), 1 + images.len());
-    for ((kind, description, data, mime, [width, height, ..]), stream) in
-      images.iter().zip(&streams[1..])
-    {
-      assert_eq!(stream.picture.as_deref(), Some(&data[..]), "{mime}");
-      assert_eq!(stream.tag("comment"), Some(type_name(*kind)), "{mime}");
-      assert_eq!(
-        stream.tag("title"),
-        (!description.is_empty()).then_some(*description)
-      );
-      assert_eq!(
-        (stream.width, stream.height),
-        (i64::from(*width), i64::from(*height)),
-        "{mime}"
-      );
+  let fields = [("TITLE", "t")];
+  let comment = Comment::new().with_fields(&fields).with_pictures(&made);
+  for (input, encoder) in [
+    (SOUND, "libopus"),
+    (SOUND_44K, "libvorbis"),
+    (SOUND_44K, "flac"),
+  ] {
+    let encoded = tools.encode(&[input], &["-c:a", encoder]);
+    let path = encoded.dir.path().join("oggoat.ogg");
+    let (ours, report) = mux_reported(&encoded, comment, Options::default(), true);
+    assert_eq!(field_losses(&report, 0), [], "{encoder}");
+    std::fs::write(&path, &ours).expect("the file");
+    libraries_play(&tools, &path, &encoder_spans(&encoded), "pictures");
+    if let Some(read) = tools.avformat(&path) {
+      assert_eq!(read.refused, None, "{encoder}");
+      assert_eq!(read.streams.len(), 1 + pictures.len(), "{encoder}");
+      for ((_, kind, description, data, [mime, codec], [width, height, ..]), stream) in
+        pictures.iter().zip(&read.streams[1..])
+      {
+        assert_eq!(stream.codec, *codec);
+        assert_eq!(stream.picture.as_deref(), Some(&data[..]), "{mime}");
+        assert_eq!(stream.tag("comment"), Some(*kind), "{mime}");
+        assert_eq!(
+          stream.tag("title"),
+          (!description.is_empty()).then_some(*description)
+        );
+        assert_eq!(
+          (stream.width, stream.height),
+          (i64::from(*width), i64::from(*height)),
+          "{mime}"
+        );
+      }
     }
-  }
-  if let Some(read) = tools.opusfile_pictures(&path) {
-    let read = read.expect("opusfile opens the file");
-    assert_eq!(read.len(), images.len());
-    for ((kind, description, data, mime, size), picture) in images.iter().zip(&read) {
-      let OpusPicture::Read {
-        kind: read_kind,
-        mime: read_mime,
-        description: read_description,
-        size: read_size,
-        data: read_data,
-        ..
-      } = picture
-      else {
-        panic!("{mime}: {picture:?}");
-      };
-      assert_eq!(*read_kind, i64::from(*kind));
-      assert_eq!(read_mime, mime.as_bytes());
-      assert_eq!(read_description, description.as_bytes());
-      assert_eq!(read_size, size, "{mime}");
-      assert_eq!(read_data, data, "{mime}");
+    let title = b"TITLE=t".to_vec();
+    let library = match encoder {
+      "libopus" => {
+        if let Some(read) = tools.opusfile_comment(&path) {
+          let read = read.expect("opusfile opens the file");
+          assert_eq!(read.fields, [title]);
+          assert_eq!(read.pictures.len(), pictures.len());
+          for ((kind, _, description, data, [mime, _], size), picture) in
+            pictures.iter().zip(&read.pictures)
+          {
+            let OpusPicture::Read {
+              kind: read_kind,
+              mime: read_mime,
+              description: read_description,
+              size: read_size,
+              data: read_data,
+              ..
+            } = picture
+            else {
+              panic!("{mime}: {picture:?}");
+            };
+            assert_eq!(*read_kind, i64::from(*kind));
+            assert_eq!(read_mime, mime.as_bytes());
+            assert_eq!(read_description, description.as_bytes());
+            assert_eq!(read_size, size, "{mime}");
+            assert_eq!(read_data, data, "{mime}");
+          }
+        }
+        continue;
+      }
+      "libvorbis" => tools.vorbisfile_comment(&path),
+      _ => tools.flac_comment(&path, serial(0)),
+    };
+    if let Some(read) = library {
+      let read = read.expect("the library opens the file");
+      assert_eq!(read.fields[0], title);
+      assert!(read.fields[1..] == blocks, "{encoder}");
     }
-  }
-}
-
-/// **A name FFmpeg's reader renames is reported where it meets another,
-/// and a chapter's name of eleven bytes is a field**: libopus's stream
-/// with each of the five names the reader renames
-/// (`ff_vorbiscomment_metadata_conv`) beside a field of the name it
-/// renames it to — `ALBUMARTIST` and `album_artist`, `TRACKNUMBER` and
-/// `track`, `DISCNUMBER` and `disc`, `DISCSUBTITLE` and `disc_subtitle`,
-/// `DESCRIPTION` and `comment` — each pair reported merged, both ways
-/// ([`CommentLoss::Merged`]); and `CHAPTER0010`, of eleven bytes, beside
-/// the stream's chapter 1 at zero: `ogm_chapter` takes a name of ten
-/// bytes at most for a start, and one that ends in `NAME` for a title, so
-/// it is a field, taken, and nothing is reported of it. libavformat hands
-/// an application each pair's values under the one name, the field under
-/// its own, and chapter 1 at zero. The control, each renamed name alone,
-/// is not reported: libavformat hands its value whole, under the name it
-/// gives it.
-///
-/// Before this law a writer that missed `DISCSUBTITLE`'s pair, and one
-/// that took `CHAPTER0010` for chapter 1's start, passed every law.
-#[test]
-#[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
-fn a_name_ffmpeg_renames_is_reported_where_it_meets_another() {
-  let law = "a_name_ffmpeg_renames_is_reported_where_it_meets_another";
-  let Some(tools) = tools(law) else { return };
-  if !tools.encodes(law, &["libopus"]) {
-    return;
-  }
-  let encoded = tools.encode(&[SOUND], &["-c:a", "libopus"]);
-  let path = encoded.dir.path().join("oggoat.ogg");
-  let renamed = [
-    ("ALBUMARTIST", "album_artist"),
-    ("TRACKNUMBER", "track"),
-    ("DISCNUMBER", "disc"),
-    ("DISCSUBTITLE", "disc_subtitle"),
-    ("DESCRIPTION", "comment"),
-  ];
-  let values: Vec<[String; 2]> = (0..renamed.len())
-    .map(|nth| [format!("native {nth}"), format!("generic {nth}")])
-    .collect();
-  let mut fields: Vec<(&str, &str)> = renamed
-    .iter()
-    .zip(&values)
-    .flat_map(|(&(native, generic), [one, other])| {
-      [(native, one.as_str()), (generic, other.as_str())]
-    })
-    .collect();
-  fields.push(("CHAPTER0010", "00:00:05.000"));
-  let chapters = [Chapter::new(1, 0)];
-  let comment = Comment::new().with_fields(&fields).with_chapters(&chapters);
-  let (ours, report) = mux_reported(&encoded, comment, Options::default(), true);
-  let merged = |at, with| Uncarried::CommentField {
-    track: 0,
-    at: CommentAt::Field(at),
-    loss: CommentLoss::Merged { with },
-  };
-  let told: Vec<Uncarried> = (0..renamed.len())
-    .flat_map(|nth| [merged(2 * nth, 2 * nth + 1), merged(2 * nth + 1, 2 * nth)])
-    .collect();
-  assert_eq!(report.uncarried(), told);
-  std::fs::write(&path, &ours).expect("the file");
-  libraries_play(&tools, &path, &encoder_spans(&encoded), "renamed");
-  let owned = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
-    pairs
-      .iter()
-      .map(|&(name, value)| (name.to_owned(), value.to_owned()))
-      .collect()
-  };
-  if let Some(read) = tools.avformat(&path) {
-    assert_eq!(read.refused, None);
-    let mut handed: Vec<(&str, &str)> = renamed
-      .iter()
-      .zip(&values)
-      .flat_map(|(&(_, generic), [one, other])| {
-        [(generic, one.as_str()), (generic, other.as_str())]
-      })
-      .collect();
-    handed.push(("CHAPTER0010", "00:00:05.000"));
-    assert_eq!(read.streams[0].tags, owned(&handed));
-    assert_eq!(read.chapters_ms(), [(1, 0, None)]);
-  }
-
-  // Each alone: kept, under the reader's name.
-  let alone: Vec<(&str, &str)> = renamed
-    .iter()
-    .zip(&values)
-    .map(|(&(native, _), [one, _])| (native, one.as_str()))
-    .collect();
-  let comment = Comment::new().with_fields(&alone);
-  let (ours, report) = mux_reported(&encoded, comment, Options::default(), true);
-  assert_eq!(report.uncarried(), []);
-  std::fs::write(&path, &ours).expect("the file");
-  if let Some(read) = tools.avformat(&path) {
-    let handed: Vec<(&str, &str)> = renamed
-      .iter()
-      .zip(&values)
-      .map(|(&(_, generic), [one, _])| (generic, one.as_str()))
-      .collect();
-    assert_eq!(read.streams[0].tags, owned(&handed));
   }
 }
 
@@ -4963,7 +4172,7 @@ fn write_at(
       .write(0, offered)
       .unwrap_or_else(|error| panic!("{name}: the packet at {pts}: {error}"));
   }
-  let (bytes, report) = writer.finish_into_sink().expect("an end");
+  let (bytes, report) = writer.finish().expect("an end");
   let path = encoded.dir.path().join(name);
   std::fs::write(&path, bytes).expect("the file");
   (path, report)
@@ -5636,7 +4845,7 @@ fn write_bridged(
     written.push((packet.data.clone(), at));
     at += 1;
   }
-  let (bytes, _) = writer.finish_into_sink().expect("an end");
+  let (bytes, _) = writer.finish().expect("an end");
   let path = encoded.dir.path().join(name);
   std::fs::write(&path, bytes).expect("the file");
   Bridged {
@@ -5888,7 +5097,7 @@ fn a_frame_too_long_after_a_gap_is_taken_after_a_frame_at_the_tick_named() {
   writer
     .write(0, Packet::new(long, 10, 1))
     .expect("the frame, in step");
-  let (bytes, report) = writer.finish_into_sink().expect("an end");
+  let (bytes, report) = writer.finish().expect("an end");
   assert_eq!(report.uncarried().len(), 1, "{report:?}");
   assert!(
     matches!(report.uncarried()[0], Uncarried::EncoderComment { .. }),
@@ -6106,7 +5315,7 @@ fn video_with_sound_in_time_order_is_read_at_the_times_offered() {
             writer.end_track(track).expect("an end");
           }
         }
-        let (bytes, report) = writer.finish_into_sink().expect("an end");
+        let (bytes, report) = writer.finish().expect("an end");
         // The video, ended by the file's end, has its last pages leave
         // late, and they are reported; the sound ends last.
         let late = report

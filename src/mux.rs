@@ -105,12 +105,15 @@
 //! When the track ends, the page is restated, of the same 79 bytes: the
 //! block as handed over where the track holds exactly the samples it
 //! states, its MD5 with it; and otherwise the samples written and no
-//! MD5, which is of samples the stream does not hold, reported by name
-//! where the block stated one ([`Uncarried::FlacMd5Dropped`]). Once the
-//! muxer has finished, [`Muxer::patches`] hands out each restated page
-//! and where it goes, counted from the muxer's first byte, for the caller
-//! to write over the page written — the page layout and its checksum
-//! stay this crate's. [`crate::io::Writer::open_seekable`] writes them.
+//! MD5, which is of samples the stream does not hold — reported by name
+//! where the block stated either ([`Uncarried::FlacRestated`]). A stream
+//! past the 36 bits the block counts samples in states no total, and is
+//! reported ([`Uncarried::FlacTotalUnstated`]): a recording does not end
+//! there. Once the muxer has finished, [`Muxer::patches`] hands out each
+//! restated page and where it goes, counted from the muxer's first byte,
+//! for the caller to write over the page written — the page layout and
+//! its checksum stay this crate's. [`crate::io::Writer::open_seekable`]
+//! writes them.
 //!
 //! # Refusals
 //!
@@ -139,15 +142,11 @@
 //!   a caller can read it, to carry over what it wants of it
 //!   ([`vorbis::Headers::encoder_comment`],
 //!   [`theora::Headers::encoder_comment`]).
-//! - **A comment's value past a NUL, to FFmpeg's reader**
-//!   ([`Uncarried::CommentNul`]). The value is written whole; FFmpeg's
-//!   reader reads it up to the NUL.
-//! - **A comment's field FFmpeg's reader does not keep as written**
-//!   ([`Uncarried::CommentField`]): an empty value, a name another
-//!   field's to it, a value of a `;`, a picture it does not read as its
-//!   block states (see [`crate::comment`], on what the reader keeps of a
-//!   field) — and a picture opusfile does not, of the Opus track it opens
-//!   ([`crate::picture`]). The field is written whole.
+//! - **A comment's field FFmpeg's reader hands back otherwise**
+//!   ([`Uncarried::CommentField`]): an empty value, one of a NUL or of a
+//!   `;`, a name it changes, or one another field's to it (see
+//!   [`crate::comment`], on what the reader keeps of a field). The field
+//!   is written whole.
 //! - **FLAC metadata blocks past STREAMINFO**
 //!   ([`Uncarried::FlacBlocks`]). A seek table, a picture or an
 //!   application block in the extradata is not written: the stream's
@@ -155,18 +154,19 @@
 //! - **A FLAC MD5 beside no total** ([`Uncarried::FlacMd5WithoutTotal`]):
 //!   a STREAMINFO block that states the MD5 of samples it does not count,
 //!   which libFLAC checks against the samples it decodes.
-//! - **A FLAC MD5 of other samples than written**, over a sink that seeks
-//!   ([`Uncarried::FlacMd5Dropped`]): see [a FLAC stream's
+//! - **The samples and the MD5 a FLAC block states, where the stream ends
+//!   of others**, over a sink that seeks ([`Uncarried::FlacRestated`]), and
+//!   **the samples of one of more than the block counts**
+//!   ([`Uncarried::FlacTotalUnstated`]): see [a FLAC stream's
 //!   length](self#a-flac-streams-length-over-a-sink-that-seeks).
 //! - **A track a library reader never opens**
 //!   ([`Uncarried::NotFirstOfCodec`]): opusfile and libvorbisfile open the
 //!   file's first stream of their codec alone. libFLAC opens a stream
 //!   by its serial number, and FFmpeg's reader every stream.
-//! - **The times an invisible VP8 frame states**
-//!   ([`Uncarried::InvisibleFrameTimes`]). Such a frame is counted with
-//!   the frame shown after it, whatever it states ([`vp8`]) — and a track
-//!   that ends on a run of them, from its second, ends where that frame
-//!   would.
+//! - **The times an invisible VP8 frame states**, where they are other
+//!   than the ones it is read at ([`Uncarried::InvisibleFrameTimes`]).
+//!   Such a frame is counted with the frame shown after it, whatever it
+//!   states ([`vp8`]).
 //! - **A video frame's duration other than a tick**
 //!   ([`Uncarried::FrameDurations`]). A frame is counted where it is
 //!   presented, and shown until the next one; no page states how long the
@@ -190,15 +190,20 @@
 //!
 //! A chapter is its number, its start and its title, and each is written
 //! ([`crate::comment`]): there is no fourth thing to drop. FFmpeg's reader
-//! keeps one chapter of a number for the whole file, so two tracks'
-//! comments that define one otherwise are refused by name
+//! keeps one chapter of a number for the whole file, so two tracks whose
+//! chapters of one number are not the same are refused by name
 //! ([`MuxOpenError::ChapterConflict`]).
+//!
+//! And FFmpeg's reader makes a stream of each track and of each picture,
+//! and no more than a thousand of them unless its caller asks for more
+//! (`avformat_new_stream`, `AVFormatContext.max_streams`): a table of more
+//! is refused by name ([`MuxOpenError::TooManyStreams`]).
 
 use core::{fmt, time::Duration};
 use std::{collections::TryReserveError, vec::Vec};
 
 use crate::{
-  comment::{self, Comment, CommentAt, CommentLoss, CommentRefusal},
+  comment::{CHAPTERS_MAX, Comment, CommentAt, CommentLoss, CommentRefusal},
   crc,
   mapping::{
     EndRefusal, HeaderRefusal, Instant, Packet, PacketRefusal, Placed, TickRate, flac, opus,
@@ -209,6 +214,11 @@ use crate::{
     PageRefusal, Placement, Serial,
   },
 };
+
+/// The most streams FFmpeg's reader makes of a file unless its caller
+/// asks for more: `AVFormatContext.max_streams`
+/// (`libavformat/options_table.h` in FFmpeg 9.0.1).
+const READER_STREAMS_MAX: usize = 1000;
 
 /// The most header packets a mapping opens a stream with.
 const HEADERS_MAX: usize = 3;
@@ -293,66 +303,26 @@ impl Codec<'_> {
     )
   }
 
-  /// What of the track's headers no page will hold, or holds otherwise
-  /// than handed over, and how many entries of the report its packets
-  /// and its end may add.
-  fn uncarried(&self, track: usize) -> ([Option<Uncarried>; 2], usize) {
-    let comment = |comment: Option<&[u8]>| {
-      comment.map(|comment| Uncarried::EncoderComment {
-        track,
-        bytes: comment.len(),
-      })
-    };
+  /// How many entries of the report the track's packets and its end may
+  /// add, over `sink`.
+  const fn later(&self, sink: Sink) -> usize {
     match self {
       // A track that ends with no packet, or one whose pages leave late:
       // only a track with a packet has a time to be late by; and a last
       // packet cut to no sample.
-      Self::Opus(head) => (
-        [
-          (!head.opusfile_opens()).then_some(Uncarried::OpusFamily {
-            track,
-            family: head.mapping_family(),
-          }),
-          None,
-        ],
-        2,
-      ),
+      Self::Opus(_) => 2,
       // And a track of one packet, which has one, and a first packet
       // FFmpeg's reader reads otherwise.
-      Self::Vorbis(headers) => ([comment(headers.encoder_comment()), None], 4),
+      Self::Vorbis(_) => 4,
       // And the frames' durations.
-      Self::Theora(headers) => (
-        [
-          comment(headers.encoder_comment()),
-          headers
-            .reduces_frame_rate()
-            .then_some(Uncarried::TheoraFrameRateReduced { track }),
-        ],
-        2,
-      ),
-      Self::Flac(info) => (
-        [
-          (info.unwritten_bytes() > 0).then_some(Uncarried::FlacBlocks {
-            track,
-            bytes: info.unwritten_bytes(),
-          }),
-          (info.total_samples() == 0 && info.md5() != [0; 16])
-            .then_some(Uncarried::FlacMd5WithoutTotal { track }),
-        ],
-        1,
-      ),
-      // And an invisible frame's times, and the frames' durations.
-      Self::Vp8(_) => ([None, None], 3),
-    }
-  }
-
-  /// The library reader that opens the file's first stream of this codec
-  /// alone ([`Reader`]): opusfile of Opus, libvorbisfile of Vorbis.
-  const fn first_alone(&self) -> Option<Reader> {
-    match self {
-      Self::Opus(_) => Some(Reader::Opusfile),
-      Self::Vorbis(_) => Some(Reader::Vorbisfile),
-      Self::Theora(_) | Self::Flac(_) | Self::Vp8(_) => None,
+      Self::Theora(_) => 2,
+      // And an invisible frame's times.
+      Self::Vp8(_) => 3,
+      // And its block restated, and its samples past what that counts.
+      Self::Flac(_) => match sink {
+        Sink::Unseekable => 1,
+        Sink::Seekable => 3,
+      },
     }
   }
 
@@ -612,28 +582,30 @@ pub enum MuxOpenError {
     /// What the comment was refused for.
     refusal: CommentRefusal,
   },
-  /// Two definitions of one chapter, in the comments of the table, of
-  /// which FFmpeg's reader keeps one: it reads every stream's comment,
-  /// in the order of their header pages, into one table of chapters for
-  /// the file, one of each number, and ends with what one states and not
-  /// the other — another start, or another title (see
-  /// [`crate::comment`], on chapters). The two are of one track where a
-  /// comment read before it makes a field of it a chapter's. A
-  /// definition the same as the other's is no conflict.
-  #[error(
-    "chapter {number}: track {track}'s {at} defines it otherwise than track {kept_track}'s {kept}, which FFmpeg's reader keeps"
-  )]
+  /// Two tracks' comments state one chapter otherwise — another start, or
+  /// another title. FFmpeg's reader reads every stream's comment into one
+  /// table of chapters for the file, one of each number, and keeps of the
+  /// two what neither track states (see [`crate::comment`], on chapters).
+  /// The same chapter in several tracks' comments is one chapter to it.
+  #[error("chapter {number}: track {track} states it otherwise than track {first}")]
   ChapterConflict {
-    /// The chapter's number, as FFmpeg's reader reads it: -99 to 999.
-    number: i16,
-    /// The track of the definition the reader does not keep.
+    /// The chapter's number.
+    number: u16,
+    /// The track whose comment the reader reads first.
+    first: usize,
+    /// The other.
     track: usize,
-    /// Its place in the track's comment.
-    at: CommentAt,
-    /// The track of the definition the reader keeps.
-    kept_track: usize,
-    /// Its place in that track's comment.
-    kept: CommentAt,
+  },
+  /// The tracks and their pictures are more streams than FFmpeg's reader
+  /// makes of a file: one of each, a thousand at most unless its caller
+  /// asks for more (`AVFormatContext.max_streams`). It opens no file of
+  /// more tracks, and drops a picture past them.
+  #[error("{streams} tracks and pictures, of which FFmpeg's reader reads {most}")]
+  TooManyStreams {
+    /// The tracks and the pictures of their comments.
+    streams: usize,
+    /// The most it reads.
+    most: usize,
   },
   /// A track's headers are not ones its mapping can write.
   #[error("track {track}'s headers: {refusal}")]
@@ -757,25 +729,42 @@ pub enum Uncarried {
     /// The track.
     track: usize,
   },
-  /// A FLAC track's MD5, over a sink that seeks ([`Sink::Seekable`]),
-  /// where the track ended of other samples than its STREAMINFO block
-  /// states — fewer or more, or the block stated none: the MD5 handed
-  /// over is not of the samples written, and this crate cannot count
-  /// theirs, which would mean decoding the frames. The first page is
-  /// restated to the samples written and no MD5, which states that it is
-  /// not known ([`flac::StreamInfo::with_total_samples`]), and no reader
-  /// checks the samples against one. Reported when the track ends, of a
-  /// block that stated an MD5.
-  FlacMd5Dropped {
+  /// What a FLAC track's STREAMINFO block states of the samples — their
+  /// number, or their MD5 — over a sink that seeks ([`Sink::Seekable`]),
+  /// where the track ended of others. The first page is restated to the
+  /// samples written and no MD5, which states that it is not known
+  /// ([`flac::StreamInfo::with_total_samples`]): the MD5 handed over is
+  /// not of them, and this crate cannot count theirs, which would mean
+  /// decoding the frames. Reported when the track ends, of a block that
+  /// stated either.
+  FlacRestated {
     /// The track.
     track: usize,
+    /// The samples the block handed over states: zero, where it states
+    /// an MD5 alone.
+    stated: u64,
+    /// The samples written.
+    written: u64,
   },
-  /// The times a VP8 track's invisible frames state: such a frame is
-  /// counted with the frame shown after it, and its own presentation time
-  /// and duration are not read ([`vp8`]). A track that ends on a run's
-  /// second invisible frame or later is read to end where the frame shown
-  /// after the run would, a tick past its last frame shown. Reported once
-  /// a track, at the first such frame written.
+  /// The samples of a FLAC track, over a sink that seeks, that holds more
+  /// than the 36 bits its STREAMINFO block counts them in. The block
+  /// states zero, which is a number not known (RFC 9639, section 8.2);
+  /// the stream's last page states the samples in full, as FFmpeg's reader
+  /// reads them. Reported when the track ends.
+  FlacTotalUnstated {
+    /// The track.
+    track: usize,
+    /// The samples it holds.
+    samples: u64,
+  },
+  /// The times a VP8 track's invisible frames state, where one states
+  /// other than it is read at: such a frame is counted with the frame
+  /// shown after it, and its own presentation time and duration are not
+  /// written ([`vp8`]). FFmpeg's reader reads it where the frame shown
+  /// before it ends, for a tick — but where the track ends on a run of
+  /// them, the run's third frame and those after it a tick later, or the
+  /// second on, where the track shows no frame. Reported once a track,
+  /// where it is known: at the frame, or at the end of its run.
   InvisibleFrameTimes {
     /// The track.
     track: usize,
@@ -790,24 +779,13 @@ pub enum Uncarried {
     /// The track.
     track: usize,
   },
-  /// A value of the track's comment — a field's, or a chapter's title —
-  /// that holds a NUL. Every byte is written, and a reader of the
-  /// comment's own lengths reads the value whole; FFmpeg's reader keeps
-  /// a value as a C string, and reads it up to its first NUL
-  /// (`vorbis_parse_single_comment`, `oggparsevorbis.c` 85–145; see
-  /// [`crate::comment`]). Known at open.
-  CommentNul {
-    /// The track.
-    track: usize,
-  },
   /// A place of the track's comment — a field, or a chapter's title —
-  /// that FFmpeg's reader does not keep as it is written, and what it
-  /// loses there (see [`crate::comment`], on what the reader keeps of a
-  /// field); or a picture that opusfile does not, of the Opus track it
-  /// opens, the loss naming opusfile ([`crate::picture`]). The field is
-  /// written whole, and a reader of the comment's own fields reads it so.
-  /// One for each such place, each reader and each thing lost there, in
-  /// the order of the fields and then of the chapters. Known at open.
+  /// that FFmpeg's reader hands back other than it is written, and what
+  /// it loses there (see [`crate::comment`], on what the reader keeps of
+  /// a field). The field is written whole, and a reader of the comment's
+  /// own fields reads it so. One for each such place and each thing lost
+  /// there, in the order of the fields and then of the chapters. Known at
+  /// open.
   CommentField {
     /// The track.
     track: usize,
@@ -860,22 +838,10 @@ pub enum Uncarried {
     /// The track.
     track: usize,
   },
-  /// A Theora track whose frame rate's terms are past 2³¹ − 1, and reduce
-  /// within it: its identification header is written with the rate
-  /// reduced, the same clock, where it was handed over with the terms
-  /// FFmpeg's reader takes for none
-  /// ([`theora::Headers::identification_written`]; see
-  /// [`theora`](theora#the-clock)). Known at open.
-  TheoraFrameRateReduced {
-    /// The track.
-    track: usize,
-  },
   /// The file's first Opus track, of a channel mapping family opusfile
-  /// does not open: one other than 0 or 1 ([`opus::Head::opusfile_opens`]).
-  /// opusfile reads a file's first Opus stream, and refuses the file where
-  /// it is of another family. The stream is written as handed over, and
-  /// FFmpeg's reader reads every packet of it; its decoder decodes
-  /// families 2 and 255 besides, and no other (see
+  /// does not open: 2 or 255. opusfile reads a file's first Opus stream,
+  /// and refuses the file where it is of either. The stream is written as
+  /// handed over, and FFmpeg's reader reads every packet of it (see
   /// [`opus`](opus#the-channel-mapping-families)). Known at open.
   OpusFamily {
     /// The track.
@@ -883,16 +849,16 @@ pub enum Uncarried {
     /// Its channel mapping family.
     family: u8,
   },
-  /// An Opus or a Vorbis track after the file's first of its codec:
-  /// `reader` — opusfile, or libvorbisfile — opens the first stream of its
-  /// codec alone, and offers no way to open another, so it never opens
-  /// this one. The stream is written as handed over, and FFmpeg's reader
-  /// reads every packet of it. One for each such track. Known at open.
+  /// An Opus or a Vorbis track after the file's first of its codec: the
+  /// library that reads its codec — opusfile, or libvorbisfile — opens the
+  /// first stream of it alone, and offers no way to open another, so it
+  /// never opens this one. The stream is written as handed over, and
+  /// FFmpeg's reader reads every packet of it. One for each such track.
+  /// Known at open. libFLAC opens a FLAC stream by its serial number
+  /// (`FLAC__stream_decoder_set_ogg_serial_number`).
   NotFirstOfCodec {
     /// The track.
     track: usize,
-    /// The reader that never opens it.
-    reader: Reader,
   },
   /// An Opus or a Vorbis track's last packet cut to no sample: a duration
   /// of zero stated ([`Packet::new`]), which the writer keeps. The last
@@ -926,14 +892,6 @@ pub enum Uncarried {
     track: usize,
   },
 }
-
-/// A reader of the files a muxer writes ([`crate::Reader`]): of
-/// [`Uncarried::NotFirstOfCodec`], a library that reads one codec's Ogg
-/// streams, and opens the file's first stream of its codec alone, with no
-/// way to open another — opusfile, or libvorbisfile. libFLAC is not one:
-/// it opens a FLAC stream by its serial number
-/// (`FLAC__stream_decoder_set_ogg_serial_number`).
-pub use crate::Reader;
 
 /// What a muxer's output does not hold of what it was handed: what is
 /// known at open, and what is learned while it writes
@@ -1030,7 +988,7 @@ impl Timeline {
 
   /// Whether `packet` is a frame the track never shows, whose times its
   /// rule does not read.
-  fn passes_over_times(&self, packet: &Packet<'_>) -> bool {
+  fn hides(&self, packet: &Packet<'_>) -> bool {
     matches!(self, Self::Vp8(_)) && matches!(packet.data(), [first, ..] if first & 0x10 == 0)
   }
 
@@ -1039,7 +997,7 @@ impl Timeline {
   fn drops_duration(&self, packet: &Packet<'_>) -> bool {
     let video = match self {
       Self::Theora(_) => true,
-      Self::Vp8(_) => !self.passes_over_times(packet),
+      Self::Vp8(_) => !self.hides(packet),
       _ => false,
     };
     video && packet.duration().is_some_and(|duration| duration != 1)
@@ -1123,9 +1081,13 @@ struct Stream {
   data_from: u64,
   /// Whether the track ended with a packet cut short, which ends it.
   cut: bool,
-  /// Whether the report says that an invisible frame's times were passed
-  /// over.
+  /// Whether the report says that an invisible frame is read at other
+  /// times than it stated.
   times_reported: bool,
+  /// Of the run of invisible frames a VP8 track's last packet is of,
+  /// whether one states another time than it is read at: where a frame
+  /// shown follows the run, and where the track ends on it.
+  hidden: [bool; 2],
   /// Whether the report says that a frame's duration was not written.
   durations_reported: bool,
   /// Whether the report says that a page of the track lies late.
@@ -1157,24 +1119,16 @@ impl Restate {
     }
   }
 
-  /// The block of a track that ended where `end` says.
-  fn ended(&self, end: Option<i64>) -> flac::StreamInfo {
-    // A FLAC stream begins at zero, so its last end is its samples.
-    self.handed.ended_at(end.map_or(0, i64::unsigned_abs))
-  }
-
-  /// Whether the MD5 handed over is dropped from the block of a track
-  /// that ended where `end` says.
-  fn drops_md5(&self, end: Option<i64>) -> bool {
-    self.handed.md5() != [0; 16] && self.ended(end).md5() == [0; 16]
-  }
-
-  /// The page restated, of a track that ended where `end` says.
-  fn page(&self, end: Option<i64>) -> [u8; FLAC_FIRST_PAGE_BYTES] {
+  /// The page restated, of a track of `written` samples.
+  fn page(&self, written: u64) -> [u8; FLAC_FIRST_PAGE_BYTES] {
     let mut page = [0; FLAC_FIRST_PAGE_BYTES];
     page[..FLAC_FIRST_HEADER_BYTES].copy_from_slice(&self.header);
-    page[FLAC_FIRST_HEADER_BYTES..]
-      .copy_from_slice(&self.ended(end).first_packet(FLAC_HEADERS_AFTER));
+    page[FLAC_FIRST_HEADER_BYTES..].copy_from_slice(
+      &self
+        .handed
+        .ended_at(written)
+        .first_packet(FLAC_HEADERS_AFTER),
+    );
     page[22..26].fill(0);
     let sum = crc::update(0, &page);
     page[22..26].copy_from_slice(&sum.to_le_bytes());
@@ -1183,6 +1137,11 @@ impl Restate {
 }
 
 impl Stream {
+  /// The samples a FLAC track holds: it begins at zero, so its last end.
+  fn samples(&self) -> u64 {
+    self.end.map_or(0, i64::unsigned_abs)
+  }
+
   /// The pages the track's end hands out: the page held and a last page
   /// of no segments where its last packet leaves apart, or the last page
   /// alone.
@@ -1259,32 +1218,103 @@ fn read_order<'t, 'a>(
     .chain(table.filter(move |entry| !theora(entry)))
 }
 
-/// The library reader that never opens `track`, a later stream of its
-/// codec than another track's ([`Uncarried::NotFirstOfCodec`]). The first
-/// pages of the tracks such a reader reads lie in the table's order, a
-/// Theora track's alone ahead of them.
-fn unopened_by(tracks: &[Track<'_>], track: usize) -> Option<Reader> {
-  let reader = tracks[track].codec.first_alone()?;
-  tracks[..track]
-    .iter()
-    .any(|earlier| earlier.codec.first_alone() == Some(reader))
-    .then_some(reader)
+/// Whether the library that reads `track`'s codec opens it: opusfile and
+/// libvorbisfile open the file's first stream of theirs alone
+/// ([`Uncarried::NotFirstOfCodec`]), and the first pages of their tracks
+/// lie in the table's order.
+fn opens(tracks: &[Track<'_>], track: usize) -> bool {
+  let earlier = &tracks[..track];
+  match tracks[track].codec {
+    Codec::Opus(_) => !earlier
+      .iter()
+      .any(|entry| matches!(entry.codec, Codec::Opus(_))),
+    Codec::Vorbis(_) => !earlier
+      .iter()
+      .any(|entry| matches!(entry.codec, Codec::Vorbis(_))),
+    Codec::Flac(_) | Codec::Theora(_) | Codec::Vp8(_) => true,
+  }
 }
 
-/// Whether `track` is the Opus stream opusfile opens, whose comment's
-/// pictures it reads ([`crate::picture`]): the file's first Opus track.
-fn opened_by_opusfile(tracks: &[Track<'_>], track: usize) -> bool {
-  matches!(tracks[track].codec, Codec::Opus(_)) && unopened_by(tracks, track).is_none()
+/// Every entry of the report `track` gives rise to at open, over `sink`.
+fn known(tracks: &[Track<'_>], track: usize, sink: Sink, mut each: impl FnMut(Uncarried)) {
+  let entry = &tracks[track];
+  let opens = opens(tracks, track);
+  let encoder_comment = match entry.codec.over(sink) {
+    Codec::Opus(head) => {
+      let family = head.mapping_family();
+      if opens && family > 1 {
+        each(Uncarried::OpusFamily { track, family });
+      }
+      None
+    }
+    Codec::Flac(info) => {
+      let bytes = info.unwritten_bytes();
+      if bytes > 0 {
+        each(Uncarried::FlacBlocks { track, bytes });
+      }
+      if info.total_samples() == 0 && info.md5() != [0; 16] {
+        each(Uncarried::FlacMd5WithoutTotal { track });
+      }
+      None
+    }
+    Codec::Vorbis(headers) => headers.encoder_comment(),
+    Codec::Theora(headers) => headers.encoder_comment(),
+    Codec::Vp8(_) => None,
+  };
+  if let Some(comment) = encoder_comment {
+    each(Uncarried::EncoderComment {
+      track,
+      bytes: comment.len(),
+    });
+  }
+  if !opens {
+    each(Uncarried::NotFirstOfCodec { track });
+  }
+  entry
+    .comment
+    .losses(|at, loss| each(Uncarried::CommentField { track, at, loss }));
 }
 
-/// The comments a reader reads before `track`'s.
-fn read_before<'t, 'a>(
-  tracks: &'t [Track<'a>],
-  track: usize,
-) -> impl Iterator<Item = &'t Comment<'a>> + Clone {
-  read_order(tracks)
-    .take_while(move |&(nth, _)| nth != track)
-    .map(|(_, entry)| &entry.comment)
+/// Judges every comment's chapters together, as FFmpeg's reader keeps
+/// them for the file: in the order it reads the comments, one chapter of
+/// each number ([`MuxOpenError::ChapterConflict`]). A field that titles a
+/// chapter of a comment read before its own is no tag to the reader
+/// ([`CommentRefusal::ChapterField`]).
+fn judge_chapters(tracks: &[Track<'_>]) -> Result<(), MuxOpenError> {
+  // The first track to state each number, counted from one; a table holds
+  // `READER_STREAMS_MAX` tracks at most.
+  let mut stated = [0u16; CHAPTERS_MAX];
+  for (track, entry) in read_order(tracks) {
+    let comment = &entry.comment;
+    if let Some(index) = comment.titles(|number| stated.get(number).is_some_and(|&by| by != 0)) {
+      return Err(MuxOpenError::Comment {
+        track,
+        refusal: CommentRefusal::ChapterField { index },
+      });
+    }
+    for chapter in comment.chapters() {
+      // Each number was held to 999 as its comment was judged, and each
+      // comment's numbers climb.
+      let number = chapter.number();
+      let by = &mut stated[usize::from(number)];
+      let Some(first) = usize::from(*by).checked_sub(1) else {
+        *by = track as u16 + 1;
+        continue;
+      };
+      let chapters = tracks[first].comment.chapters();
+      let same = chapters
+        .binary_search_by_key(&number, |chapter| chapter.number())
+        .is_ok_and(|at| chapters[at] == *chapter);
+      if !same {
+        return Err(MuxOpenError::ChapterConflict {
+          number,
+          first,
+          track,
+        });
+      }
+    }
+  }
+  Ok(())
 }
 
 /// A buffer of `bytes` zero bytes, allocated once and fallibly.
@@ -1329,24 +1359,17 @@ impl Muxer {
     }
     // Decide first: every track's serial number, comment and headers,
     // before a byte of memory is asked for.
+    let streams = tracks.iter().fold(tracks.len(), |streams, entry| {
+      streams.saturating_add(entry.comment.pictures().len())
+    });
+    if streams > READER_STREAMS_MAX {
+      return Err(MuxOpenError::TooManyStreams {
+        streams,
+        most: READER_STREAMS_MAX,
+      });
+    }
     let mut header_bytes = 0usize;
-    let mut entries = 0usize;
     for (track, entry) in tracks.iter().enumerate() {
-      let codec = entry.codec.over(options.sink);
-      let (known, later) = codec.uncarried(track);
-      // A track gives rise to seven entries at most, beside its comment's
-      // fields' below; and a FLAC track over a sink that seeks, to its
-      // MD5 dropped at its end.
-      entries += known.iter().flatten().count()
-        + usize::from(entry.comment.holds_nul())
-        + usize::from(unopened_by(tracks, track).is_some())
-        + later
-        + usize::from(
-          entry
-            .codec
-            .restated(options.sink)
-            .is_some_and(|handed| handed.md5() != [0; 16]),
-        );
       if let Some(first) = tracks[..track]
         .iter()
         .position(|earlier| earlier.serial == entry.serial)
@@ -1361,31 +1384,19 @@ impl Muxer {
         .comment
         .encoded_len()
         .map_err(|refusal| MuxOpenError::Comment { track, refusal })?;
-      header_bytes = codec
+      header_bytes = entry
+        .codec
         .header_bytes(comment)
         .map_err(|refusal| MuxOpenError::Header { track, refusal })?
         .and_then(|bytes| header_bytes.checked_add(bytes))
         .ok_or(MuxOpenError::OutOfMemory { bytes: usize::MAX })?;
     }
-    // Every comment's chapters together, as FFmpeg's reader keeps them for
-    // the file; and what it keeps of each comment's fields, an entry for
-    // each loss.
-    let comments = read_order(tracks).map(|(track, entry)| (track, &entry.comment));
-    if let Some(conflict) = comment::conflict(comments) {
-      return Err(MuxOpenError::ChapterConflict {
-        number: conflict.number,
-        track: conflict.at.0,
-        at: conflict.at.1,
-        kept_track: conflict.kept.0,
-        kept: conflict.kept.1,
-      });
-    }
+    judge_chapters(tracks)?;
+    // The entries known, and those a track's packets and its end may add.
+    let mut entries = 0usize;
     for (track, entry) in tracks.iter().enumerate() {
-      entry.comment.losses(
-        read_before(tracks, track),
-        opened_by_opusfile(tracks, track),
-        |_, _| entries += 1,
-      );
+      known(tracks, track, options.sink, |_| entries += 1);
+      entries += entry.codec.later(options.sink);
     }
 
     let mut packets = zeroed(header_bytes)?;
@@ -1403,31 +1414,8 @@ impl Muxer {
       .map_err(|_| MuxOpenError::OutOfMemory {
         bytes: entries.saturating_mul(size_of::<Uncarried>()),
       })?;
-    for (track, entry) in tracks.iter().enumerate() {
-      // opusfile reads the file's first Opus track alone: a family it does
-      // not open is of that one, and a later track is one it never opens.
-      let unopened = unopened_by(tracks, track);
-      uncarried.extend(
-        entry
-          .codec
-          .over(options.sink)
-          .uncarried(track)
-          .0
-          .into_iter()
-          .flatten()
-          .filter(|entry| !matches!(entry, Uncarried::OpusFamily { .. }) || unopened.is_none()),
-      );
-      if let Some(reader) = unopened {
-        uncarried.push(Uncarried::NotFirstOfCodec { track, reader });
-      }
-      if entry.comment.holds_nul() {
-        uncarried.push(Uncarried::CommentNul { track });
-      }
-      entry.comment.losses(
-        read_before(tracks, track),
-        opened_by_opusfile(tracks, track),
-        |at, loss| uncarried.push(Uncarried::CommentField { track, at, loss }),
-      );
+    for track in 0..tracks.len() {
+      known(tracks, track, options.sink, |entry| uncarried.push(entry));
     }
     let mut out = Out {
       bytes: &mut packets,
@@ -1467,6 +1455,7 @@ impl Muxer {
         data_from: 0,
         cut: false,
         times_reported: false,
+        hidden: [false; 2],
         durations_reported: false,
         late_reported: false,
         restate,
@@ -1524,7 +1513,7 @@ impl Muxer {
         Some(Patch {
           track,
           offset: restate.at?,
-          page: restate.page(stream.end),
+          page: restate.page(stream.samples()),
         })
       })
   }
@@ -1665,7 +1654,25 @@ impl Muxer {
         refusal => MuxRefusal::Page { track, refusal },
       })?;
     // Admitted: only now is anything changed.
-    let passed_over = !stream.times_reported && stream.timeline.passes_over_times(&packet);
+    // A frame never shown is read where the one shown before it ends, for
+    // a tick, or a tick after where the track ends on its run: which of
+    // the two is known once the run is over.
+    let hidden = match &timeline {
+      Timeline::Vp8(after) if stream.timeline.hides(&packet) => {
+        let reads = |late: bool| {
+          packet.pts() == placed.start + i64::from(late)
+            && packet.duration().is_none_or(|duration| duration == 1)
+        };
+        let [followed, ended] = stream.hidden;
+        [
+          followed || !reads(false),
+          ended || !reads(after.reads_late()),
+        ]
+      }
+      _ => [false; 2],
+    };
+    let times_changed =
+      !stream.times_reported && (hidden == [true; 2] || hidden == [false; 2] && stream.hidden[0]);
     let drops_duration = !stream.durations_reported && stream.timeline.drops_duration(&packet);
     // A packet cut short ends its track, so one cut to no sample is its
     // last packet, and reported once; a first packet is one too.
@@ -1683,8 +1690,9 @@ impl Muxer {
     }
     stream.end = Some(placed.end);
     stream.cut = placed.ends;
+    stream.hidden = hidden;
     let at = stream.rate.instant(placed.start);
-    if passed_over {
+    if times_changed {
       stream.times_reported = true;
       self.note(Uncarried::InvisibleFrameTimes { track });
     }
@@ -1828,14 +1836,16 @@ impl Muxer {
   /// Reports what the end of `track` leaves to play: nothing, where it
   /// has no packet ([`Uncarried::NoPackets`]), or of Vorbis one packet,
   /// of which a decoder makes no sample ([`Uncarried::VorbisOnePacket`]).
-  /// And restates a FLAC track's first page, over a sink that seeks,
-  /// and reports its MD5 dropped ([`Uncarried::FlacMd5Dropped`]).
+  /// Of a VP8 track that ends on a run of invisible frames, that one is
+  /// read at another time than it states ([`Uncarried::InvisibleFrameTimes`]).
+  /// And of a FLAC track over a sink that seeks, what its block stated
+  /// and its first page will not ([`Uncarried::FlacRestated`]), and the
+  /// samples no block counts ([`Uncarried::FlacTotalUnstated`]).
   fn note_end(&mut self, track: usize) {
     let stream = &self.streams[track];
-    let dropped = stream
-      .restate
-      .as_ref()
-      .is_some_and(|restate| restate.drops_md5(stream.end));
+    let written = stream.samples();
+    let handed = stream.restate.as_ref().map(|restate| restate.handed);
+    let hidden = stream.hidden[1] && !stream.times_reported;
     if stream.end.is_none() {
       self.note(Uncarried::NoPackets { track });
     } else if matches!(stream.timeline, Timeline::Vorbis(_))
@@ -1843,8 +1853,24 @@ impl Muxer {
     {
       self.note(Uncarried::VorbisOnePacket { track });
     }
-    if dropped {
-      self.note(Uncarried::FlacMd5Dropped { track });
+    if hidden {
+      self.note(Uncarried::InvisibleFrameTimes { track });
+    }
+    if let Some(handed) = handed {
+      let stated = handed.total_samples();
+      if (stated != 0 || handed.md5() != [0; 16]) && handed.ended_at(written) != handed {
+        self.note(Uncarried::FlacRestated {
+          track,
+          stated,
+          written,
+        });
+      }
+      if written != 0 && handed.ended_at(written).total_samples() == 0 {
+        self.note(Uncarried::FlacTotalUnstated {
+          track,
+          samples: written,
+        });
+      }
     }
   }
 
@@ -2237,8 +2263,7 @@ impl Out<'_> {
         2
       }
       Codec::Theora(packets) => {
-        // Its frame rate reduced, where its terms are past FFmpeg's.
-        headers[0] = self.put(&packets.identification_written());
+        headers[0] = self.put(packets.identification());
         headers[1] = self.comment(codec, comment)?;
         headers[2] = self.put(packets.setup());
         3

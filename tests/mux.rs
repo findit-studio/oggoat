@@ -9,12 +9,13 @@ mod support;
 use std::time::Duration;
 
 #[cfg(feature = "std")]
-use oggoat::io::{WriteError, Writer};
+use oggoat::io::{Stage, WriteError, Writer};
 use oggoat::{
   comment::{Chapter, Comment, CommentAt, CommentLoss, CommentRefusal, VENDOR},
   mapping::{EndRefusal, HeaderRefusal, Packet, PacketRefusal, flac, opus, theora, vorbis, vp8},
-  mux::{Codec, MuxOpenError, MuxRefusal, Muxer, Options, Pages, Reader, Sink, Track, Uncarried},
+  mux::{Codec, MuxOpenError, MuxRefusal, Muxer, Options, Pages, Sink, Track, Uncarried},
   page::{BODY_BYTES_MAX, Serial},
+  picture::Picture,
 };
 use proptest::prelude::*;
 use support::{RawStream, read_with_ogg_crate, synth};
@@ -401,17 +402,17 @@ fn a_comment_past_a_page_is_continued_across_pages() {
   // FFmpeg's reader keeps a Theora header's length in 16 bits: its
   // comment header is as long as that keeps.
   let empty = Comment::new()
-    .with_fields(&[("METADATA_BLOCK_PICTURE", "")])
+    .with_fields(&[("LYRICS", "")])
     .encoded_len()
     .expect("a comment");
   let longest = "x".repeat(theora::HEADER_PACKET_BYTES_MAX - theora::COMMENT_PREFIX.len() - empty);
   for kind in KINDS {
-    let picture = if kind == Kind::Theora {
+    let words = if kind == Kind::Theora {
       &longest
     } else {
       &long
     };
-    let fields = [("METADATA_BLOCK_PICTURE", picture.as_str())];
+    let fields = [("LYRICS", words.as_str())];
     let comment = Comment::new().with_fields(&fields);
     let track = Track::new(Serial::new(7), material.codec(kind)).with_comment(comment);
     let mut muxer = Muxer::open(&[track], Options::default()).expect("a table");
@@ -428,7 +429,7 @@ fn a_comment_past_a_page_is_continued_across_pages() {
     write(&mut muxer, 0, &data, pts, duration, &mut out);
     drain(muxer.finish().expect("an end"), &mut out);
     let streams = read_back(&out);
-    let expected = comment_bytes(VENDOR, &[format!("METADATA_BLOCK_PICTURE={picture}")]);
+    let expected = comment_bytes(VENDOR, &[format!("LYRICS={words}")]);
     let headers = material.headers(kind, &expected);
     assert_eq!(streams[0].data()[..headers.len()], headers, "{kind:?}");
     assert_eq!(streams[0].data()[headers.len()], data, "{kind:?}");
@@ -1426,14 +1427,14 @@ fn a_cut_in_an_opus_stream_that_began_late_has_its_page_to_itself() {
 }
 
 /// **What is not carried is reported** ([`Muxer::report`]): what a
-/// table's headers hold that no page will, and a comment's value that
-/// holds a NUL — a field's, a chapter's title, not the vendor string,
-/// which FFmpeg's reader passes over — from the moment it is opened and
-/// in its order; then what is learned while writing, once each — an
-/// invisible frame's times, a frame shown that states a duration other
-/// than a tick (and not an invisible frame that does: no time of its own
-/// is written), a track that ends with no packet. A refusal reports
-/// nothing, and a stream that carries everything reports nothing.
+/// table's headers hold that no page will, and what FFmpeg's reader
+/// loses of a comment's field or a chapter's title, from the moment it is
+/// opened and in its order; then what is learned while writing, once each
+/// — the times of an invisible frame read at others, a frame shown that
+/// states a duration other than a tick (and not an invisible frame that
+/// does: no time of its own is written), a track that ends with no
+/// packet. A refusal reports nothing, and a stream that carries
+/// everything reports nothing.
 #[test]
 fn what_is_not_carried_is_reported() {
   let material = Material::new();
@@ -1474,8 +1475,7 @@ fn what_is_not_carried_is_reported() {
     ),
     Track::new(Serial::new(5), material.codec(Kind::Vp8))
       .with_comment(Comment::new().with_chapters(&nul_title)),
-    Track::new(Serial::new(6), material.codec(Kind::Vp8))
-      .with_comment(Comment::new().with_vendor("e\0f")),
+    Track::new(Serial::new(6), material.codec(Kind::Vp8)),
   ];
   let mut muxer = Muxer::open(&tracks, Options::default()).expect("a table");
   let known = [
@@ -1483,7 +1483,11 @@ fn what_is_not_carried_is_reported() {
       track: 0,
       bytes: theora_comment.len(),
     },
-    Uncarried::CommentNul { track: 1 },
+    Uncarried::CommentField {
+      track: 1,
+      at: CommentAt::Field(0),
+      loss: CommentLoss::Nul,
+    },
     Uncarried::EncoderComment {
       track: 2,
       bytes: encoder_comment.len(),
@@ -1492,7 +1496,11 @@ fn what_is_not_carried_is_reported() {
       track: 3,
       bytes: 4 + 40,
     },
-    Uncarried::CommentNul { track: 4 },
+    Uncarried::CommentField {
+      track: 4,
+      at: CommentAt::Chapter(0),
+      loss: CommentLoss::Nul,
+    },
   ];
   assert_eq!(muxer.report().uncarried(), known);
   assert!(!muxer.report().is_empty());
@@ -1624,7 +1632,7 @@ fn a_flac_md5_beside_no_total_is_reported_and_a_block_restated_states_what_it_is
   assert_eq!(muxer.report().uncarried(), []);
   assert_eq!(block, material.flac);
 
-  let frame = |number| synth::flac_frame(4096, number, 5 + u64::from(number), 40);
+  let frame = |number| synth::flac_frame(4096, number, 5 + number, 40);
   let known = stale.with_total_samples(8192, Some(md5)).expect("a total");
   let (mut muxer, block, mut out) = opened(known);
   assert_eq!(muxer.report().uncarried(), []);
@@ -1670,7 +1678,7 @@ fn two_flacs(sink: Sink, blocks: [flac::StreamInfo; 2], frames: [u32; 2]) -> Fla
   for number in 0..frames[0].max(frames[1]) {
     for (track, count) in frames.iter().enumerate() {
       if number < *count {
-        let frame = synth::flac_frame(4096, number, 5 + u64::from(number), 40);
+        let frame = synth::flac_frame(4096, number.into(), 5 + u64::from(number), 40);
         let pts = i64::from(number) * 4096;
         write(&mut muxer, track, &frame, pts, 4096, &mut out);
       }
@@ -1699,13 +1707,14 @@ fn two_flacs(sink: Sink, blocks: [flac::StreamInfo; 2], frames: [u32; 2]) -> Fla
 ///   as handed over; of a block of none and two frames, 8192 samples,
 ///   which no MD5 is dropped from: nothing reported;
 /// - of the same blocks and two frames and four, 8192 samples and no
-///   MD5, the MD5 dropped reported ([`Uncarried::FlacMd5Dropped`]), and
+///   MD5, what the block stated reported ([`Uncarried::FlacRestated`]), and
 ///   16 384 samples; and of four frames and none, 16 384 samples past the
-///   block's, the MD5 dropped, and no total of none;
+///   block's, reported, and no total of none;
 /// - of a block of 2³² + 12 288 samples and an MD5 and three frames, and a
-///   block of no total and an MD5 and none (REVIEW-7, 62): written at open
-///   of no total — none of the total's high bits left — and restated to
-///   12 288 samples and no MD5, and to no MD5, each MD5 dropped reported.
+///   block of no total and an MD5 and none: written at open of no total —
+///   none of the total's high bits left — and restated to 12 288 samples
+///   and no MD5, and to no MD5, each reported; and so is a block of a
+///   total and no MD5.
 ///
 /// Over a sink that cannot seek nothing is owed, and the stream is held
 /// to its block: of three frames, written as before; of two, refused at
@@ -1721,6 +1730,11 @@ fn over_a_sink_that_seeks_a_flac_tracks_first_page_is_restated_at_its_end() {
   let none = info.with_total_samples(0, None).expect("a total");
   assert_eq!(none, info);
   let samples = |total: u64| info.with_total_samples(total, None).expect("a total");
+  let restated = |track, stated, written| Uncarried::FlacRestated {
+    track,
+    stated,
+    written,
+  };
   let patched = |(mut out, patches, _): Flacs| {
     for (_, offset, bytes) in patches {
       let at = usize::try_from(offset).expect("an offset");
@@ -1733,14 +1747,14 @@ fn over_a_sink_that_seeks_a_flac_tracks_first_page_is_restated_at_its_end() {
     (
       [2, 4],
       [samples(8192), samples(16_384)],
-      &[Uncarried::FlacMd5Dropped { track: 0 }][..],
+      &[restated(0, 3 * 4096, 2 * 4096)][..],
     ),
     (
       [4, 0],
       [samples(16_384), none],
       &[
         Uncarried::NoPackets { track: 1 },
-        Uncarried::FlacMd5Dropped { track: 0 },
+        restated(0, 3 * 4096, 4 * 4096),
       ][..],
     ),
   ];
@@ -1772,12 +1786,17 @@ fn over_a_sink_that_seeks_a_flac_tracks_first_page_is_restated_at_its_end() {
     seeks.2,
     [
       Uncarried::NoPackets { track: 1 },
-      Uncarried::FlacMd5Dropped { track: 1 },
-      Uncarried::FlacMd5Dropped { track: 0 },
+      restated(1, 0, 0),
+      restated(0, (1 << 32) + 3 * 4096, 3 * 4096),
     ]
   );
   let oracle = two_flacs(Sink::Unseekable, [samples(3 * 4096), none], [3, 0]);
   assert_eq!(patched(seeks), oracle.0, "patched");
+
+  // A total and no MD5: kept where the stream holds it, reported where it
+  // does not.
+  let total = two_flacs(Sink::Seekable, [samples(8192), samples(8192)], [2, 1]);
+  assert_eq!(total.2, [restated(1, 8192, 4096)]);
 
   // Over a sink that cannot seek, the block holds the stream to it.
   let tracks = [Track::new(Serial::new(1), Codec::Flac(handed))];
@@ -1785,15 +1804,8 @@ fn over_a_sink_that_seeks_a_flac_tracks_first_page_is_restated_at_its_end() {
   let mut out = Vec::new();
   drain(muxer.headers().expect("header pages"), &mut out);
   for number in 0..2 {
-    let frame = synth::flac_frame(4096, number, 5 + u64::from(number), 40);
-    write(
-      &mut muxer,
-      0,
-      &frame,
-      i64::from(number) * 4096,
-      4096,
-      &mut out,
-    );
+    let frame = synth::flac_frame(4096, number, 5 + number, 40);
+    write(&mut muxer, 0, &frame, number as i64 * 4096, 4096, &mut out);
   }
   assert_eq!(
     muxer.finish().map(|_| ()),
@@ -1819,132 +1831,160 @@ fn over_a_sink_that_seeks_a_flac_tracks_first_page_is_restated_at_its_end() {
   assert_eq!(muxer.patches().count(), 0);
 }
 
+/// Writes `frames[0]` frames of 4096 samples to a writer's first track and
+/// `frames[1]` to its second, a frame of each in turn.
+#[cfg(feature = "std")]
+fn fill<W: std::io::Write>(writer: &mut Writer<W>, frames: [u32; 2]) {
+  for number in 0..frames[0].max(frames[1]) {
+    for (track, count) in frames.iter().enumerate() {
+      if number < *count {
+        let frame = synth::flac_frame(4096, number.into(), 5 + u64::from(number), 40);
+        let pts = i64::from(number) * 4096;
+        writer
+          .write(track, Packet::new(&frame, pts, 4096))
+          .expect("a frame");
+      }
+    }
+  }
+}
+
+/// The blocks of two FLAC tracks: one of 3 × 4096 samples and an MD5, and
+/// one of neither.
+fn two_blocks() -> [flac::StreamInfo; 2] {
+  let info = flac::StreamInfo::from_extradata(&Material::new().flac).expect("STREAMINFO");
+  let handed = info
+    .with_total_samples(3 * 4096, Some([0x51; 16]))
+    .expect("a total");
+  [handed, info]
+}
+
 /// **A writer over a file writes the patches where its stream began**
 /// (`Writer::open_seekable`): over a sink that stands five bytes in, the
 /// stream follows them, and each FLAC track's first page is written
 /// again at five bytes and its offset; the sink is left at the stream's
 /// end, and holds the oracle's bytes — the muxer over a sink that cannot
-/// seek, of the blocks restated. `Writer::open` writes as over a sink
-/// that cannot seek, whatever the options say.
+/// seek, of the blocks restated. So it does of a file that stands at 2³² +
+/// 100, whose patches lie past 32 bits: each first page restated there,
+/// the file's low bytes as they were, and the file left at its end; and of
+/// a sink that stands as far in and holds no byte before, which fails a
+/// law on one written there. `Writer::open` writes as over a sink that
+/// cannot seek, whatever the options say.
 ///
-/// A file written since open through a handle that shares its position
-/// (`File::try_clone`, as `dup`) does not stand where the stream ends,
-/// and is refused the patches by name ([`WriteError::Moved`]); so is a
-/// file opened to append, which takes a patch's first byte at its end —
-/// on Unix, where POSIX has a file opened so write at its end, wherever
-/// it was sent — and no more: the file holds the stream as written and
-/// that one byte. Each error hands back the report the same stream has
-/// where it is patched. A handle opened on its own moves no position of
-/// the writer's, and its writes are not seen (REVIEW-8, 67): no law
-/// holds them, as the module docs of `io` say.
+/// Before this law a writer that narrowed a patch's place to 32 bits
+/// passed every other.
 #[test]
 #[cfg(feature = "std")]
 #[cfg_attr(miri, ignore = "writes files")]
 fn a_writer_over_a_file_writes_the_patches_where_its_stream_began() {
-  use std::io::{Seek, SeekFrom, Write};
-  let material = Material::new();
-  let info = flac::StreamInfo::from_extradata(&material.flac).expect("STREAMINFO");
-  let md5: [u8; 16] = core::array::from_fn(|at| 0x51 + at as u8);
-  let handed = info
-    .with_total_samples(3 * 4096, Some(md5))
-    .expect("a total");
+  use std::io::{Read, Seek, SeekFrom, Write};
+
+  use support::sink::Faulty;
+  let [handed, info] = two_blocks();
   let tracks = [
     Track::new(Serial::new(1), Codec::Flac(handed)),
     Track::new(Serial::new(2), Codec::Flac(info)),
   ];
-  fn fill<W: Write>(writer: &mut Writer<W>, frames: [u32; 2]) {
-    for number in 0..frames[0].max(frames[1]) {
-      for (track, count) in frames.iter().enumerate() {
-        if number < *count {
-          let frame = synth::flac_frame(4096, number, 5 + u64::from(number), 40);
-          let pts = i64::from(number) * 4096;
-          writer
-            .write(track, Packet::new(&frame, pts, 4096))
-            .expect("a frame");
-        }
-      }
-    }
-  }
-
+  let samples = |total: u64| info.with_total_samples(total, None).expect("a total");
   for (frames, blocks) in [
-    (
-      [3, 2],
-      [
-        handed,
-        info.with_total_samples(8192, None).expect("a total"),
-      ],
-    ),
-    (
-      [2, 1],
-      [
-        info.with_total_samples(8192, None).expect("a total"),
-        info.with_total_samples(4096, None).expect("a total"),
-      ],
-    ),
+    ([3, 2], [handed, samples(8192)]),
+    ([2, 1], [samples(8192), samples(4096)]),
   ] {
+    let oracle = two_flacs(Sink::Unseekable, blocks, frames).0;
     let mut sink = std::io::Cursor::new(b"junk!".to_vec());
     sink.seek(SeekFrom::End(0)).expect("a seek");
     let mut writer = Writer::open_seekable(sink, &tracks, Options::default()).expect("a table");
     fill(&mut writer, frames);
-    let (sink, _) = writer.finish_into_sink().expect("an end");
-    let oracle = two_flacs(Sink::Unseekable, blocks, frames).0;
+    let (sink, _) = writer.finish().expect("an end");
     assert_eq!(sink.position(), 5 + oracle.len() as u64, "{frames:?}");
     assert_eq!(sink.get_ref()[..5], *b"junk!");
     assert_eq!(sink.get_ref()[5..], oracle, "{frames:?}");
+
+    let far = (1 << 32) + 100;
+    let sink = Faulty::new(1 << 16).standing_at(far);
+    let mut writer = Writer::open_seekable(sink, &tracks, Options::default()).expect("a table");
+    fill(&mut writer, frames);
+    let (sink, _) = writer.finish().expect("an end");
+    assert_eq!(sink.at(), far + oracle.len() as u64, "{frames:?}");
+    assert_eq!(sink.bytes(), oracle, "{frames:?}");
+
+    // The same of a file, which keeps the bytes it was never written as a
+    // hole: on Unix, where a file system that holds it takes a few pages.
+    #[cfg(unix)]
+    {
+      let mut file = tempfile::tempfile().expect("a file");
+      file.write_all(&[0xEE; 200]).expect("the low bytes");
+      file.seek(SeekFrom::Start(far)).expect("a seek");
+      let mut writer = Writer::open_seekable(file, &tracks, Options::default()).expect("a table");
+      fill(&mut writer, frames);
+      let (mut file, _) = writer.finish().expect("an end");
+      let end = file.stream_position().expect("a position");
+      assert_eq!(end, far + oracle.len() as u64, "{frames:?}");
+      let mut read = |at, len| {
+        let mut bytes = vec![0; len];
+        file.seek(SeekFrom::Start(at)).expect("a seek");
+        file.read_exact(&mut bytes).expect("the bytes");
+        bytes
+      };
+      assert_eq!(read(0, 200), [0xEE; 200]);
+      assert_eq!(read(far, oracle.len()), oracle, "{frames:?}");
+      assert_eq!(file.metadata().expect("its length").len(), end);
+    }
   }
 
   // `Writer::open` writes as over a sink that cannot seek.
   let options = Options::default().with_sink(Sink::Seekable);
   let mut writer = Writer::open(Vec::new(), &tracks, options).expect("a table");
   fill(&mut writer, [3, 2]);
-  let written = writer.finish().expect("an end");
+  let (written, _) = writer.finish().expect("an end");
   assert_eq!(
     written,
     two_flacs(Sink::Unseekable, [handed, info], [3, 2]).0
   );
+}
 
-  // Two frames and two: the first track's MD5 dropped, where the stream
-  // is patched; and the stream as written at open, both blocks of no
-  // total and no MD5.
-  let mut writer = Writer::open_seekable(
-    std::io::Cursor::new(Vec::new()),
-    &tracks,
-    Options::default(),
-  )
-  .expect("a table");
+/// **A file opened to append is an error, at the first patch**: it takes
+/// the stream, and then the first patch after it, where the writer asks
+/// once and finds it ([`WriteError::Moved`], [`Stage::AfterPatch`]). The
+/// error carries the report of the stream the writer meant to write, and
+/// the sink: the stream as written at open and that patch after it. Of a
+/// file — on Unix, where POSIX has a file opened so write at its end,
+/// wherever it was sent — and of a sink that writes so.
+#[test]
+#[cfg(feature = "std")]
+#[cfg_attr(miri, ignore = "writes files")]
+fn a_file_opened_to_append_is_an_error_at_the_first_patch() {
+  use support::sink::Faulty;
+  let [handed, info] = two_blocks();
+  let tracks = [
+    Track::new(Serial::new(1), Codec::Flac(handed)),
+    Track::new(Serial::new(2), Codec::Flac(info)),
+  ];
+  let mut writer =
+    Writer::open_seekable(Faulty::new(1 << 16), &tracks, Options::default()).expect("a table");
   fill(&mut writer, [2, 2]);
-  let (_, report) = writer.finish_into_sink().expect("an end");
-  assert_eq!(report.uncarried(), [Uncarried::FlacMd5Dropped { track: 0 }]);
+  let (sink, report) = writer.finish().expect("an end");
+  let first_page = sink.bytes()[..79].to_vec();
   let unpatched = two_flacs(Sink::Unseekable, [info, info], [2, 2]).0;
   let end = unpatched.len() as u64;
+  let judge = |error: &WriteError, stage, theirs: &oggoat::mux::MuxReport, bytes: &[u8]| {
+    assert!(
+      matches!(error, WriteError::Moved { expected: 79, found } if *found == end + 79),
+      "{error}"
+    );
+    assert_eq!(stage, Stage::AfterPatch { patch: 1, of: 2 });
+    assert_eq!(theirs, &report);
+    assert_eq!(bytes, [&unpatched[..], &first_page].concat());
+  };
 
-  // A file a handle sharing its position wrote to since open — a byte
-  // where the pages then ended: no byte of a patch, the stream as written
-  // about it, and the report.
-  let dir = tempfile::tempdir().expect("a directory");
-  let path = dir.path().join("shared.ogg");
-  let file = std::fs::File::create(&path).expect("a file");
-  let mut other = file.try_clone().expect("a handle");
-  let mut writer = Writer::open_seekable(file, &tracks, Options::default()).expect("a table");
+  let sink = Faulty::new(1 << 16).appending();
+  let mut writer = Writer::open_seekable(sink, &tracks, Options::default()).expect("a table");
   fill(&mut writer, [2, 2]);
-  let cut = writer.written() as usize;
-  other.write_all(b"x").expect("a byte");
-  let error = writer.finish_into_sink().expect_err("a moved sink");
-  assert!(
-    matches!(error.error(), WriteError::Moved { expected, found } if *expected == end && *found == end + 1),
-    "{error}"
-  );
-  assert_eq!(error.report(), Some(&report));
-  let mut bytes = std::fs::read(&path).expect("the file");
-  assert_eq!(bytes.remove(cut), b'x');
-  assert_eq!(bytes, unpatched);
+  let error = writer.finish().expect_err("a sink that appends");
+  judge(&error.error, error.stage, &error.report, error.sink.bytes());
 
-  // A file opened to append, which writes a patch's first byte at its
-  // end: no more of it, the stream as written and that byte, and the
-  // report. POSIX states it of a file opened with `O_APPEND`: the offset
-  // is set to the file's end before each write.
   #[cfg(unix)]
   {
+    let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join("append.ogg");
     let file = std::fs::OpenOptions::new()
       .append(true)
@@ -1953,17 +1993,9 @@ fn a_writer_over_a_file_writes_the_patches_where_its_stream_began() {
       .expect("a file");
     let mut writer = Writer::open_seekable(file, &tracks, Options::default()).expect("a table");
     fill(&mut writer, [2, 2]);
-    let mut error = writer.finish_into_sink().expect_err("a file that appends");
-    assert!(
-      matches!(error.error(), WriteError::Moved { expected: 1, found } if *found == end + 1),
-      "{error}"
-    );
-    let taken = error.take_report();
-    assert_eq!(error.report(), None);
-    assert_eq!(taken, Some(report));
+    let error = writer.finish().expect_err("a file that appends");
     let bytes = std::fs::read(&path).expect("the file");
-    assert_eq!(bytes[..unpatched.len()], unpatched);
-    assert_eq!(bytes[unpatched.len()..], *b"O");
+    judge(&error.error, error.stage, &error.report, &bytes);
   }
 }
 
@@ -2012,387 +2044,149 @@ fn write_late<W: std::io::Write>(writer: &mut Writer<W>) {
     .expect("a frame");
 }
 
-/// **A finish refused after its last page hands the report back**
-/// (`SinkError::report`): the review's case (REVIEW-7, 63) — two Opus
-/// tracks and a FLAC track of one frame of a block that states more and
-/// an MD5, in pages of 20 ms, the FLAC track ended by the finish — over a
-/// file a handle sharing its position (`try_clone`) writes a byte to
-/// before the finish. The finish is refused by name
-/// ([`WriteError::Moved`]), every page in the file, and the report it
-/// hands back is the report of the same stream finished over a file of
-/// its own: the entries learned at the finish among them, the FLAC
-/// track's MD5 dropped and its pages late, which the report before the
-/// finish does not hold.
+/// **A finish that fails, at whatever call of its sink, names the stage
+/// and the patch, and hands back the report and the sink**
+/// ([`oggoat::io::FinishError`]): of a stream whose FLAC track owes a patch
+/// after pages of two others, of one whose two FLAC tracks each owe one,
+/// and of one that owes none, over a sink that takes each write whole and
+/// over one that takes 30 bytes of each, every call the finish makes is
+/// refused in turn. Each is [`WriteError::Io`] at its [`Stage`]: the last
+/// pages; before a patch, at it, or after it, each by its number; the
+/// seek back; the flush. After it nothing more is asked of the sink, and
+/// the report is the one of the same stream at a good end, the entries
+/// learned at the finish among them.
 ///
-/// Before this law the report went with the writer, and those entries of
-/// a file every reader reads could not be had.
+/// And the calls are these and no others: after the last page, for each
+/// patch a seek to its place, its 79 bytes, and one question where the
+/// sink stands; a seek to the stream's end; a flush.
 #[test]
 #[cfg(feature = "std")]
-#[cfg_attr(miri, ignore = "writes files")]
-fn a_finish_refused_after_its_last_page_hands_back_the_report() {
-  use std::io::Write;
-  let head = synth::opus_head(1, 312);
-  let tracks = late_tracks(&head);
-  let options = late_options();
-  let fill = write_late::<std::fs::File>;
-  let dir = tempfile::tempdir().expect("a directory");
+#[cfg_attr(miri, ignore = "writes a stream a hundred times")]
+fn a_finish_that_fails_names_the_stage_and_hands_back_the_report_and_the_sink() {
+  use std::io::SeekFrom;
 
-  let own = std::fs::File::create(dir.path().join("own.ogg")).expect("a file");
-  let mut writer = Writer::open_seekable(own, &tracks, options).expect("a table");
-  fill(&mut writer);
-  let before = writer.report().try_clone().expect("a copy");
-  let (_, report) = writer.finish_into_sink().expect("an end");
-  let learned = [
-    Uncarried::FlacMd5Dropped { track: 2 },
-    Uncarried::PagesLate { track: 2 },
-  ];
-  assert_eq!(report.uncarried()[before.uncarried().len()..], learned);
-  assert_eq!(
-    report.uncarried()[..before.uncarried().len()],
-    *before.uncarried()
-  );
-
-  let path = dir.path().join("shared.ogg");
-  let shared = std::fs::File::create(&path).expect("a file");
-  let mut other = shared.try_clone().expect("a handle");
-  let mut writer = Writer::open_seekable(shared, &tracks, options).expect("a table");
-  fill(&mut writer);
-  assert_eq!(writer.report(), &before);
-  let cut = writer.written() as usize;
-  other.write_all(b"x").expect("a byte");
-  let mut error = writer.finish_into_sink().expect_err("a moved sink");
-  let end = match error.error() {
-    WriteError::Moved { expected, found } if *found == expected + 1 => *expected,
-    other => panic!("{other}"),
-  };
-  assert_eq!(error.take_report(), Some(report));
-  let (_, sink) = error.into_parts();
-  drop(sink);
-  // Every page in the file, about the other handle's byte.
-  let mut bytes = std::fs::read(&path).expect("the file");
-  assert_eq!(bytes.len() as u64, end + 1);
-  assert_eq!(bytes.remove(cut), b'x');
-  let pages = support::pages(&bytes);
-  assert_eq!(
-    pages.iter().filter(|page| page.flags & 4 != 0).count(),
-    3,
-    "every stream's last page"
-  );
-}
-
-/// **A finish that fails after its last page hands back the report where
-/// the sink took the whole stream, and no report where a patch may be
-/// torn** (REVIEW-8, 66; REVIEW-9, 69 and 70): the review's stream whose
-/// last pages lie late ([`late_tracks`]), its FLAC track owing a patch,
-/// over a sink that seeks and keeps what it takes
-/// ([`support::sink::Faulty`]):
-///
-/// - of a sink that fails the patch's first byte, [`WriteError::Io`],
-///   every page in it as written — the FLAC track's first page stating no
-///   total and no MD5 — and the report;
-/// - of one that fails the patch's other 78 bytes before it takes one,
-///   `Io`, the page as written at open, and the report — of one that
-///   takes none of them and says so (`Ok(0)`), an `Io` of
-///   [`std::io::ErrorKind::WriteZero`], as `Write::write_all` answers;
-/// - of one that interrupts each write, and of one that takes 1 byte or 5
-///   of each write and interrupts it first, a good end, the bytes of a
-///   good end and its report;
-/// - of one that takes a part of them and fails — 1, 22, 25, 40, 60 or 77
-///   bytes, the review's torn pages, a new checksum over the old body,
-///   among them — `Io`, the patch in it that far, and no report: the page
-///   may be torn, the stream the caller's to discard. So too of one that
-///   takes 25 and then none, saying so (`Ok(0)`, an `Io` of `WriteZero`);
-///   of one that takes 10, interrupts the next write, takes 10 more and
-///   fails; and through a buffered sink ([`std::io::BufWriter`]), which
-///   takes the 78 bytes whole and writes them out where the writer asks
-///   where it stands;
-/// - of one that fails the seek back to the stream's end after the patch,
-///   `Io`, the bytes of a good end, and the report;
-/// - of one that fails the flush, `Io`, the bytes of a good end, and the
-///   report;
-/// - of one that writes at its end wherever it is sent and fails the
-///   flush, [`WriteError::Moved`], after the FLAC track's first byte and
-///   before the flush: the stream as written and that byte, and the
-///   report.
-///
-/// And two FLAC tracks, each owing a patch: of a sink that fails the
-/// second patch's first byte, or its other 78 bytes before it takes one,
-/// `Io`, the first patch in it and the second page as written at open,
-/// and the report; of one that takes 25 of those 78, directly or through
-/// a buffered sink, `Io`, the second patch in it that far, and no report;
-/// of one that fails the seek back, the bytes of a good end and the
-/// report.
-///
-/// Each report handed back is the report of the same stream at a good
-/// end, the entries learned at the finish among them.
-///
-/// Before this law a writer that handed back the report with `Moved`
-/// alone, let the flush's error stand over `Moved`, handed it back of a
-/// patch the sink took a part of — of a torn page, which libavformat,
-/// opusfile and libvorbisfile refuse the file for — or of no second
-/// patch, or swallowed a failure at the patch's rest or at the seek back,
-/// passed every law; so did one that forgot the bytes taken where a write
-/// after them took none (`Ok(0)`), or counted afresh after an interrupted
-/// write, or kept the last write's count alone — which writes without end
-/// over a sink that takes a byte at a time — or handed the report back
-/// where a buffered sink tore the second patch.
-#[test]
-#[cfg(feature = "std")]
-fn a_finish_that_fails_after_its_last_page_hands_back_the_report_where_the_stream_is_whole() {
-  use std::io::{BufWriter, Seek, Write};
-
-  use oggoat::{io::SinkError, mux::MuxReport};
-  use support::sink::{Fault, Faulty};
+  use oggoat::{io::FinishError, mux::MuxReport};
+  use support::sink::{Call, Faulty};
 
   const ROOM: usize = 1 << 16;
-  /// The 79 bytes of a FLAC track's first page.
-  const PAGE: usize = 79;
+  /// The streams: what a finish answers, and the calls made before it.
+  type Finished = (Result<(Faulty, MuxReport), Box<FinishError<Faulty>>>, usize);
+  fn finished(writer: Writer<Faulty>) -> Finished {
+    let before = writer.get_ref().calls().len();
+    (writer.finish().map_err(Box::new), before)
+  }
+  fn late(sink: Faulty) -> Finished {
+    let head = synth::opus_head(1, 312);
+    let mut writer =
+      Writer::open_seekable(sink, &late_tracks(&head), late_options()).expect("a table");
+    write_late(&mut writer);
+    finished(writer)
+  }
+  fn two(sink: Faulty) -> Finished {
+    let tracks = [1, 2].map(|serial| Track::new(Serial::new(serial), Codec::Flac(two_blocks()[0])));
+    let mut writer = Writer::open_seekable(sink, &tracks, Options::default()).expect("a table");
+    fill(&mut writer, [2, 2]);
+    finished(writer)
+  }
+  fn none(sink: Faulty) -> Finished {
+    let material = Material::new();
+    let tracks = [Track::new(Serial::new(1), material.codec(Kind::Vp8))];
+    let mut writer = Writer::open_seekable(sink, &tracks, Options::default()).expect("a table");
+    let frame = synth::vp8_frame(true, true, 0, 50);
+    writer.write(0, Packet::new(&frame, 0, 1)).expect("a frame");
+    finished(writer)
+  }
   /// Where the first page of the stream of `serial` begins.
-  fn first_page(bytes: &[u8], serial: u32) -> usize {
+  fn first_page(bytes: &[u8], serial: u32) -> u64 {
     (0..bytes.len() - 27)
       .find(|&at| {
         bytes[at..at + 4] == *b"OggS"
           && bytes[at + 5] & support::FIRST != 0
           && bytes[at + 14..at + 18] == serial.to_le_bytes()
       })
-      .expect("the first page")
+      .expect("the first page") as u64
   }
-  fn late<W: Write + Seek>(sink: W) -> Result<(W, MuxReport), SinkError<W>> {
-    let head = synth::opus_head(1, 312);
-    let tracks = late_tracks(&head);
-    let mut writer = Writer::open_seekable(sink, &tracks, late_options()).expect("a table");
-    write_late(&mut writer);
-    writer.finish_into_sink()
-  }
-  /// Two FLAC tracks, serial numbers 1 and 2, each of a block that states
-  /// 3 × 4096 samples and an MD5, and each two frames of 4096: each owes
-  /// a patch.
-  fn two_patches<W: Write + Seek>(sink: W) -> Result<(W, MuxReport), SinkError<W>> {
-    let info = flac::StreamInfo::from_extradata(&Material::new().flac).expect("STREAMINFO");
-    let handed = info
-      .with_total_samples(3 * 4096, Some([0x51; 16]))
-      .expect("a total");
-    let flacs = [
-      Track::new(Serial::new(1), Codec::Flac(handed)),
-      Track::new(Serial::new(2), Codec::Flac(handed)),
-    ];
-    let mut writer = Writer::open_seekable(sink, &flacs, Options::default()).expect("a table");
-    for number in 0..2 {
-      for track in 0..2 {
-        let frame = synth::flac_frame(4096, number, 5, 40);
-        let pts = i64::from(number) * 4096;
-        writer
-          .write(track, Packet::new(&frame, pts, 4096))
-          .expect("a frame");
+
+  let restated = |track, written| Uncarried::FlacRestated {
+    track,
+    stated: 3 * 4096,
+    written,
+  };
+  for (stream, serials, learned) in [
+    (
+      late as fn(Faulty) -> Finished,
+      &[102][..],
+      &[restated(2, 4096), Uncarried::PagesLate { track: 2 }][..],
+    ),
+    (two, &[1, 2], &[restated(0, 8192), restated(1, 8192)]),
+    (none, &[], &[]),
+  ] {
+    for at_most in [usize::MAX, 30] {
+      let sink = || Faulty::new(ROOM).trickling(at_most);
+      let (good, before) = stream(sink());
+      let (good, report) = good.expect("an end");
+      assert!(report.uncarried().ends_with(learned), "{report:?}");
+
+      // The calls the finish makes, by the module's account of it.
+      let calls = &good.calls()[before..];
+      let pages = calls
+        .iter()
+        .take_while(|call| matches!(call, Call::Write(_)))
+        .count();
+      assert_ne!(pages, 0);
+      let mut expected = vec![Stage::Pages; pages];
+      let mut asked = calls[..pages].to_vec();
+      let of = serials.len();
+      for (patch, &serial) in (1..).zip(serials) {
+        let place = first_page(good.bytes(), serial);
+        asked.push(Call::Seek(SeekFrom::Start(place)));
+        expected.push(Stage::BeforePatch { patch, of });
+        let mut left = 79;
+        while left > 0 {
+          asked.push(Call::Write(left));
+          expected.push(Stage::Patch { patch, of });
+          left -= left.min(at_most);
+        }
+        asked.push(Call::Seek(SeekFrom::Current(0)));
+        expected.push(Stage::AfterPatch { patch, of });
+      }
+      if of > 0 {
+        let end = good.bytes().len() as u64;
+        asked.push(Call::Seek(SeekFrom::Start(end)));
+        expected.push(Stage::SeekBack);
+      }
+      asked.push(Call::Flush);
+      expected.push(Stage::Flush);
+      assert_eq!(calls, asked);
+
+      // Each of them refused in turn.
+      for (nth, stage) in (before..).zip(expected) {
+        let error = stream(sink().failing_at(nth))
+          .0
+          .expect_err("a refused call");
+        assert!(
+          matches!(&error.error, WriteError::Io(error) if error.kind() == std::io::ErrorKind::Other),
+          "{error}"
+        );
+        assert_eq!(error.stage, stage, "call {nth}");
+        assert_eq!(error.report, report, "call {nth}");
+        assert_eq!(error.sink.calls(), &good.calls()[..=nth]);
       }
     }
-    writer.finish_into_sink()
   }
-  let finished = |fault| late(Faulty::new(ROOM, fault));
-  let inside = |write, takes| Fault::Inside { write, takes };
-
-  let (good, report) = finished(Fault::Never).expect("an end");
-  assert_eq!(
-    report.uncarried()[report.uncarried().len() - 2..],
-    [
-      Uncarried::FlacMd5Dropped { track: 2 },
-      Uncarried::PagesLate { track: 2 }
-    ]
-  );
-  let good = good.bytes();
-
-  // The patch's first byte refused: every page as written.
-  let error = finished(inside(0, 0)).expect_err("a patch refused");
-  assert!(matches!(error.error(), WriteError::Io(_)), "{error}");
-  assert_eq!(error.report(), Some(&report));
-  let written = error.into_sink();
-  let written = written.bytes();
-  assert_eq!(written.len(), good.len());
-  // The FLAC track's first page, the one the patch restates.
-  let pages = support::pages(written);
-  let first = pages
-    .iter()
-    .find(|page| page.serial == 102 && page.flags & support::FIRST != 0)
-    .expect("the FLAC track's first page");
-  let info = flac::StreamInfo::from_extradata(&Material::new().flac).expect("STREAMINFO");
-  assert_eq!(first.body[17..], info.first_packet(1)[17..], "no total");
-  assert_ne!(written, good);
-  let at = first_page(written, 102);
-  assert_eq!(written[..at], good[..at]);
-  assert_eq!(written[at + PAGE..], good[at + PAGE..]);
-
-  // The rest refused before a byte of it is taken: the page as written
-  // at open, and the stream whole.
-  let error = finished(inside(1, 0)).expect_err("a patch refused");
-  assert!(matches!(error.error(), WriteError::Io(_)), "{error}");
-  assert_eq!(error.report(), Some(&report));
-  assert_eq!(error.into_sink().bytes(), written);
-
-  // The rest taken as `Write::write_all` takes it: a write interrupted
-  // made again, a write cut short made again for the rest — 1 byte or 5
-  // at a time, each write interrupted first — and one that takes no byte
-  // an error. A writer that counts the bytes taken wrong writes on past
-  // the sink's room, which fails the law.
-  for at_most in [None, Some(1), Some(5)] {
-    let sink = Faulty::new(ROOM, Fault::Never).interrupting();
-    let sink = match at_most {
-      Some(at_most) => sink.trickling(at_most),
-      None => sink,
-    };
-    let (taken, ended) = late(sink).expect("an end");
-    assert_eq!(
-      (taken.bytes(), ended),
-      (good, report.try_clone().expect("a copy")),
-      "{at_most:?}"
-    );
-  }
-  let error = finished(Fault::Stalls { write: 1 }).expect_err("a patch refused");
-  assert!(
-    matches!(error.error(), WriteError::Io(error) if error.kind() == std::io::ErrorKind::WriteZero),
-    "{error}"
-  );
-  assert_eq!(error.report(), Some(&report));
-  assert_eq!(error.into_sink().bytes(), written);
-
-  // A part of the rest taken: the patch that far, which may tear the
-  // page, an error of the kind the sink answered, and no report.
-  let tears = |sink: Faulty, taken: usize, kind: std::io::ErrorKind| {
-    let error = late(sink).expect_err("a patch torn");
-    assert!(
-      matches!(error.error(), WriteError::Io(error) if error.kind() == kind),
-      "{taken}: {error}"
-    );
-    assert_eq!(error.report(), None, "{taken}");
-    let torn = error.into_sink();
-    let torn = torn.bytes();
-    let cut = at + 1 + taken;
-    assert_eq!(torn[..cut], good[..cut], "{taken}");
-    assert_eq!(torn[cut..], written[cut..], "{taken}");
-  };
-  for takes in [1, 22, 25, 40, 60, 77] {
-    let sink = Faulty::new(ROOM, inside(1, takes));
-    tears(sink, usize::from(takes), std::io::ErrorKind::Other);
-  }
-  // 25 taken, and the next write takes none and says so (`Ok(0)`).
-  let sink = Faulty::new(ROOM, Fault::Stalls { write: 2 }).trickling(25);
-  tears(sink, 25, std::io::ErrorKind::WriteZero);
-  // 10 taken, the next write interrupted and made again, 10 more taken,
-  // and the next refused.
-  let sink = Faulty::new(ROOM, inside(3, 0)).trickling(10).interrupting();
-  tears(sink, 20, std::io::ErrorKind::Other);
-  // Through a buffered sink: the rest taken whole, and written out in
-  // part where the writer asks where the sink stands.
-  let error = late(BufWriter::new(Faulty::new(ROOM, inside(1, 25)))).expect_err("a patch torn");
-  assert!(matches!(error.error(), WriteError::Io(_)), "{error}");
-  assert_eq!(error.report(), None);
-  let (torn, _) = error.into_sink().into_parts();
-  let torn = torn.bytes();
-  let cut = at + 1 + 25;
-  assert_eq!(torn[..cut], good[..cut]);
-  assert_eq!(torn[cut..], written[cut..]);
-
-  // The seek back to the end refused: every page whole, the patch in it.
-  let error = finished(Fault::SeekEnd).expect_err("a seek refused");
-  assert!(matches!(error.error(), WriteError::Io(_)), "{error}");
-  assert_eq!(error.report(), Some(&report));
-  assert_eq!(error.into_sink().bytes(), good);
-
-  // The flush refused: every page and the patch.
-  let error = finished(Fault::Flush).expect_err("a flush refused");
-  assert!(matches!(error.error(), WriteError::Io(_)), "{error}");
-  assert_eq!(error.report(), Some(&report));
-  assert_eq!(error.into_sink().bytes(), good);
-
-  // A sink that writes at its end, and whose flush fails: moved, the
-  // flush never asked.
-  let error = late(Faulty::appending(ROOM, Fault::Flush)).expect_err("a moved sink");
-  let moved = match *error.error() {
-    WriteError::Moved { expected, found } if found == good.len() as u64 + 1 => expected - 1,
-    ref other => panic!("{other}"),
-  };
-  assert_eq!(error.report(), Some(&report));
-  let appended = error.into_sink();
-  let appended = appended.bytes();
-  assert_eq!(appended[..good.len()], *written);
-  assert_eq!(appended[good.len()..], *b"O");
-  // Where the patch was sent: the FLAC track's first page.
-  assert_eq!(moved, at as u64);
-
-  // Two FLAC tracks, each owing a patch: the second's faults.
-  let two = |fault| two_patches(Faulty::new(ROOM, fault));
-  let (good, report) = two(Fault::Never).expect("an end");
-  assert_eq!(
-    report.uncarried(),
-    [
-      Uncarried::FlacMd5Dropped { track: 0 },
-      Uncarried::FlacMd5Dropped { track: 1 }
-    ]
-  );
-  let good = good.bytes();
-  let error = two(inside(0, 0)).expect_err("a patch refused");
-  assert_eq!(error.report(), Some(&report));
-  let written = error.into_sink();
-  let written = written.bytes();
-  let (first, second) = (first_page(written, 1), first_page(written, 2));
-  assert!(first + PAGE <= second, "{first} {second}");
-  assert_ne!(written[first..first + PAGE], good[first..first + PAGE]);
-  assert_ne!(written[second..second + PAGE], good[second..second + PAGE]);
-
-  // The second patch's first byte, or its rest before a byte of it,
-  // refused: the first patch in, the second page as written at open.
-  for write in [2, 3] {
-    let error = two(inside(write, 0)).expect_err("a patch refused");
-    assert!(
-      matches!(error.error(), WriteError::Io(_)),
-      "{write}: {error}"
-    );
-    assert_eq!(error.report(), Some(&report), "{write}");
-    let bytes = error.into_sink();
-    let bytes = bytes.bytes();
-    assert_eq!(bytes[..second], good[..second], "{write}");
-    assert_eq!(bytes[second..], written[second..], "{write}");
-  }
-  // A part of the second patch's rest taken: no report.
-  let error = two(inside(3, 25)).expect_err("a patch torn");
-  assert!(matches!(error.error(), WriteError::Io(_)), "{error}");
-  assert_eq!(error.report(), None);
-  let torn = error.into_sink();
-  let torn = torn.bytes();
-  let cut = second + 1 + 25;
-  assert_eq!(torn[..cut], good[..cut]);
-  assert_eq!(torn[cut..], written[cut..]);
-  // So too through a buffered sink, which writes the second patch's rest
-  // out where the writer asks where it stands.
-  let error =
-    two_patches(BufWriter::new(Faulty::new(ROOM, inside(3, 25)))).expect_err("a patch torn");
-  assert!(matches!(error.error(), WriteError::Io(_)), "{error}");
-  assert_eq!(error.report(), None);
-  let (torn, _) = error.into_sink().into_parts();
-  let torn = torn.bytes();
-  assert_eq!(torn[..cut], good[..cut]);
-  assert_eq!(torn[cut..], written[cut..]);
-  // The seek back refused: both patches in, and the report.
-  let error = two(Fault::SeekEnd).expect_err("a seek refused");
-  assert!(matches!(error.error(), WriteError::Io(_)), "{error}");
-  assert_eq!(error.report(), Some(&report));
-  assert_eq!(error.into_sink().bytes(), good);
 }
 
-/// **A track a library reader never opens is reported, by the reader**:
-/// opusfile and libvorbisfile open the file's first stream of their codec
-/// alone ([`Uncarried::NotFirstOfCodec`]), so each Opus track after the
-/// first is opusfile's, and each Vorbis track after the first
-/// libvorbisfile's — a Theora track ahead of them all, and FLAC tracks,
-/// which libFLAC opens by their serial numbers, among them, change
-/// nothing. A family opusfile does not open is of the first Opus track
-/// alone ([`Uncarried::OpusFamily`]): a later track of family 2 is the
-/// reader's never opened, and not of a family it refuses. A table of one
-/// track of each codec reports nothing. And a picture opusfile refuses
-/// is opusfile's to report on the first Opus track alone: on the second,
-/// which it never opens, the picture is FFmpeg's, which reads it as
-/// stated (REVIEW-7, 62).
+/// **A track a library reader never opens is reported**: opusfile and
+/// libvorbisfile open the file's first stream of their codec alone
+/// ([`Uncarried::NotFirstOfCodec`]), so each Opus track after the first
+/// and each Vorbis track after the first is reported — a Theora track
+/// ahead of them all, and FLAC tracks, which libFLAC opens by their serial
+/// numbers, among them, change nothing. A family opusfile does not open is
+/// of the first Opus track alone ([`Uncarried::OpusFamily`]): a later
+/// track of family 2 is one it never opens, and not one of a family it
+/// refuses. A table of one track of each codec reports nothing.
 #[test]
-fn a_track_a_library_reader_never_opens_is_reported_by_the_reader() {
+fn a_track_a_library_reader_never_opens_is_reported() {
   let material = Material::new();
   let family = |family: u8| {
     let mut head = synth::opus_head(4, PRE_SKIP);
@@ -2413,8 +2207,7 @@ fn a_track_a_library_reader_never_opens_is_reported_by_the_reader() {
     let muxer = Muxer::open(&tracks, Options::default()).expect("a table");
     muxer.report().uncarried().to_vec()
   };
-  let never = |track, reader| Uncarried::NotFirstOfCodec { track, reader };
-  let (opusfile, vorbisfile) = (Reader::Opusfile, Reader::Vorbisfile);
+  let never = |track| Uncarried::NotFirstOfCodec { track };
   assert_eq!(
     report(&[
       opus(&zero),
@@ -2426,7 +2219,7 @@ fn a_track_a_library_reader_never_opens_is_reported_by_the_reader() {
       material.codec(Kind::Flac),
       opus(&zero),
     ]),
-    [never(2, opusfile), never(5, vorbisfile), never(7, opusfile)]
+    [never(2), never(5), never(7)]
   );
   assert_eq!(
     report(&[opus(&two), opus(&zero)]),
@@ -2435,56 +2228,10 @@ fn a_track_a_library_reader_never_opens_is_reported_by_the_reader() {
         track: 0,
         family: 2
       },
-      never(1, opusfile)
+      never(1)
     ]
   );
   assert_eq!(report(&KINDS.map(|kind| material.codec(kind))), []);
-  assert_eq!(opusfile.to_string(), "opusfile");
-  assert_eq!(vorbisfile.to_string(), "libvorbisfile");
-
-  // A GIF's screen of 16 by 8, stated so: read as stated by both. Of
-  // whole groups of base64 and a character after them, it is no multiple
-  // of four long, which opusfile refuses and FFmpeg's reader reads.
-  let gif = b"GIF89a\x10\x00\x08\x00\x00\x00\x00";
-  let mut description = String::new();
-  let block = loop {
-    let block = synth::sized_block(3, b"image/gif", description.as_bytes(), [16, 8, 24, 0], gif);
-    if block.len().is_multiple_of(3) {
-      break block;
-    }
-    description.push('.');
-  };
-  let good = synth::base64(&block);
-  let refused = format!("{good}A");
-  let pictures = |first: &str, second: &str| {
-    let fields = [
-      [("METADATA_BLOCK_PICTURE", first)],
-      [("METADATA_BLOCK_PICTURE", second)],
-    ];
-    let head = synth::opus_head(2, PRE_SKIP);
-    let head = opus::Head::parse(&head).expect("an OpusHead");
-    let tracks: Vec<Track<'_>> = fields
-      .iter()
-      .enumerate()
-      .map(|(at, field)| {
-        Track::new(Serial::new(at as u32 + 1), Codec::Opus(head))
-          .with_comment(Comment::new().with_fields(field))
-      })
-      .collect();
-    let muxer = Muxer::open(&tracks, Options::default()).expect("a table");
-    muxer.report().uncarried().to_vec()
-  };
-  let refused_by = |track| Uncarried::CommentField {
-    track,
-    at: CommentAt::Field(0),
-    loss: CommentLoss::Picture { reader: opusfile },
-  };
-  assert_eq!(pictures(&good, &good), [never(1, opusfile)]);
-  assert_eq!(pictures(&good, &refused), [never(1, opusfile)]);
-  assert_eq!(
-    pictures(&refused, &good),
-    [refused_by(0), never(1, opusfile)]
-  );
 }
 
 /// **A file with nothing to play is refused, and so is an empty first
@@ -2540,10 +2287,7 @@ fn a_file_with_nothing_to_play_and_an_empty_first_opus_stream_are_refused() {
   assert_eq!(muxer.finish().map(|_| ()), Err(empty));
   assert!(!muxer.is_failed() && !muxer.is_finished());
   // The second Opus stream is one opusfile never opens.
-  let never = Uncarried::NotFirstOfCodec {
-    track: 2,
-    reader: Reader::Opusfile,
-  };
+  let never = Uncarried::NotFirstOfCodec { track: 2 };
   assert_eq!(muxer.report().uncarried(), [never]);
   write(&mut muxer, 1, &packet, -i64::from(PRE_SKIP), 960, &mut out);
   drain(muxer.finish().expect("an end"), &mut out);
@@ -2588,10 +2332,7 @@ fn a_file_with_nothing_to_play_and_an_empty_first_opus_stream_are_refused() {
   assert_eq!(
     muxer.report().uncarried(),
     [
-      Uncarried::NotFirstOfCodec {
-        track: 1,
-        reader: Reader::Opusfile
-      },
+      Uncarried::NotFirstOfCodec { track: 1 },
       Uncarried::NoPackets { track: 0 }
     ]
   );
@@ -2672,18 +2413,15 @@ fn the_end_comes_in_the_order_of_the_last_packets() {
 }
 
 /// **The chapters of every track are judged together, as FFmpeg's reader
-/// keeps one of a number for the file**: two tracks that define a chapter
-/// otherwise — another start, another title, a title field of a later
-/// track's — are refused by name, the definition the reader keeps named,
-/// in the order the reader reads the comments, a Theora track's first.
-/// The same definition twice, and chapters of other numbers, are taken;
-/// and so is a chapter of no title read before one of a title, or before
-/// a title field — it states only its start, as a start field does —
-/// where the other way round the later start drops the title, refused.
-/// And what the reader loses of each comment's fields is reported by its
-/// place, in the table's order, where a field is a field to the reader —
-/// a title field of a chapter a comment read before it defines is the
-/// chapter's.
+/// keeps one of a number for the file**: two tracks that state a chapter
+/// otherwise — another start, another title, or one of them none — are
+/// refused by name, in the order the reader reads the comments, a Theora
+/// track's first; the same chapter in both, and chapters of other
+/// numbers, are taken. A field that titles a chapter of a track read
+/// before its own is no tag to the reader, and is refused by name, where
+/// the same field of the track read first is one, and is taken. And what
+/// the reader loses of each comment's fields is reported by its place, in
+/// the table's order.
 #[test]
 fn chapters_are_judged_across_the_table_and_what_a_field_loses_is_reported() {
   let material = Material::new();
@@ -2692,30 +2430,35 @@ fn chapters_are_judged_across_the_table_and_what_a_field_loses_is_reported() {
   };
   let open = |tracks: &[Track<'_>]| Muxer::open(tracks, Options::default());
   let first = [Chapter::new(1, 0).with_title("first")];
-  let second = [Chapter::new(1, 5).with_title("second")];
+  let second = [Chapter::new(1, 5).with_title("first")];
   let retitled = [Chapter::new(1, 0).with_title("second")];
   let untitled = [Chapter::new(1, 0)];
-  let other = [Chapter::new(2, 5).with_title("second")];
+  // The chapters of the other track beside it, the numbers on either side.
+  let other = [
+    Chapter::new(0, 5).with_title("second"),
+    Chapter::new(2, 5).with_title("second"),
+  ];
   let chapters = |chapters| Comment::new().with_chapters(chapters);
-  let conflict = |track, kept_track, at, kept| {
+  let conflict = |first, track| {
     Err(MuxOpenError::ChapterConflict {
       number: 1,
+      first,
       track,
-      at,
-      kept_track,
-      kept,
     })
   };
   for later in [&second, &retitled, &untitled] {
-    assert_eq!(
-      open(&[
-        track(1, Kind::Opus, chapters(&first)),
-        track(2, Kind::Opus, chapters(later)),
-      ])
-      .map(|_| ()),
-      conflict(0, 1, CommentAt::Chapter(0), CommentAt::Chapter(0)),
-      "{later:?}"
-    );
+    for (a, b) in [(&first, later), (later, &first)] {
+      assert_eq!(
+        open(&[
+          track(1, Kind::Opus, chapters(a)),
+          track(2, Kind::Opus, chapters(&other)),
+          track(3, Kind::Opus, chapters(b)),
+        ])
+        .map(|_| ()),
+        conflict(0, 2),
+        "{later:?}"
+      );
+    }
   }
   // A Theora track's comment is read first, wherever it is in the table.
   assert_eq!(
@@ -2724,88 +2467,128 @@ fn chapters_are_judged_across_the_table_and_what_a_field_loses_is_reported() {
       track(2, Kind::Theora, chapters(&second)),
     ])
     .map(|_| ()),
-    conflict(1, 0, CommentAt::Chapter(0), CommentAt::Chapter(0))
+    conflict(1, 0)
   );
-  // A field of a later track titles the chapter an earlier one defines.
-  let title = [("CHAPTER001NAME", "premier")];
-  assert_eq!(
-    open(&[
+  // The same chapter twice, and other numbers, are taken.
+  for later in [&first[..], &other] {
+    let tables = [
       track(1, Kind::Opus, chapters(&first)),
-      track(2, Kind::Vorbis, Comment::new().with_fields(&title)),
-    ])
-    .map(|_| ()),
-    conflict(0, 1, CommentAt::Chapter(0), CommentAt::Field(0))
-  );
-  // A start field of another time, in another mapping.
-  let start = [("chapter001", "00:00:00.001")];
-  assert_eq!(
-    open(&[
-      track(1, Kind::Flac, Comment::new().with_fields(&start)),
-      track(2, Kind::Vp8, chapters(&first)),
-    ])
-    .map(|_| ()),
-    conflict(0, 1, CommentAt::Field(0), CommentAt::Chapter(0))
-  );
-  // The same definition twice, and other numbers, are taken; and a
-  // chapter of no title before a title, of a chapter or of a field.
-  let same = [("CHAPTER001", "00:00:00.000"), ("CHAPTER001NAME", "first")];
-  let named = [("CHAPTER001NAME", "first")];
-  for (a, b) in [
-    (chapters(&first), chapters(&first)),
-    (chapters(&first), chapters(&other)),
-    (chapters(&first), Comment::new().with_fields(&same)),
-    (chapters(&untitled), chapters(&first)),
-    (chapters(&untitled), Comment::new().with_fields(&named)),
-  ] {
-    let muxer = open(&[track(1, Kind::Opus, a), track(2, Kind::Vorbis, b)]).expect("a table");
-    assert_eq!(muxer.report().uncarried(), []);
+      track(2, Kind::Vorbis, chapters(later)),
+    ];
+    assert_eq!(open(&tables).expect("a table").report().uncarried(), []);
   }
 
-  // What a field loses, by its place; a title field of a chapter defined
-  // before it is the chapter's.
+  // A field that titles a chapter of a comment read before its own; one
+  // of another number, and one read before it, are tags.
+  let fields = [("ARTIST", "a"), ("chapter001name", "premier")];
+  let field = Comment::new().with_fields(&fields);
+  let refused = |track| {
+    Err(MuxOpenError::Comment {
+      track,
+      refusal: CommentRefusal::ChapterField { index: 1 },
+    })
+  };
+  for (tracks, answer) in [
+    (
+      [(Kind::Opus, chapters(&first)), (Kind::Vorbis, field)],
+      refused(1),
+    ),
+    (
+      [(Kind::Opus, field), (Kind::Theora, chapters(&first))],
+      refused(0),
+    ),
+    (
+      [(Kind::Opus, field), (Kind::Vorbis, chapters(&first))],
+      Ok(()),
+    ),
+    (
+      [(Kind::Opus, chapters(&other)), (Kind::Vorbis, field)],
+      Ok(()),
+    ),
+    (
+      [
+        (Kind::Opus, Comment::new()),
+        (Kind::Vorbis, field.with_chapters(&first)),
+      ],
+      Ok(()),
+    ),
+  ] {
+    let [(a, b), (c, d)] = tracks;
+    let opened = open(&[track(1, a, b), track(2, c, d)]);
+    assert_eq!(opened.map(|_| ()), answer, "{tracks:?}");
+  }
+
+  // What a field loses, by its place.
   let five = [Chapter::new(5, 0).with_title("fi;ve")];
   let fields = [
     ("TITLE", "a"),
     ("title", "b"),
     ("EMPTY", ""),
     ("CHAPTER005NAME", "fi;ve"),
+    ("DESCRIPTION", "words"),
   ];
   let titled = [Chapter::new(6, 0).with_title("")];
   let muxer = open(&[
-    track(1, Kind::Opus, chapters(&five)),
     track(
       2,
       Kind::Vorbis,
       Comment::new().with_fields(&fields).with_chapters(&titled),
     ),
+    track(1, Kind::Opus, chapters(&five)),
   ])
   .expect("a table");
   let lost = |track, at, loss| Uncarried::CommentField { track, at, loss };
-  let told = [
-    lost(1, CommentAt::Field(0), CommentLoss::Merged { with: 1 }),
-    lost(1, CommentAt::Field(1), CommentLoss::Merged { with: 0 }),
-    lost(1, CommentAt::Field(2), CommentLoss::Empty),
-    lost(1, CommentAt::Chapter(0), CommentLoss::Empty),
-  ];
-  assert_eq!(muxer.report().uncarried(), told);
-  // Read before the chapter, the title field is a field.
-  let muxer = open(&[
-    track(
-      2,
-      Kind::Vorbis,
-      Comment::new().with_fields(&fields).with_chapters(&titled),
-    ),
-    track(1, Kind::Opus, chapters(&five)),
-  ])
-  .expect("a table");
   let told = [
     lost(0, CommentAt::Field(0), CommentLoss::Merged { with: 1 }),
     lost(0, CommentAt::Field(1), CommentLoss::Merged { with: 0 }),
     lost(0, CommentAt::Field(2), CommentLoss::Empty),
     lost(0, CommentAt::Field(3), CommentLoss::Semicolon),
+    lost(
+      0,
+      CommentAt::Field(4),
+      CommentLoss::Renamed { name: "comment" },
+    ),
     lost(0, CommentAt::Chapter(0), CommentLoss::Empty),
   ];
   assert_eq!(muxer.report().uncarried(), told);
+}
+
+/// **A table of more streams than FFmpeg's reader makes of a file is
+/// refused by name**: a thousand tracks and pictures together open — of
+/// 998 tracks and two pictures on one of them, and on two of them, and of
+/// one track and 999 pictures — and one more, of a track or of a picture,
+/// is refused ([`MuxOpenError::TooManyStreams`]).
+#[test]
+#[cfg_attr(miri, ignore = "opens a thousand tracks of a page buffer each")]
+fn a_table_of_more_than_a_thousand_streams_is_refused() {
+  let material = Material::new();
+  // A GIF of 1 by 1, and no frame in it.
+  let image = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;";
+  let picture = Picture::from_image(3, "", image).expect("a picture");
+  let pictures = [picture; 1000];
+  let open = |tracks: usize, on: &[(usize, usize)]| {
+    let mut table: Vec<_> = (0..tracks)
+      .map(|track| Track::new(Serial::new(track as u32), material.codec(Kind::Vp8)))
+      .collect();
+    for &(track, count) in on {
+      let comment = Comment::new().with_pictures(&pictures[..count]);
+      table[track] = table[track].with_comment(comment);
+    }
+    Muxer::open(&table, Options::default()).map(|_| ())
+  };
+  let refused = |streams| {
+    Err(MuxOpenError::TooManyStreams {
+      streams,
+      most: 1000,
+    })
+  };
+  assert_eq!(open(1000, &[]), Ok(()));
+  assert_eq!(open(1001, &[]), refused(1001));
+  assert_eq!(open(998, &[(997, 2)]), Ok(()));
+  assert_eq!(open(998, &[(0, 1), (997, 1)]), Ok(()));
+  assert_eq!(open(998, &[(0, 2), (997, 1)]), refused(1001));
+  assert_eq!(open(1, &[(0, 999)]), Ok(()));
+  assert_eq!(open(1, &[(0, 1000)]), refused(1001));
 }
 
 /// **A table a muxer cannot open is refused by name**, and nothing is
@@ -2857,36 +2640,6 @@ fn a_table_a_muxer_cannot_open_is_refused_by_name() {
     // The same comment is one Opus's header states.
     assert_eq!(open(&[opus.with_comment(comment)]), Ok(()));
   }
-  // An OpusHead of a later version may be longer than its fields, but it
-  // completes on the first page: one of 65 024 bytes opens behind another
-  // track and is its BOS page's one packet; of one more, the head itself
-  // is refused, so no table holds it.
-  let mut long = vec![0; 65_024];
-  long[..19].copy_from_slice(b"OpusHead\x02\x02\x38\x01\x80\xbb\0\0\0\0\0");
-  let head = opus::Head::parse(&long).expect("a head of a later version");
-  let mut out = Vec::new();
-  let mut muxer = Muxer::open(
-    &[vorbis, Track::new(Serial::new(9), Codec::Opus(head))],
-    Options::default(),
-  )
-  .expect("the head completes on the first page");
-  let mut pages = muxer.headers().expect("the headers");
-  while let Some(page) = pages.next() {
-    out.extend_from_slice(page.header());
-    out.extend_from_slice(page.body());
-  }
-  drop(pages);
-  let pages = support::pages(&out);
-  assert_eq!(pages[1].serial, 9);
-  assert_eq!(pages[1].body, long);
-  long.push(0);
-  assert_eq!(
-    opus::Head::parse(&long).map(|_| ()),
-    Err(HeaderRefusal::OpusHeadPastFirstPage {
-      bytes: 65_025,
-      most: 65_024
-    })
-  );
   // FFmpeg's reader keeps a Theora header's length in 16 bits: a comment
   // header of 65 535 bytes opens, and one more is refused by name.
   let theora = Track::new(Serial::new(8), material.codec(Kind::Theora));
@@ -3024,7 +2777,7 @@ fn the_adapter_writes_the_muxers_pages_and_nothing_else() {
     .map(|track| writer.muxer().counts(track).expect("a track").bytes)
     .sum();
   assert_eq!(writer.written(), counted);
-  let sink = writer.finish().expect("an end");
+  let (sink, _) = writer.finish().expect("an end");
   assert_eq!(sink, by_hand);
   let total: u64 = (0..2)
     .map(|track| muxer.counts(track).expect("a track").bytes)
@@ -3064,21 +2817,19 @@ fn a_sink_that_fails_ends_the_output_there() {
   // In the header pages: the table was good, the sink was not — and the
   // sink comes back, holding what it took.
   let error = Writer::open(sink(100), &tracks, Options::default()).expect_err("a full sink");
-  assert!(matches!(error.error(), WriteError::Io(_)), "{error}");
+  assert!(matches!(error.error, WriteError::Io(_)), "{error}");
   assert_eq!(error.to_string(), "the sink failed: the sink is full");
-  assert_eq!(error.sink().taken.len(), 100);
-  let (error, back) = error.into_parts();
-  assert!(matches!(error, WriteError::Io(_)));
-  assert_eq!((back.taken.len(), back.room), (100, 0));
+  assert_eq!((error.sink.taken.len(), error.sink.room), (100, 0));
+  // `?` carries the error alone where the sink is not wanted.
+  assert!(matches!(WriteError::from(error), WriteError::Io(_)));
   // A table that is refused reaches the sink with no byte, and the sink
   // comes back as it went in.
   let error = Writer::open(sink(7), &[], Options::default()).expect_err("no table");
   assert!(matches!(
-    error.error(),
+    error.error,
     WriteError::Open(MuxOpenError::NoTracks)
   ));
-  let back = error.into_sink();
-  assert_eq!((back.taken.len(), back.room), (0, 7));
+  assert_eq!((error.sink.taken.len(), error.sink.room), (0, 7));
 
   let failed = |writer: &mut Writer<Failing>| {
     assert!(matches!(
@@ -3109,17 +2860,20 @@ fn a_sink_that_fails_ends_the_output_there() {
   assert!(matches!(error, WriteError::Io(_)), "{error}");
   assert_eq!(error.to_string(), "the sink failed: the sink is full");
   failed(&mut writer);
-  assert!(writer.is_failed());
+  assert!(writer.muxer().is_failed());
   // The end is refused, and the sink comes back with the refusal: what
   // it holds is what it took before it failed.
   let error = writer.finish().expect_err("a failed writer");
   assert!(matches!(
-    error.error(),
-    WriteError::Refused(MuxRefusal::Failed)
+    (&error.error, error.stage),
+    (WriteError::Refused(MuxRefusal::Failed), Stage::Pages)
   ));
-  let back = error.into_sink();
-  assert_eq!(back.taken.len(), headers + 70_000);
-  assert_eq!(back.taken[..4], *b"OggS");
+  assert_eq!(
+    error.to_string(),
+    "the stream is not delivered: at the last pages: the muxer failed: pages were left unread"
+  );
+  assert_eq!(error.sink.taken.len(), headers + 70_000);
+  assert_eq!(error.sink.taken[..4], *b"OggS");
 
   // At a track's last page.
   let mut writer = Writer::open(sink(headers), &tracks, Options::default()).expect("a table");
@@ -3139,15 +2893,18 @@ fn a_sink_that_fails_ends_the_output_there() {
     .write(0, Packet::new(b"\0held", 0, 64))
     .expect("a packet");
   assert_eq!(writer.written(), headers as u64);
-  let error = writer.finish_into_sink().expect_err("a full sink");
-  assert!(matches!(error.error(), WriteError::Io(_)));
-  // `?` carries the error alone where the sink is not wanted.
+  let error = writer.finish().expect_err("a full sink");
+  assert!(matches!(
+    (&error.error, error.stage),
+    (WriteError::Io(_), Stage::Pages)
+  ));
+  // `?` carries the error alone where the rest is not wanted.
   let carried: Result<(), WriteError> = (|| Err(error)?)();
   assert!(matches!(carried, Err(WriteError::Io(_))));
 
   // A writer that has not failed gives its sink up too, at any moment.
   let writer = Writer::open(Vec::new(), &tracks, Options::default()).expect("a table");
-  assert!(!writer.is_failed());
+  assert!(!writer.muxer().is_failed());
   assert_eq!(writer.into_sink().len(), headers);
 }
 
@@ -3181,9 +2938,8 @@ impl std::io::Write for Flushing {
 /// error**: a good end flushes the sink once, after the last page, and
 /// hands it back; a flush that fails is [`WriteError::Io`] with the sink,
 /// every page in it — the caller is not told of a good end its sink did
-/// not take — and the report of the good end (`SinkError::report`,
-/// REVIEW-8, 66). A sink in a `BufWriter` takes its last bytes at that
-/// flush.
+/// not take — and the report of the good end. A sink in a `BufWriter`
+/// takes its last bytes at that flush.
 #[cfg(feature = "std")]
 #[test]
 fn the_end_flushes_the_sink_and_a_flush_that_fails_is_its_error() {
@@ -3208,7 +2964,7 @@ fn the_end_flushes_the_sink_and_a_flush_that_fails_is_its_error() {
     }
     writer
   }
-  let whole = begun(Vec::new(), &tracks, &packets)
+  let (whole, _) = begun(Vec::new(), &tracks, &packets)
     .finish()
     .expect("an end");
   assert!(read_back(&whole)[0].ended);
@@ -3223,25 +2979,18 @@ fn the_end_flushes_the_sink_and_a_flush_that_fails_is_its_error() {
     assert_eq!(writer.get_ref().flushes, 0);
     writer
   };
-  let sink = flushing(false).finish().expect("an end");
-  assert_eq!((sink.taken, sink.flushes), (whole.clone(), 1));
-  let (sink, report) = flushing(false).finish_into_sink().expect("an end");
+  let (sink, report) = flushing(false).finish().expect("an end");
   assert_eq!((sink.taken, sink.flushes), (whole.clone(), 1));
   assert!(report.is_empty());
 
-  let errors = [
-    flushing(true).finish().expect_err("a flush that fails"),
-    flushing(true)
-      .finish_into_sink()
-      .expect_err("a flush that fails"),
-  ];
-  for error in errors {
-    assert!(matches!(error.error(), WriteError::Io(_)), "{error}");
-    assert_eq!(error.report(), Some(&report));
-    assert_eq!(error.to_string(), "the sink failed: the flush failed");
-    let sink = error.into_sink();
-    assert_eq!((sink.taken, sink.flushes), (whole.clone(), 1));
-  }
+  let error = flushing(true).finish().expect_err("a flush that fails");
+  assert!(matches!(error.error, WriteError::Io(_)), "{error}");
+  assert_eq!((error.stage, &error.report), (Stage::Flush, &report));
+  assert_eq!(
+    error.to_string(),
+    "the stream is not delivered: at the flush: the sink failed: the flush failed"
+  );
+  assert_eq!((error.sink.taken, error.sink.flushes), (whole, 1));
 }
 
 /// **The adapter hands back the sink, and the report with it**: at a
@@ -3291,16 +3040,22 @@ fn the_adapter_hands_back_the_sink_and_the_report() {
   // and no last page.
   let writer = begun();
   let written = writer.written();
-  let error = writer.finish_into_sink().expect_err("a short stream");
+  let error = writer.finish().expect_err("a short stream");
   assert!(
-    matches!(error.error(), WriteError::Refused(refusal) if *refusal == short),
+    matches!(error.error, WriteError::Refused(refusal) if refusal == short),
     "{error}"
   );
   assert_eq!(
     error.to_string(),
-    "track 1's end: an Opus stream of 960 samples is shorter than its pre-skip of 3840"
+    "the stream is not delivered: at the last pages: track 1's end: an Opus stream of 960 samples is shorter than its pre-skip of 3840"
   );
-  let sink = error.into_sink();
+  assert_eq!(error.stage, Stage::Pages);
+  // The entries known by then: no track was ended.
+  assert_eq!(
+    error.report.uncarried(),
+    [Uncarried::InvisibleFrameTimes { track: 0 }]
+  );
+  let sink = error.sink;
   assert_eq!(sink.len() as u64, written);
   assert!(support::pages(&sink).iter().all(|page| !page.is_last()));
 
@@ -3311,7 +3066,7 @@ fn the_adapter_hands_back_the_sink_and_the_report() {
     Err(WriteError::Refused(refusal)) if refusal == short
   ));
   assert_eq!(writer.written(), written);
-  assert!(!writer.is_failed());
+  assert!(!writer.muxer().is_failed());
   for index in 1..4 {
     writer
       .write(1, Packet::without_duration(&packet, index * 960 - 3840))
@@ -3322,7 +3077,7 @@ fn the_adapter_hands_back_the_sink_and_the_report() {
     writer.report().uncarried(),
     [Uncarried::InvisibleFrameTimes { track: 0 }]
   );
-  let (sink, report) = writer.finish_into_sink().expect("an end");
+  let (sink, report) = writer.finish().expect("an end");
   assert_eq!(
     report.uncarried(),
     [
@@ -3421,9 +3176,8 @@ impl Model {
         // RFC 9639, section 9.1.1: the block size the frame's header
         // states, by a code, in a byte or in two.
         let duration = [4096, 576, 44, 1000][seed as usize % 4];
-        let number = self.written.len() as u32;
         (
-          synth::flac_frame(duration as u32, number, seed, len),
+          synth::flac_block(duration as u32, pts as u64, seed, len),
           duration,
           pts as u64 + duration,
         )
@@ -3840,7 +3594,7 @@ fn a_sink_that_unwinds_leaves_the_writer_failed() {
       }
     }));
     assert!(unwound.is_err(), "{call}: the sink unwound");
-    assert!(writer.is_failed(), "{call}");
+    assert!(writer.muxer().is_failed(), "{call}");
     assert!(
       matches!(
         writer.write(1, Packet::new(&packet, at + 960, 960)),
@@ -3857,7 +3611,7 @@ fn a_sink_that_unwinds_leaves_the_writer_failed() {
     );
     let error = writer.finish().expect_err("a writer failed");
     assert!(
-      matches!(error.error(), WriteError::Refused(MuxRefusal::Failed)),
+      matches!(error.error, WriteError::Refused(MuxRefusal::Failed)),
       "{call}: {error}"
     );
   }
@@ -3878,7 +3632,7 @@ fn a_sink_that_unwinds_leaves_the_writer_failed() {
       .write(track, Packet::new(&packet, at, 960))
       .expect("a packet");
   }
-  let finished = catch_unwind(AssertUnwindSafe(|| writer.finish_into_sink().is_ok()));
+  let finished = catch_unwind(AssertUnwindSafe(|| writer.finish().is_ok()));
   assert!(finished.is_err(), "the flush unwound");
 }
 

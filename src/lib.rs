@@ -117,8 +117,8 @@
 //!   pages do not hold is in its report ([`mux::Muxer::report`],
 //!   [`mux::Uncarried`]).
 //! - **The sink is the caller's.** [`io::Writer`] hands its sink back
-//!   whatever happens: with the report at a good end, with the error at
-//!   a bad one ([`io::SinkError`]).
+//!   whatever happens, with the report at a good end and at a bad one
+//!   ([`io::OpenError`], [`io::FinishError`]).
 //!
 //! # What the caller owes it
 //!
@@ -178,32 +178,3 @@ pub mod mapping;
 pub mod mux;
 pub mod page;
 pub mod picture;
-
-/// A reader of the files this crate writes, which [the report](mux::MuxReport)
-/// names where it reads other than what was written: what each hands an
-/// application, through its API.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Reader {
-  /// FFmpeg 9.0.1: libavformat, as it hands an application a file's
-  /// streams, their metadata and their attached pictures, after
-  /// `avformat_find_stream_info`. Not FFprobe's printing of them.
-  Ffmpeg,
-  /// opusfile 0.12: the first Opus stream of the file's first link
-  /// (`op_open_file` and the rest), and the pictures of its comment
-  /// (`opus_picture_tag_parse`).
-  Opusfile,
-  /// libvorbisfile: the first Vorbis stream of the file's first link
-  /// (`ov_open` and the rest).
-  Vorbisfile,
-}
-
-impl core::fmt::Display for Reader {
-  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-    f.write_str(match self {
-      Self::Ffmpeg => "FFmpeg",
-      Self::Opusfile => "opusfile",
-      Self::Vorbisfile => "libvorbisfile",
-    })
-  }
-}
