@@ -191,9 +191,9 @@
 //! `duration`), beside its packets' times, which are the ones offered: it
 //! makes them as it does of FFmpeg's own file of the packets. An Opus
 //! stream's duration counts the pre-skip its start leaves out; and it
-//! looks for a stream's last page in the file's last 64 KiB alone, so a
-//! track that ended further from the end has no duration
-//! (`ogg_get_length`, `oggdec.c`).
+//! looks for a stream's last page in the file's last 65 307 bytes alone,
+//! the most a page takes, so a track that ended further from the end has
+//! no duration (`ogg_get_length`, `oggdec.c` in FFmpeg 9.0.1).
 //!
 //! A chapter is its number, its start and its title, and each is written
 //! ([`crate::comment`]): there is no fourth thing to drop. FFmpeg's reader
