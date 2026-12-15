@@ -1941,13 +1941,41 @@ fn a_writer_over_a_file_writes_the_patches_where_its_stream_began() {
   );
 }
 
+/// A sink whose position another handle moves to its fifth byte once a
+/// patch is written: before the sink is asked where it stands.
+#[cfg(feature = "std")]
+#[derive(Debug)]
+struct MovedBack(std::io::Cursor<Vec<u8>>);
+
+#[cfg(feature = "std")]
+impl std::io::Write for MovedBack {
+  fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+    self.0.write(bytes)
+  }
+
+  fn flush(&mut self) -> std::io::Result<()> {
+    Ok(())
+  }
+}
+
+#[cfg(feature = "std")]
+impl std::io::Seek for MovedBack {
+  fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+    if self.0.position() == 79 {
+      self.0.set_position(5);
+    }
+    self.0.seek(to)
+  }
+}
+
 /// **A file opened to append is an error, at the first patch**: it takes
 /// the stream, and then the first patch after it, where the writer asks
 /// once and finds it ([`WriteError::Moved`], [`Stage::AfterPatch`]). The
 /// error carries the report of the stream the writer meant to write, and
 /// the sink: the stream as written at open and that patch after it. Of a
 /// file — on Unix, where POSIX has a file opened so write at its end,
-/// wherever it was sent — and of a sink that writes so.
+/// wherever it was sent — and of a sink that writes so. And so is a sink
+/// found short of the patch's end, its position moved back.
 #[test]
 #[cfg(feature = "std")]
 #[cfg_attr(miri, ignore = "writes files")]
@@ -1980,6 +2008,23 @@ fn a_file_opened_to_append_is_an_error_at_the_first_patch() {
   fill(&mut writer, [2, 2]);
   let error = writer.finish().expect_err("a sink that appends");
   judge(&error.error, error.stage, &error.report, error.sink.bytes());
+
+  let sink = MovedBack(std::io::Cursor::new(Vec::new()));
+  let mut writer = Writer::open_seekable(sink, &tracks, Options::default()).expect("a table");
+  fill(&mut writer, [2, 2]);
+  let error = writer.finish().expect_err("a sink moved back");
+  assert!(
+    matches!(
+      error.error,
+      WriteError::Moved {
+        expected: 79,
+        found: 5
+      }
+    ),
+    "{error}"
+  );
+  assert_eq!(error.stage, Stage::AfterPatch { patch: 1, of: 2 });
+  assert_eq!(error.report, report);
 
   #[cfg(unix)]
   {
