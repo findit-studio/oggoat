@@ -73,8 +73,8 @@ pub enum PictureRefusal {
   /// GIF, a BMP, a TIFF or a still WebP, of a header laid out as its
   /// decoder reads it, and of a size FFmpeg takes
   /// (`av_image_check_size2`). A JPEG XL, an animated WebP, a WebP whose
-  /// canvas is not its one image's size and a PNG of no colour type the
-  /// format has are none.
+  /// canvas is not its one image's size, a PNG of no colour type the
+  /// format has and a TIFF of a palette it does not hold are none.
   #[error("the data is no image whose size this crate reads")]
   Image,
   /// A type past 20, which FFmpeg's reader reads as 0.
@@ -517,7 +517,10 @@ fn bmp(image: Image<'_>) -> Option<Size> {
 /// each side a value of a byte, 16 or 32 bits. Of a directory that names
 /// itself a reduced image (`NewSubfileType`), or names others (`SubIFDs`),
 /// which the decoder may read in its place, none. Its depth beside: the
-/// bits of its samples (`BitsPerSample`).
+/// bits of its samples (`BitsPerSample`). And of an image of a palette
+/// (`PhotometricInterpretation` 3; TIFF 6.0, section 5) its colours: the
+/// three numbers each takes in the map (`ColorMap`), without which such an
+/// image is none.
 fn tiff(image: Image<'_>, little: bool) -> Option<Size> {
   let u16_at = |at| {
     if little {
@@ -540,6 +543,7 @@ fn tiff(image: Image<'_>, little: bool) -> Option<Size> {
   let entries = u16_at(directory)? as usize;
   let (mut width, mut height) = (None, None);
   let (mut depth, mut samples) = (None, 1);
+  let (mut indexed, mut map) = (false, 0);
   for entry in (0..entries).map(|nth| directory + 2 + 12 * nth) {
     let (tag, kind, count) = (u16_at(entry)?, u16_at(entry + 2)?, u32_at(entry + 4)?);
     // A value of one byte, 16 or 32 bits, held in the entry.
@@ -563,12 +567,23 @@ fn tiff(image: Image<'_>, little: bool) -> Option<Size> {
           depth.checked_add(u16_at(at.checked_add(2 * nth)?)?)
         })?);
       }
+      262 => indexed = value == 3,
       277 => samples = value,
+      320 => map = count / 3,
       330 => return None,
       _ => {}
     }
   }
-  Some(Size::new((width?, height?), depth.unwrap_or(samples), 0))
+  let colours = match (indexed, map) {
+    (false, _) => 0,
+    (true, 0) => return None,
+    (true, colours) => colours,
+  };
+  Some(Size::new(
+    (width?, height?),
+    depth.unwrap_or(samples),
+    colours,
+  ))
 }
 
 /// A still WebP's size: of its one image, a `VP8 ` key frame's (RFC 6386,
@@ -856,7 +871,8 @@ mod tests {
   /// the decoder would search for a marker; a PNG's first chunk, and a
   /// palette's colours wherever its chunk lies; a GIF's screen; a BMP's
   /// two headers, top down too; a TIFF's first directory, in either order
-  /// of bytes, but one of a reduced image or of others; a WebP's one
+  /// of bytes, with the colours of a palette's map, but one of a reduced
+  /// image or of others, or of a palette and no map; a WebP's one
   /// image, and an extended WebP's canvas where it is that image's size —
   /// after a profile or before metadata — but an animation's, a canvas of
   /// another size, or one of no image; and no JPEG XL's.
@@ -960,6 +976,32 @@ mod tests {
     assert_eq!(size(&image), Some([16, 8, 24, 0]));
     let short = [(256, 3, 1, 16), (257, 1, 1, 8)];
     assert_eq!(size(&tiff(true, &short, &[])), Some([16, 8, 1, 0]));
+    // Of a palette of 256 colours, and of 16; a map beside an image of
+    // grey, which is of no palette; and a palette with no map, or an empty
+    // one.
+    for (photometric, map, read) in [
+      (3, Some(768), Some([16, 8, 8, 256])),
+      (3, Some(48), Some([16, 8, 8, 16])),
+      (1, Some(768), Some([16, 8, 8, 0])),
+      (3, None, None),
+      (3, Some(0), None),
+    ] {
+      let mut entries = vec![
+        (256, 4, 1, 16),
+        (257, 4, 1, 8),
+        (258, 3, 1, 8),
+        (262, 3, 1, photometric),
+        (277, 3, 1, 1),
+      ];
+      entries.extend(map.map(|numbers| (320, 3, numbers, 14 + 12 * 6)));
+      for little in [true, false] {
+        assert_eq!(
+          size(&tiff(little, &entries, &[0; 1536])),
+          read,
+          "{photometric} {map:?}"
+        );
+      }
+    }
     let mut reduced = tiff_entries((16, 8));
     reduced[0].3 = 1;
     for (case, entries) in [
@@ -1044,8 +1086,9 @@ mod tests {
 
   /// **A picture made of an image is the block of its bytes, and an image
   /// this crate reads no size of is refused, by name**: of a JPEG, a
-  /// JPEG-LS frame, a PNG — of a palette too — a GIF, a BMP of each
-  /// header, a TIFF, a WebP of each frame and one of a canvas, the MIME
+  /// JPEG-LS frame, a PNG — of a palette and of 48 bits too — a GIF, a
+  /// BMP of each header, a TIFF, and one of a palette, a WebP of each
+  /// frame and one of a canvas, the MIME
   /// type, the size, the depth and the colours are the image's, and the
   /// value is the block's base64, whatever part a group of three spans. A
   /// type past 20, a description of a NUL, a file's icon other than a PNG
@@ -1055,7 +1098,14 @@ mod tests {
   fn a_picture_made_of_an_image_is_the_block_of_its_bytes() {
     let bits = [8u16, 8, 8].map(u16::to_le_bytes).concat();
     let still = webp(false, (16, 8), false);
-    let images: [(Vec<u8>, &str, [u32; 4]); 12] = [
+    let palette = [
+      (256, 4, 1, 16),
+      (257, 4, 1, 8),
+      (258, 3, 1, 8),
+      (262, 3, 1, 3),
+      (320, 3, 768, 14 + 12 * 5),
+    ];
+    let images: [(Vec<u8>, &str, [u32; 4]); 14] = [
       (
         jpeg(0xC0, (16, 8), &jpeg_tables()),
         "image/jpeg",
@@ -1072,6 +1122,7 @@ mod tests {
         "image/png",
         [3, 2, 24, 5],
       ),
+      (png((3, 2), 2, 16, None, false), "image/png", [3, 2, 48, 0]),
       (gif((16, 8), 0x81), "image/gif", [16, 8, 24, 4]),
       (bmp(40, (16, -8), 24, 0), "image/bmp", [16, 8, 24, 0]),
       (bmp(40, (16, 8), 8, 0), "image/bmp", [16, 8, 8, 256]),
@@ -1080,6 +1131,11 @@ mod tests {
         tiff(true, &tiff_entries((16, 8)), &bits),
         "image/tiff",
         [16, 8, 24, 0],
+      ),
+      (
+        tiff(true, &palette, &[0; 1536]),
+        "image/tiff",
+        [16, 8, 8, 256],
       ),
       (webp(true, (16, 8), true), "image/webp", [16, 8, 32, 0]),
       (
