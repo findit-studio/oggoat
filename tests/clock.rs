@@ -100,7 +100,7 @@ fn drain(mut pages: Pages<'_, '_>, out: &mut Vec<u8>) {
 /// answers them, refused or not: the bytes and the report, or the first
 /// refusal with the packet's index.
 fn written<'a>(
-  codec: Codec<'_>,
+  codec: Codec<'a>,
   packets: impl IntoIterator<Item = Packet<'a>>,
 ) -> Result<(Vec<u8>, Vec<Uncarried>), (usize, MuxRefusal)> {
   let tracks = [Track::new(Serial::new(7), codec)];

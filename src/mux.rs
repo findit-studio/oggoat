@@ -939,8 +939,9 @@ pub enum Uncarried {
   /// duration that ends it where its blocks end it. It is counted where
   /// they do, from the end of the packet before it, with every sample it
   /// gives: libavformat's Ogg demuxer states a short block after a long
-  /// one so, late and short ([`vorbis`], on the position). Reported once a
-  /// track, at the first such packet written.
+  /// one so, late and short — and a last packet cut by as many samples as
+  /// a packet lost before it held states the same ([`vorbis`], on the
+  /// position). Reported once a track, at the first such packet written.
   VorbisPacketStarts {
     /// The track.
     track: usize,

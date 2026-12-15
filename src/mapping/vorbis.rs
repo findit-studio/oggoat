@@ -56,10 +56,18 @@
 //!   from the page's position, each counted with its parser reset, which
 //!   takes a short block to lie before a short one (`vorbis_packet`,
 //!   `oggparsevorbis.c` 467–522 in FFmpeg 9.0.1): the end is right, and
-//!   the start late. A packet lost before it, or samples counted twice,
-//!   moves the end, and is refused as above. That such starts were
-//!   restated is reported by name, once a track
+//!   the start late. That such starts were restated is reported by name,
+//!   once a track
 //!   ([`Uncarried::VorbisPacketStarts`](crate::mux::Uncarried::VorbisPacketStarts)).
+//!
+//!   A packet lost before it, or samples counted twice, moves the end,
+//!   and is refused as above — unless the packet's own end is moved back
+//!   as far. A last packet cut by as many samples as were lost before it
+//!   ends where its blocks put it: it is taken for one in place, and is
+//!   read from the end of the packet before the gap, whole, and not where
+//!   it states. The same entry says so, and cannot say which of the two it
+//!   was; a caller that cuts packets out of a stream places those after
+//!   them itself.
 //!
 //! The sound begins where the first packet ends: at zero, of a stream
 //! encoded in the ordinary way. libvorbisfile counts a stream's samples
@@ -1515,7 +1523,9 @@ pub(crate) mod tests {
   /// block after a long one so, 128 ticks long in place of 576. An end a
   /// tick from there is a gap, whatever lies between; so is one stated by
   /// a packet of no tick, which states no end to go by; and one that
-  /// starts early is an overlap or a duration of too many ticks.
+  /// starts early is an overlap or a duration of too many ticks. A packet
+  /// lost before it is told only where its end is moved by that: one cut by
+  /// as many samples as were lost is in place.
   #[test]
   fn a_packet_that_ends_where_its_blocks_do_is_in_place() {
     let (first, _) = timeline()
@@ -1538,6 +1548,22 @@ pub(crate) mod tests {
       whole.0.place(&Packet::new(SHORT, 1200, 80)),
       whole.0.place(&Packet::new(SHORT, 1152, 128))
     );
+    // Of a packet of 128 samples lost, the one after it is so too where it
+    // is cut by those 128, and is after a gap where it is cut by others.
+    let after_lost = |duration| whole.0.place(&Packet::new(LONG, 1280, duration));
+    assert_eq!(
+      after_lost(448),
+      whole.0.place(&Packet::new(LONG, 1152, 576))
+    );
+    for duration in [447, 449, 576] {
+      assert_eq!(
+        after_lost(duration),
+        Err(PacketRefusal::Gap {
+          expected: 1152,
+          offered: 1280
+        })
+      );
+    }
     let gap = |offered| {
       Err(PacketRefusal::Gap {
         expected: 576,
