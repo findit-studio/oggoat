@@ -370,7 +370,8 @@ impl<'a> Comment<'a> {
       if name.eq_ignore_ascii_case(picture::FIELD) {
         return Err(CommentRefusal::PictureField { index });
       }
-      if matches!(chapter_field(name), Some((_, Part::Start))) && starts_a_chapter(as_read(value)) {
+      if matches!(chapter_field(name), Some((_, Part::Start))) && starts_a_chapter(value.as_bytes())
+      {
         return Err(CommentRefusal::ChapterField { index });
       }
       add(4 + name.len() + 1);
@@ -581,7 +582,8 @@ fn chapter_field(name: &str) -> Option<(i16, Part)> {
 /// Whether FFmpeg's reader reads a chapter's start of the value of a
 /// field of a start's name: where `sscanf("%02d:%02d:%02d.%03d")` reads
 /// all four numbers, whatever follows them (`ogm_chapter`,
-/// `oggparsevorbis.c` 52–57).
+/// `oggparsevorbis.c` 52–57). A NUL, where that reader ends the value,
+/// is in none of them and ends them here as any other byte does.
 fn starts_a_chapter(value: &[u8]) -> bool {
   let mut scan = Scan(value);
   for (width, then) in [(2, b':'), (2, b':'), (2, b'.')] {
@@ -921,7 +923,7 @@ pub(crate) mod tests {
   /// **A start is read as `sscanf("%02d:%02d:%02d.%03d")` reads it**:
   /// two digits at most an hour, a minute, a second, three a millisecond,
   /// each behind white space and a sign; what follows the four is passed
-  /// over; three of them are not a start.
+  /// over; three of them are not a start, and a NUL ends what is read.
   #[test]
   fn a_start_is_read_as_sscanf_reads_it() {
     for (value, reads) in [
@@ -933,6 +935,9 @@ pub(crate) mod tests {
       ("-1:00:00.000", true),
       ("00:00:01.000 and more", true),
       ("00:00:01.0001", true),
+      ("00:00:01.000\0", true),
+      ("00:00:01.\x001", false),
+      ("\000:00:01.000", false),
       ("99:99:99.999", true),
       ("123:00:00.000", false),
       ("00:00:10", false),
