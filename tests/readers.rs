@@ -8175,6 +8175,72 @@ fn counting(demuxed: &Demuxed) -> EncodedStream {
   stream
 }
 
+/// Holds a `copy` to the `file` it was made of by what libavformat reads of
+/// each, and by nothing this crate answers: packet for packet, the same
+/// bytes, the same key flag, and the same time. The times are compared in
+/// seconds, as fractions, the clock of each file read beside them:
+///
+/// - the copy's clock counts the file's own samples, or its own frames: one
+///   tick is a sample of its sample rate, or a frame of its frame rate,
+///   which the copy's frame rate is too;
+/// - of a file whose clock counts those, each packet of the copy begins and
+///   ends when the file's does. Where its starts are `restated`, it ends
+///   when the file's does, and begins when the one before it ended;
+/// - of a file of another clock, which is milliseconds, each begins when the
+///   file's does, within one tick of that clock.
+fn reads_as_the_file(file: &Demuxed, copy: &Demuxed, restated: bool, context: &str) {
+  type Fraction = (i128, i128);
+  let same = |(a, b): Fraction, (c, d): Fraction| a * d == c * b;
+  let wide = |(seconds, ticks): (u32, u32)| (i128::from(seconds), i128::from(ticks));
+  let at = |time: i64, stream: &EncodedStream| {
+    let (seconds, ticks) = wide(stream.time_base);
+    (i128::from(time) * seconds, ticks)
+  };
+  let tick = match file.stream.sample_rate {
+    Some(rate) => (1, i128::from(rate)),
+    None => {
+      let rate = wide(file.frame_rate.expect("a frame rate"));
+      let read = wide(copy.frame_rate.expect("a frame rate"));
+      assert!(same(read, rate), "{context}: {read:?} frames, of {rate:?}");
+      (rate.1, rate.0)
+    }
+  };
+  let (of_file, of_copy) = (wide(file.stream.time_base), wide(copy.stream.time_base));
+  assert!(same(of_copy, tick), "{context}: {of_copy:?} of {tick:?}");
+  let exact = same(of_file, tick);
+  assert_eq!(copy.packets.len(), file.packets.len(), "{context}");
+  let mut before = None;
+  for (nth, (read, stated)) in copy.packets.iter().zip(&file.packets).enumerate() {
+    let context = format!(
+      "{context}: packet {nth}: {:?} of {:?}",
+      (read.pts, read.duration),
+      (stated.pts, stated.duration)
+    );
+    assert!(read.data == stated.data, "{context}");
+    assert_eq!(read.key, stated.key, "{context}");
+    let (start, stated_start) = (read.pts.expect("a time"), stated.pts.expect("a time"));
+    let (begins, began) = (at(start, &copy.stream), at(stated_start, &file.stream));
+    if !exact {
+      let ((a, b), (c, d), (seconds, ticks)) = (begins, began, of_file);
+      assert!(
+        (a * d - c * b).abs() * ticks <= seconds * b * d,
+        "{context}"
+      );
+      continue;
+    }
+    let ended = at(stated_start + stated.duration, &file.stream);
+    assert!(
+      same(at(start + read.duration, &copy.stream), ended),
+      "{context}"
+    );
+    assert!(
+      same(begins, before.filter(|_| restated).unwrap_or(began)),
+      "{context}"
+    );
+    before = Some(ended);
+  }
+}
+
 /// **An ordinary file is copied, its packets handed over as libavformat
 /// hands them over** (REVIEW-FINAL-4, 205): files of every codec this
 /// crate carries, of several encoders — FFmpeg's own of Opus, Vorbis and
@@ -8191,8 +8257,11 @@ fn counting(demuxed: &Demuxed) -> EncodedStream {
 /// - opusfile and libvorbisfile decode both of two Ogg files to the same
 ///   samples, and libFLAC, opusfile and libvorbisfile read of the copy the
 ///   samples its packets state;
-/// - libavformat reads each packet of the copy where its codec's rule
-///   puts it, one after another.
+/// - libavformat reads the same clock, the same frame rate and every
+///   packet at the same time of both, in seconds, and of one key flag
+///   ([`reads_as_the_file`]);
+/// - it reads each packet of the copy where its codec's rule puts it, one
+///   after another, to the sample.
 ///
 /// The one clock that does not count a stream's ticks is Matroska's, of
 /// milliseconds: of it this law takes what the README has a caller count
@@ -8205,6 +8274,10 @@ fn counting(demuxed: &Demuxed) -> EncodedStream {
 ///
 /// Before this law a Vorbis stream from an ordinary Ogg file was refused
 /// at its first short block after a long one.
+/// And until it read the clocks and the times of the files themselves, it
+/// passed over a writer that gave every VP8 stream 25 frames a second: the
+/// ticks and the pictures were the same, and the film a fifth longer
+/// (REVIEW-FINAL-5, 303).
 #[test]
 #[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
 fn an_ordinary_file_is_copied_as_libavformat_hands_it_over() {
@@ -8307,7 +8380,7 @@ fn an_ordinary_file_is_copied_as_libavformat_hands_it_over() {
       .map(|&packet| place(packet).expect("in step"))
       .collect();
     let read = tools.probe(&copy).demuxed(0);
-    assert_eq!(read.packets.len(), offers.len(), "{context}");
+    reads_as_the_file(&demuxed, &read, !restated.is_empty(), &context);
     for (nth, ((read, offered), placed)) in
       read.packets.iter().zip(&offers).zip(&placed).enumerate()
     {
