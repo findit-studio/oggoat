@@ -6660,7 +6660,7 @@ impl<'a> DrawnTrack<'a> {
     let first = self.taken.is_empty();
     let seed = draws.below(1 << 30);
     let len = match draws.below(8) {
-      0 => draws.below(70_000),
+      0 => draws.below(70_000).max(1),
       1 => 250 + draws.below(12),
       2 => 64_000 + draws.below(2000),
       _ => 1 + draws.below(900),
@@ -7006,7 +7006,10 @@ impl DrawnComment {
 /// The tags libavformat hands over of `fields` as their `losses` have it:
 /// one of an empty value is none, one of a NUL ends there, one of another
 /// name has that name, two of the same name in any case are one, their
-/// values joined, and two of one name and value are one.
+/// values joined, and two of one value whose names are then the same in
+/// any case are the first of them. The first is the first of its
+/// dictionary, which puts the last in the place of one it takes out
+/// (`av_dict_set`, `dict.c` in FFmpeg 9.0.1).
 fn tags_told(
   fields: &[(&str, &str)],
   losses: &[(CommentAt, CommentLoss)],
@@ -7030,19 +7033,22 @@ fn tags_told(
     };
     let merged = told(&|loss| matches!(loss, CommentLoss::Merged { .. })).is_some();
     let raw = name.to_ascii_lowercase();
-    match tags.iter_mut().find(|(of, _)| merged && *of == raw) {
-      Some((_, (name, values))) => {
-        *name = handed.to_owned();
-        values.push(';');
-        values.push_str(value);
-      }
-      None => tags.push((raw, (handed.to_owned(), value.to_owned()))),
+    let before = tags.iter().position(|(of, _)| merged && *of == raw);
+    let value = match before.map(|at| tags.swap_remove(at)) {
+      Some((_, (_, values))) => format!("{values};{value}"),
+      None => value.to_owned(),
+    };
+    tags.push((raw, (handed.to_owned(), value)));
+  }
+  let mut told: Vec<(String, String)> = Vec::new();
+  for (_, (name, value)) in tags {
+    let same = |(of, held): &(String, String)| of.eq_ignore_ascii_case(&name) && *held == value;
+    if !told.iter().any(same) {
+      told.push((name, value));
     }
   }
-  let mut tags: Vec<_> = tags.into_iter().map(|(_, tag)| tag).collect();
-  tags.sort();
-  tags.dedup();
-  tags
+  told.sort();
+  told
 }
 
 /// **Whatever a comment states is handed back, refused, or reported by
