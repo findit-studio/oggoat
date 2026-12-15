@@ -501,10 +501,11 @@ fn a_vorbis_tracks_report_of_every_entry_is_written_with_no_allocation() {
 /// three, in pages of 20 ms. The first writes half its frames, the second
 /// all of its, the first the rest, so that each track's pages lie late in
 /// turn; each track ends short of its block, which is restated. Nothing is
-/// asked of the allocator from the header pages to the patches. The room `Muxer::open` reserves holds
-/// four entries a track, two more than over a sink that does not seek, by
-/// the bytes it asks for: the fourth is of a stream of more samples than a
-/// block counts, which a law of `tests/readers.rs` writes.
+/// asked of the allocator from the header pages to the patches. The room
+/// `Muxer::open` reserves holds four entries a track, two more than over a
+/// sink that does not seek, by the bytes it asks for: the fourth is of a
+/// stream of more samples than a block counts, which a law of
+/// `tests/readers.rs` writes.
 #[test]
 fn flac_tracks_restated_over_a_sink_that_seeks_fill_their_room_with_no_allocation() {
   let block = synth::flac_streaminfo(2, 96_000, 24);

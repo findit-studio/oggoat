@@ -210,14 +210,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_pictures(&pictures)
     .with_chapters(&chapters);
 
-  // What is written is what was read: the same fields, byte for byte, and
-  // nothing beside them.
+  // What is written is what was read: the same fields, and nothing beside
+  // them. A chapter's name is written in capitals; names have no case.
   let mut written = vec![0; comment.encoded_len()?];
   comment.encode_into(&mut written)?;
   let mut bytes = 8 + vendor.len();
   for field in read {
     let field = [&(field.len() as u32).to_le_bytes()[..], field.as_bytes()].concat();
-    assert!(written.windows(field.len()).any(|at| at == field));
+    assert!(written.windows(field.len()).any(|at| at.eq_ignore_ascii_case(&field)));
     bytes += field.len();
   }
   assert_eq!(written.len(), bytes);
@@ -232,8 +232,8 @@ A packet demuxed by libavformat is written with the time and the duration its `A
 - **An Ogg Vorbis file's short blocks after long ones** are timed late and short by libavformat's Ogg demuxer. Their ends are right, and the writer places them by those, and says so once a track (`Uncarried::VorbisPacketStarts`). There is nothing for the caller to do.
 - **An Ogg Vorbis file whose sound lies on one page** — up to a second of it, of FFmpeg's writer — is timed late whole. Its first packet, which gives no sample and belongs before zero, is stated at zero, and everything after it a first packet's duration late, but for the last packet's end, which is right. The packets tell such a file: the first is at zero, and the stream's are all of one `AVPacket.pos`. With `D` the first packet's duration, the caller writes every packet `D` earlier than it is stated, each lasting what it states, but the last, which lasts `D` more than it states: counted modulo 2³², as a duration below zero is stated 2³² too great. A last packet stated with no time is written `D` before the end the packet before it states, lasting `D`. Written as it comes, such a file is refused by name at a last packet of a duration below zero, has no time to write one at that states none, and is otherwise taken as sound that begins late, which the report says (`Uncarried::VorbisLateStart`).
 - **Matroska and WebM count milliseconds**, which state no sample. Of sound, the caller counts samples in their place: each packet begins where the one before it ended, which the codec's own rule answers of a packet that states no duration (`Timeline::place`, `Placed::end`), and lasts what it holds, the last less the samples its `AV_PKT_DATA_SKIP_SAMPLES` drops from its end. The count is held to the container's times:
-  - it begins at `-initial_padding` only where the container's own first time is that, within the container's rounding. A track that was cut, or starts late, begins at the container's time;
-  - a packet whose time is further from the count than that rounding comes after a gap, and is written at the container's time, where it is refused by name (`PacketRefusal::Gap`). The count run over the gap would move all the sound after it.
+  - it begins at `-initial_padding` only where the container's own first time is that, within the container's rounding, a tick of its clock. A track that was cut, or starts late, begins at the container's time;
+  - a packet whose time is further from the count than that comes after a gap, and is written at the container's time, where it is refused by name (`PacketRefusal::Gap`). The count run over the gap would move all the sound after it. A WebM file whose muxer timed each Vorbis packet by its end, as Google's and older FFmpeg's do, differs so wherever the block size changes, and is refused there with no gap in its sound.
 
   Of video, each frame is written at the tick nearest its time, with no duration.
 - **A range cut from a FLAC stream** is timed by the caller from zero, and keeps its frames as they are. Their numbers do not begin at zero, so it plays from its start in every reader, and libFLAC seeks in it elsewhere than asked or not at all: the report says so (`Uncarried::FlacNumberedFrom`).

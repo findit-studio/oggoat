@@ -179,12 +179,16 @@
 //!   samples its `AV_PKT_DATA_SKIP_SAMPLES` drops from its end. The count
 //!   is held to the container's times:
 //!   - it begins at `-initial_padding` only where the container's own
-//!     first time is that, within the container's rounding. A track that
-//!     was cut, or starts late, begins at the container's time;
-//!   - a packet whose time is further from the count than that rounding
-//!     comes after a gap, and is written at the container's time, where it
-//!     is refused by name ([`mapping::PacketRefusal::Gap`]). The count run
-//!     over the gap would move all the sound after it.
+//!     first time is that, within the container's rounding, a tick of its
+//!     clock. A track that was cut, or starts late, begins at the
+//!     container's time;
+//!   - a packet whose time is further from the count than that comes after
+//!     a gap, and is written at the container's time, where it is refused
+//!     by name ([`mapping::PacketRefusal::Gap`]). The count run over the
+//!     gap would move all the sound after it. A WebM file whose muxer
+//!     timed each Vorbis packet by its end, as Google's and older FFmpeg's
+//!     do, differs so wherever the block size changes, and is refused
+//!     there with no gap in its sound.
 //!
 //!   Of video, each frame is written at the tick nearest its time, with no
 //!   duration.

@@ -7738,24 +7738,27 @@ fn put_right(packets: &[DemuxedPacket]) -> Vec<Packet<'_>> {
 fn counted<'p>(codec: &Codec<'_>, demuxed: &'p Demuxed) -> Vec<Packet<'p>> {
   let rate = codec.tick_rate();
   let (seconds, ticks) = demuxed.stream.time_base;
-  // The container's time in the stream's ticks, to the nearest.
+  // A tick of the container's clock is `of` parts of `per` of a tick of
+  // the stream's.
   let of = i64::from(seconds) * i64::from(rate.ticks);
   let per = i64::from(ticks) * i64::from(rate.seconds);
   let nearest = |time: i64| (2 * time * of + per).div_euclid(2 * per);
-  let times = demuxed.packets.iter();
-  let times = times.map(|packet| nearest(packet.pts.expect("a time")));
+  let times = demuxed
+    .packets
+    .iter()
+    .map(|packet| packet.pts.expect("a time"));
   if matches!(codec, Codec::Theora(_) | Codec::Vp8(_)) {
     let frames = demuxed.packets.iter().zip(times);
     return frames
-      .map(|(packet, at)| Packet::without_duration(&packet.data, at))
+      .map(|(packet, time)| Packet::without_duration(&packet.data, nearest(time)))
       .collect();
   }
   let mut place = counter(codec);
   let mut offers = Vec::new();
   let mut at = -demuxed.padding;
-  for (packet, stated) in demuxed.packets.iter().zip(times) {
-    if (stated - at).abs() * per > of {
-      at = stated;
+  for (packet, time) in demuxed.packets.iter().zip(times) {
+    if (time * of - at * per).abs() > of {
+      at = nearest(time);
     }
     let whole = Packet::without_duration(&packet.data, at);
     let Ok(placed) = place(whole) else {
