@@ -180,13 +180,20 @@
 //!   where the track is ended a page's span or more after its packets end
 //!   (see [the order of the pages](self#the-order-of-the-pages)).
 //!
-//! Two things are the format's own, of every packet of every stream, and
+//! Three things are the format's own or a reader's, of every stream, and
 //! are not reported track by track. **A packet's presentation time,
 //! beside where it ends:** a page states the position of the last packet
 //! it completes, and nothing of the others — a reader counts back from
 //! it, as each mapping rules. **A duration the caller did not state:**
 //! the position is made of what the packet's own bytes state
-//! ([`Packet::without_duration`]).
+//! ([`Packet::without_duration`]). **The start and the duration
+//! libavformat sums a stream up in** (`AVStream.start_time` and
+//! `duration`), beside its packets' times, which are the ones offered: it
+//! makes them as it does of FFmpeg's own file of the packets. An Opus
+//! stream's duration counts the pre-skip its start leaves out; and it
+//! looks for a stream's last page in the file's last 64 KiB alone, so a
+//! track that ended further from the end has no duration
+//! (`ogg_get_length`, `oggdec.c`).
 //!
 //! A chapter is its number, its start and its title, and each is written
 //! ([`crate::comment`]): there is no fourth thing to drop. FFmpeg's reader
