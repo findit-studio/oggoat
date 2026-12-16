@@ -190,11 +190,16 @@
 //!     refused with no gap in their sound, as their times are not its: a
 //!     WebM file whose muxer timed each Vorbis packet by its end, as
 //!     Google's and older FFmpeg's do, wherever the block size changes;
-//!     and a Vorbis track of mkvmerge's, at its second packet
-//!     ([`mapping::PacketRefusal::Overlap`]), whose first packet mkvmerge
-//!     has last half of what the codec's rule has it last. Such times are
-//!     put right where the file is read: the writer does not guess at
-//!     them.
+//!     and a Vorbis track of mkvmerge's, whose first packet mkvmerge has
+//!     last half of what the codec's rule has it last
+//!     ([`mapping::PacketRefusal::Overlap`]). That is refused at the first
+//!     packet after the first whose time the container states: the
+//!     second, where each packet has a block of its own, or a whole lace
+//!     later, where mkvmerge laces them, as libavformat counts the times
+//!     inside a lace from its first. Of FFmpeg's test file
+//!     `xiph_lacing.mka`, whose first eight packets are one lace, it is the
+//!     ninth. Such times are put right where the file is read: the writer
+//!     does not guess at them.
 //!
 //!   Of video, each frame is written at the tick nearest its time, with no
 //!   duration.

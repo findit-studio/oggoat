@@ -679,6 +679,8 @@ pub enum PacketRefusal {
   /// apart: the bytes before [`at`](Self::FlacSecondFrame::at) are the
   /// first frame, which is taken as a packet of its own (see
   /// [`flac`](self::flac#one-frame-a-packet), on how the second is known).
+  /// The test is not certain: PCM chosen for the purpose, kept verbatim,
+  /// can make a frame that FFmpeg decodes as one be refused as two.
   #[error(
     "the FLAC packet holds a second frame, from byte {at}, which codes that it begins at sample {coded}: a packet is one frame"
   )]

@@ -60,10 +60,21 @@
 //! packet, sixty-four bytes at a time, and the rest is read only where one
 //! stands.
 //!
-//! What is left to chance: in coded bits that fall as they may, a good
-//! frame is taken for two at one byte in 2⁵⁷ at most — of two channels,
-//! and of a number of one byte; each further byte of the number makes it
-//! 256 times rarer. A second frame whose header is damaged, or whose
+//! What is left to chance. Were a frame's coded bytes uniform and
+//! independent, it would be taken for two at any one of its bytes with a
+//! chance of 1.15 × 2⁻⁵⁷ at most, one in 1.25 × 10¹⁷. That is the sum over
+//! every header this reader takes there, of the stream that leaves it the
+//! most: both sync codes; the four layouts of two channels; the depth
+//! stated or left to the STREAMINFO; every block up to the greatest a
+//! STREAMINFO can state; 48 kHz in each of the five ways a header has; a
+//! number below 128, in one byte or in more than it needs; then a right
+//! checksum of eight bits, a first subframe of one of the 39 types, and
+//! the checksum of sixteen bits closing over the bytes before. Each byte
+//! more that the number needs makes it 256 times rarer, and one channel,
+//! or more than two, four times. Coded sound need not fall so: a frame
+//! that keeps its samples verbatim carries the PCM as it is, and PCM
+//! chosen for the purpose makes a frame that FFmpeg decodes as one be
+//! refused as two. A second frame whose header is damaged, or whose
 //! number does not follow, is not found, and neither are other bytes
 //! behind a frame.
 //!
