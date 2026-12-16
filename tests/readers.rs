@@ -3886,7 +3886,10 @@ fn encodes_covers(tools: &Tools, law: &str) -> bool {
 
 /// An image of every format of pixels that FFmpeg's encoders of still
 /// images take ([`COVERS`]), and beside them: two PNGs of [`png`], the
-/// first an icon's size; a GIF of eight colours, `tests/media/palette.gif`,
+/// first an icon's size; a TIFF of 300 by 400 pixels of red, green, blue
+/// and alpha, and a JPEG of 400 by 300, of FFmpeg's encoders, so that
+/// both sides of a picture are past what a byte holds, each in two
+/// formats; a GIF of eight colours, `tests/media/palette.gif`,
 /// of macOS's `sips`; and the five kinds of still WebP of `cwebp` 1.6,
 /// libwebp's program — coded without loss and with, each with alpha and
 /// without, and one extended ([`webps`]) —, whose pixels are three colours
@@ -3929,6 +3932,24 @@ fn images(tools: &Tools) -> Vec<ImageFile> {
   for (name, data, kind, size) in [
     ("an icon", png(32, 32), "png", [32, 32, 32, 0]),
     ("a large PNG", png(300, 200), "png", [300, 200, 32, 0]),
+    (
+      "a tall TIFF",
+      image_of(
+        tools,
+        "tiff",
+        "rgba",
+        [300, 400],
+        &["-compression_algo", "lzw"],
+      ),
+      "tiff",
+      [300, 400, 32, 0],
+    ),
+    (
+      "a wide JPEG",
+      image_of(tools, "mjpeg", "yuvj420p", [400, 300], &[]),
+      "jpeg",
+      [400, 300, 24, 0],
+    ),
     ("eight colours", eight_colours, "gif", [16, 8, 24, 8]),
     ("lossless WebP", webp, "webp", [16, 8, 24, 0]),
     ("extended WebP", extended, "webp", [16, 8, 24, 0]),
@@ -3947,9 +3968,11 @@ fn images(tools: &Tools) -> Vec<ImageFile> {
       mime: match kind {
         "png" => "image/png",
         "gif" => "image/gif",
+        "tiff" => "image/tiff",
+        "jpeg" => "image/jpeg",
         _ => "image/webp",
       },
-      codec: kind,
+      codec: if kind == "jpeg" { "mjpeg" } else { kind },
       size,
     });
   }
@@ -4001,9 +4024,23 @@ fn opusfile_hands_out(
 /// An image of 16 by 8 pixels of FFmpeg's encoder `encoder`, its pixels of
 /// the format `pixels`.
 fn image(tools: &Tools, encoder: &str, pixels: &str) -> Vec<u8> {
+  image_of(tools, encoder, pixels, [16, 8], &[])
+}
+
+/// An image of `width` by `height` pixels of FFmpeg's encoder `encoder`,
+/// its pixels of the format `pixels`, the encoder given `options`.
+fn image_of(
+  tools: &Tools,
+  encoder: &str,
+  pixels: &str,
+  [width, height]: [u32; 2],
+  options: &[&str],
+) -> Vec<u8> {
+  let source = format!("testsrc2=size={width}x{height}");
   let output = std::process::Command::new(&tools.ffmpeg)
-    .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=16x8"])
+    .args(["-v", "error", "-f", "lavfi", "-i", &source])
     .args(["-frames:v", "1", "-pix_fmt", pixels, "-c:v", encoder])
+    .args(options)
     // A JPEG of other than full-range samples is asked for so.
     .args(["-strict", "unofficial", "-f", "image2pipe", "-"])
     .output()
@@ -4115,8 +4152,9 @@ const PICTURE_TYPES: [&str; 21] = [
 /// **A picture is handed back as its image states**: an image of every
 /// format of pixels that FFmpeg's encoders of JPEG, GIF, BMP, TIFF and PNG
 /// take, one component to four of them, of one bit to sixteen, and a
-/// palette where the format has one; and still WebPs of every kind
-/// ([`images`]). Each is made a picture of its bytes
+/// palette where the format has one; pictures 300 and 400 pixels a side;
+/// and still WebPs of every kind ([`images`]). Each is made a picture of
+/// its bytes
 /// ([`Picture::from_image`]), of every type and of a description, on
 /// libopus's stream, libvorbis's and the FLAC encoder's. None of them is
 /// refused, nothing of it is reported, and:
@@ -4137,7 +4175,8 @@ const PICTURE_TYPES: [&str; 21] = [
 /// colours, with nothing said, and a depth past 32 bits was held by no
 /// reader (REVIEW-FINAL-4, 201 and 204); nor was one of four components or
 /// of two, of which a crate that counted three at most passed every law
-/// (REVIEW-FINAL-5, 302).
+/// (REVIEW-FINAL-5, 302). No picture was taller than a byte holds, and a
+/// crate that wrote a height of a byte passed it (REVIEW-FINAL-6, 401).
 #[test]
 #[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
 fn a_picture_is_handed_back_as_its_image_states() {
@@ -8244,7 +8283,8 @@ fn reads_as_the_file(file: &Demuxed, copy: &Demuxed, restated: bool, context: &s
 /// **An ordinary file is copied, its packets handed over as libavformat
 /// hands them over** (REVIEW-FINAL-4, 205): files of every codec this
 /// crate carries, of several encoders — FFmpeg's own of Opus, Vorbis and
-/// FLAC; libopus, libvorbis, libtheora and libvpx; `tests/media/
+/// FLAC; libopus, libvorbis, and libtheora and libvpx with a key frame
+/// every ten frames; `tests/media/
 /// libvorbis.ogg`, of libvorbis's encoder loop with libogg laying its
 /// pages; and `tests/media/coreaudio.flac`, of macOS's `afconvert` — in
 /// Ogg, Matroska or WebM, MP4, and FLAC's own files. Each packet is
@@ -8279,7 +8319,9 @@ fn reads_as_the_file(file: &Demuxed, copy: &Demuxed, restated: bool, context: &s
 /// And until it read the clocks and the times of the files themselves, it
 /// passed over a writer that gave every VP8 stream 25 frames a second: the
 /// ticks and the pictures were the same, and the film a fifth longer
-/// (REVIEW-FINAL-5, 303).
+/// (REVIEW-FINAL-5, 303). Its VP8 had one key frame, and so it passed over
+/// a writer whose VP8 positions count every frame from that one
+/// (REVIEW-FINAL-6, 405); libtheora's had four more, at its own choosing.
 #[test]
 #[cfg_attr(miri, ignore = "runs the FFmpeg programs")]
 fn an_ordinary_file_is_copied_as_libavformat_hands_it_over() {
@@ -8314,11 +8356,13 @@ fn an_ordinary_file_is_copied_as_libavformat_hands_it_over() {
       &["ogg", "mka"],
     ),
     ("flac", SOUND_44K, &[], &["ogg", "mka", "mp4", "flac"]),
-    ("libtheora", PICTURES, &[], &["ogg", "mkv"]),
+    // A key frame every ten frames: a position that does not count from
+    // the last one marks the next one wrong, and FFmpeg's reader says so.
+    ("libtheora", PICTURES, &["-g", "10"], &["ogg", "mkv"]),
     (
       "libvpx",
       PICTURES,
-      &["-auto-alt-ref", "1", "-lag-in-frames", "16"],
+      &["-auto-alt-ref", "1", "-lag-in-frames", "16", "-g", "10"],
       &["ogg", "webm"],
     ),
   ] {
