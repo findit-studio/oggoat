@@ -8259,7 +8259,9 @@ fn reads_as_the_file(file: &Demuxed, copy: &Demuxed, restated: bool, context: &s
 ///   samples its packets state;
 /// - libavformat reads the same clock, the same frame rate and every
 ///   packet at the same time of both, in seconds, and of one key flag
-///   ([`reads_as_the_file`]);
+///   ([`reads_as_the_file`]) — which it reads of a frame's own bits
+///   whatever a position says (`ogg_validate_keyframe`, `oggdec.c`), so
+///   that it complains of no position of the copy besides;
 /// - it reads each packet of the copy where its codec's rule puts it, one
 ///   after another, to the sample.
 ///
@@ -8381,6 +8383,10 @@ fn an_ordinary_file_is_copied_as_libavformat_hands_it_over() {
       .collect();
     let read = tools.probe(&copy).demuxed(0);
     reads_as_the_file(&demuxed, &read, !restated.is_empty(), &context);
+    // It has the key flag of a video frame from the page's position, and
+    // where the frame's own bits say another, from those, and says so.
+    let (_, complaints) = tools.decode(&copy);
+    assert_eq!(complaints, "", "{context}");
     for (nth, ((read, offered), placed)) in
       read.packets.iter().zip(&offers).zip(&placed).enumerate()
     {
