@@ -1,0 +1,77 @@
+name: Pinned FFmpeg
+description: >-
+  Restores the pinned FFmpeg build from the cache, or builds it with
+  ci/ffmpeg.sh, builds the readers of opusfile, libvorbisfile, libFLAC
+  and libavformat with ci/readers.sh, and points the reader laws at the
+  programs.
+
+runs:
+  using: composite
+  steps:
+    - name: Install pkg-config and the codec libraries
+      id: deps
+      shell: bash
+      run: |
+        set -euo pipefail
+        libs="opus libvorbis theora libvpx"
+        # shellcheck disable=SC2086 # the word list is the point
+        brew install pkgconf $libs
+        # The cached build links these libraries, so a new version of
+        # any of them is a new build.
+        # shellcheck disable=SC2086
+        hash="$(brew list --versions $libs | sort | shasum -a 256 | cut -c1-16)"
+        echo "hash=$hash" >> "$GITHUB_OUTPUT"
+        echo "prefix=$HOME/ffmpeg" >> "$GITHUB_OUTPUT"
+
+    - name: Restore the pinned FFmpeg
+      id: cache
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ steps.deps.outputs.prefix }}
+        key: ffmpeg-9.0.1-${{ runner.os }}-${{ runner.arch }}-${{ steps.deps.outputs.hash }}-${{ hashFiles('ci/ffmpeg.sh') }}
+
+    # No exact match restored: build it. (There are no fallback keys, so
+    # the matched key is the primary one or empty.)
+    - name: Build the pinned FFmpeg
+      if: steps.cache.outputs.cache-matched-key != steps.cache.outputs.cache-primary-key
+      shell: bash
+      env:
+        PREFIX: ${{ steps.deps.outputs.prefix }}
+      run: bash ci/ffmpeg.sh "$PREFIX"
+
+    # Saved as soon as it is built, not at the end of the job, so a job
+    # that fails later still leaves the build for the next run.
+    - name: Save the pinned FFmpeg
+      if: steps.cache.outputs.cache-matched-key != steps.cache.outputs.cache-primary-key
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ steps.deps.outputs.prefix }}
+        key: ${{ steps.cache.outputs.cache-primary-key }}
+
+    # The laws find the programs by these, and with `OGGOAT_READERS` a
+    # law that would skip for want of one fails instead.
+    - name: Point the reader laws at it
+      shell: bash
+      env:
+        PREFIX: ${{ steps.deps.outputs.prefix }}
+      run: |
+        set -euo pipefail
+        echo "OGGOAT_FFMPEG=$PREFIX/bin/ffmpeg" >> "$GITHUB_ENV"
+        echo "OGGOAT_FFPROBE=$PREFIX/bin/ffprobe" >> "$GITHUB_ENV"
+        echo "OGGOAT_READERS=required" >> "$GITHUB_ENV"
+        "$PREFIX/bin/ffmpeg" -hide_banner -version | head -n 1
+
+    # The library readers the laws run beside FFmpeg's programs: small
+    # programs, built each run — opusfile's and libvorbisfile's against
+    # Homebrew's libraries, libFLAC's against libFLAC 1.5.0 built from its
+    # release, and libavformat's against the pinned FFmpeg's static
+    # libraries. Required as FFmpeg is.
+    - name: Build the opusfile, libvorbisfile, libFLAC and libavformat readers
+      shell: bash
+      env:
+        PREFIX: ${{ steps.deps.outputs.prefix }}
+      run: |
+        set -euo pipefail
+        brew install opusfile libogg
+        brew list --versions opusfile libvorbis libogg
+        bash ci/readers.sh "$HOME/oggoat-readers" "$PREFIX" >> "$GITHUB_ENV"

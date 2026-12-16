@@ -5,7 +5,7 @@ edition = "2024"
 repository = "https://github.com/findit-studio/oggoat"
 homepage = "https://github.com/findit-studio/oggoat"
 documentation = "https://docs.rs/oggoat"
-description = "A pure-Rust Ogg container writer: streaming, constant memory, with the Opus, Vorbis, FLAC and VP8 mappings."
+description = "A pure-Rust Ogg container writer: sans-I/O, constant memory, fallible allocation, with the Opus, Vorbis, FLAC, Theora and VP8 mappings."
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
 keywords = ["ogg", "opus", "vorbis", "flac", "container"]
@@ -13,10 +13,59 @@ categories = ["multimedia", "multimedia::audio", "multimedia::encoding", "parser
 
 [features]
 default = ["std"]
+# The multiplexer, which owns each logical stream's page buffer: allocated
+# once at open, fallibly. Without it the crate is `core`-only: the page
+# checksum, the framing over a caller's buffer, the mappings and the
+# comment encoder.
 alloc = []
-std = ["alloc"]
+# The `std::io::Write` adapter, and run-time detection of the processor's
+# carry-less multiply for the page checksum.
+std = ["alloc", "thiserror/std"]
 
 [dependencies]
+thiserror = { version = "2", default-features = false }
+
+[dev-dependencies]
+# The readers the laws hold the writer to, beside FFmpeg's Ogg demuxer
+# (the `ffprobe` and `ffmpeg` programs, found at run time): none of them is
+# a dependency of the library.
+ogg = "0.9"
+symphonia = { version = "0.5", default-features = false, features = ["ogg", "vorbis", "flac"] }
+proptest = "1"
+serde_json = "1"
+tempfile = "3"
+criterion = "0.8"
+# mediaio's clocks (`mediaio::time`): the laws of a caller's clock bridge
+# a source's timebase to a mapping's with its rescaling
+# (`tests/clock.rs`).
+mediatime = { version = "0.5", default-features = false }
+
+# The laws of the multiplexer need it, and those that read a whole stream
+# back through the readers write it with the adapter.
+[[test]]
+name = "mux"
+required-features = ["alloc"]
+
+[[test]]
+name = "alloc"
+required-features = ["alloc"]
+
+[[test]]
+name = "clock"
+required-features = ["alloc"]
+
+[[test]]
+name = "readers"
+required-features = ["std"]
+
+[[bench]]
+name = "crc"
+harness = false
+
+[[bench]]
+name = "pages"
+harness = false
+required-features = ["alloc"]
 
 [profile.bench]
 opt-level = 3
